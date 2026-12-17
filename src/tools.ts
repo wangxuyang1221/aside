@@ -36,9 +36,9 @@ const definitions = {
     true,
   ),
   aside_find: tool(
-    'List all tabs, windows and groups in all connected Chrome profiles. Pass v=2. Repeat with next as cursor until null. No sharing needed.',
+    'List tabs, windows and native groups across paired Chrome profiles. Pass v=3 and paginate with next. Use a groupRef to append to an existing group.',
     {
-      v: z.literal(2),
+      v: z.literal(3),
       query: z.string().max(512).optional(),
       cursor: id.optional(),
       limit: z.int().min(1).max(200).optional(),
@@ -51,8 +51,10 @@ const definitions = {
     true,
   ),
   aside_begin: tool(
-    'Start a task. Defaults to daily Chrome. Supply a name for a native group. Only use isolated when expressly requested.',
+    'Start a v3 task in daily Chrome. Use groupRef for an existing group or name for a new group. Use isolated only when requested.',
     {
+      v: z.literal(3),
+      groupRef: id.optional(),
       name,
       color,
       profile: id.optional(),
@@ -63,10 +65,12 @@ const definitions = {
   ),
   aside_group: tool(
     'Add a candidate or member, remove a member without closing, or update task group name and color. Layout alone does not attach a debugger.',
-    { task, op, action: z.enum(['add', 'remove', 'update']), candidate, member, name, color },
+    { task, op, action: z.enum(['add', 'remove', 'update']), candidate, member, name, color,
+      moveWindow: z.boolean().optional().describe('Explicitly move the tab into the target window.'),
+      permanent: z.boolean().optional().describe('Permit permanent loss of the last member of the source group or window.') },
   ),
   aside_claim: tool(
-    'Borrow an existing tab via its candidate or upgrade a layout member. Do not take over a page in use.',
+    'Control the original foreground or background tab by candidate, or upgrade a layout member. The user can watch, type and switch tabs while you continue.',
     { task, op, candidate, member },
   ),
   aside_open: tool(
@@ -75,8 +79,10 @@ const definitions = {
   ),
   aside_keep: tool(
     'Keep a new page or seal the current group for delivery. Use includeBorrowed only to leave existing tabs in the group.',
-    { task, op, scope: z.enum(['page', 'group']), member, includeBorrowed: z.boolean().optional() },
+    { task, op, scope: z.enum(['page', 'group']), member, includeBorrowed: z.boolean().optional(), expected: z.array(id).min(1).optional() },
   ),
+  aside_show: tool('Show one member once and report the actual tab and window focus.', { task, op, member: id }),
+  aside_stop: tool('Immediately stop this page or the whole task when the user asks. Preserve the tabs and their layout.', { task, op, member }),
   aside_receipt: tool(
     'Look up an action without replaying it. Unknown outcomes must not be retried.',
     { task, op },
@@ -102,11 +108,12 @@ const definitions = {
     true,
   ),
   browser_click: tool(
-    'Click a fresh target using Playwright. Prefer browser_follow for ordinary links. On FOCUS_RISK stop and check the tab list for a popup.',
+    'Click a fresh target using Playwright, including site-scripted links. Inspect popups before claiming them.',
     target,
   ),
   browser_type: tool('Fill a field using a fresh target.', { ...target, text: z.string().max(65536) }),
   browser_hover: tool('Hover over a fresh target to reveal controls.', target),
+  browser_select_option: tool('Select options on a fresh select control.', { ...target, values: z.array(z.string()).min(1) }),
   browser_navigate: tool('Navigate this page to a specific HTTP(S) URL.', { ...write, url }),
   browser_follow: tool('Follow a plain link on this page or in a new background tab.', {
     ...target,
@@ -132,13 +139,15 @@ export type Args = Record<string, any>
 export function parse(name: string, args: Args = {}): Args {
   if (!Object.hasOwn(definitions, name)) fail('DENIED')
   if (
-    (name === 'aside_find' && args.v !== 2) ||
+    (['aside_find', 'aside_begin'].includes(name) && args.v !== 3) ||
     (['aside_open', 'aside_claim', 'aside_release', 'aside_finish'].includes(name) && !args.task)
   )
     fail('UPGRADE_REQUIRED')
   const result = definitions[name as keyof typeof definitions].schema.safeParse(args)
   if (!result.success) fail('INVALID_ARGUMENT')
   const a = result.data
+  if (a.groupRef && (a.name || a.color)) fail('INVALID_ARGUMENT')
+  if (a.scope === 'group' && !a.expected) fail('INVALID_ARGUMENT')
   if ((name === 'aside_claim' || a.action === 'add') && !!a.candidate === !!a.member)
     fail('INVALID_ARGUMENT')
   if ((a.scope === 'page' || a.action === 'remove') && !a.member) fail('INVALID_ARGUMENT')

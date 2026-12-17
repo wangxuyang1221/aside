@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "extension-src/playwright",
+    "outDir": "extension/playwright",
+    "types": ["chrome"]
+  },
+  "include": ["extension-src/playwright"]
+}

@@ -1,5 +1,5 @@
 import { createPublicKey } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, readFileSync, writeFileSync } from 'node:fs'
 
 // Chrome derives the unpacked extension's stable ID from this public SPKI.
 const publicKey = createPublicKey(`-----BEGIN PUBLIC KEY-----
@@ -13,6 +13,7 @@ kQIDAQAB
 -----END PUBLIC KEY-----
 `)
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+copyFileSync(new URL('../extension-src/playwright/LICENSE', import.meta.url), new URL('../extension/playwright/LICENSE', import.meta.url))
 const manifest = {
   manifest_version: 3,
   name: 'Aside',

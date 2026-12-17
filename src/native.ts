@@ -21,6 +21,7 @@ const endpoint = (profile: string) => join(home, profile.slice(0, 20) + '.sock')
 const keyPath = join(home, 'pair-v2')
 const hostName = 'dev.aside.bridge'
 const maxMessage = 16 * 1024 * 1024
+const accessScope = 'v3:inventory,layout,foreground-and-background-control'
 
 function extensionOrigin() {
   const { key } = JSON.parse(readFileSync(new URL('../extension/manifest.json', import.meta.url), 'utf8'))
@@ -79,7 +80,7 @@ export function setup(userData?: string) {
 }
 
 type Wire = Record<string, unknown>
-export type Event = { event: 'cdp' | 'lost'; page: string; body: Record<string, any> }
+export type Event = { event: 'cdp' | 'lost' | 'ended'; page: string; body: Record<string, any>; task?: string; reason?: string; result?: Wire }
 function put(name: string, data: unknown) {
   const tmp = join(home, randomUUID())
   writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx' })
@@ -171,6 +172,7 @@ export function host(origin: string) {
   let profile = ''
   let approved = false
   let bound = false
+  let incompatible = false
   function current() {
     if (identity().install !== install) {
       writeNative({ control: 'revoked' })
@@ -183,6 +185,10 @@ export function host(origin: string) {
   }
   const server = createServer((socket) => {
     current()
+    if (incompatible) {
+      socket.end(JSON.stringify({ error: 'UPGRADE_REQUIRED' }) + '\n')
+      return
+    }
     const sid = randomUUID(),
       challenge = randomUUID()
     const timer = setTimeout(() => socket.destroy(), 4000)
@@ -193,20 +199,21 @@ export function host(origin: string) {
     const send = listen(socket, (m) => {
       current()
       if (!peers.has(sid)) {
-        if (typeof m.nonce !== 'string' || m.proof !== mac('peer', profile, challenge, m.nonce))
-          return socket.destroy()
+        if (m.version !== 3) return void socket.end(JSON.stringify({ error: 'UPGRADE_REQUIRED' }) + '\n')
+        if (typeof m.nonce !== 'string' || m.proof !== mac('peer', accessScope, profile, challenge, m.nonce)) return socket.destroy()
         clearTimeout(timer)
         peers.set(sid, { send, socket })
-        send({ sid, welcome: mac('host', profile, m.nonce, sid) })
+        send({ sid, welcome: mac('host', accessScope, profile, m.nonce, sid) })
       } else writeNative({ ...m, sid })
     })
-    send({ challenge })
+    send({ challenge, version: 3 })
   })
   server.on('listening', () => {
     chmodSync(endpoint(profile), 0o600)
-    put('profile-' + install + '-' + profile, { profile })
+    if (incompatible) return
+    put('profile-' + install + '-' + profile, { profile, protocol: 3 })
     bound = true
-    writeNative({ control: 'ready', install, grant: mac('grant', profile) })
+    writeNative({ control: 'ready', version: 3, install, grant: mac('grant', accessScope, profile) })
   })
   // Probe a stale socket once. A live endpoint always wins.
   let retried = false
@@ -239,11 +246,23 @@ export function host(origin: string) {
       packet = JSON.parse(chunk.data)
       chunk = undefined
     }
-    if (packet.control === 'hello' && !profile && packet.version === 2 && valid(packet.profile)) {
+    if (packet.control === 'hello' && !profile && valid(packet.profile)) {
       profile = packet.profile
-      approved = packet.grant === mac('grant', profile)
-      if (!approved) return writeNative({ control: 'invite', code: invitation() })
-    } else if (profile && !approved && packet.control === 'pair') {
+      const saved = get('profile-' + install + '-' + profile)
+      if (packet.version !== 3) {
+        incompatible = true
+        // A registered legacy extension may advertise a version error to the CLI.
+        // This endpoint never registers a peer, sends CDP, or replaces the grant.
+        if (saved?.profile === profile && [mac('grant', profile), mac('grant', accessScope, profile)].includes(packet.grant))
+          server.listen(endpoint(profile))
+        return writeNative({ control: 'upgrade', version: 3 })
+      }
+      // The v2 pairing panel already disclosed signed-in page control. Exchange a
+      // verified, registered legacy grant once, under the same extension origin.
+      const legacy = saved?.profile === profile && saved.protocol === undefined && packet.grant === mac('grant', profile)
+      approved = packet.grant === mac('grant', accessScope, profile) || legacy
+      if (!approved) return writeNative({ control: 'invite', version: 3, code: invitation() })
+    } else if (profile && !incompatible && !approved && packet.control === 'pair') {
       if (!packet.code || packet.code !== invitation())
         return writeNative({ control: 'invite', code: invitation() })
       unlinkSync(join(home, 'pairing'))
@@ -266,7 +285,7 @@ export function host(origin: string) {
   let code = invitation()
   setInterval(() => {
     current()
-    if (!approved && profile && code !== invitation()) {
+    if (!incompatible && !approved && profile && code !== invitation()) {
       code = invitation()
       writeNative({ control: 'invite', code })
     }
@@ -284,7 +303,7 @@ export function host(origin: string) {
     }
   })
   process.stdin.on('end', () => {
-    if (bound) server.close()
+    if (server.listening) server.close()
     process.exit()
   })
   process.stdout.on('error', () => process.exit(1))
@@ -298,7 +317,7 @@ export type Bridge = {
 export async function connectBridge(
   profile: string,
   onEvent: (m: Event) => void,
-  onDisconnect: () => void,
+  onDisconnect: (reason: string) => void,
 ): Promise<Bridge> {
   const { mac, install } = identity()
   const nonce = randomUUID()
@@ -309,14 +328,19 @@ export async function connectBridge(
     let ready = false
     socket.on('close', () => {
       clearTimeout(timer)
+      const reason = registry().install === install ? 'CONNECTION_LOST' : 'PAIRING_REVOKED'
       reject(new Error('PROFILE_OFFLINE'))
-      if (ready) onDisconnect()
-      for (const fn of pending.values()) fn({ error: 'PROFILE_OFFLINE' })
+      if (ready) onDisconnect(reason)
+      for (const fn of pending.values()) fn({ error: reason })
     })
     const send = listen(socket, (m) => {
       if (!ready) {
-        if (m.challenge) return send({ nonce, proof: mac('peer', profile, m.challenge, nonce) })
-        if (m.welcome !== mac('host', profile, nonce, m.sid)) return socket.destroy()
+        if (m.error === 'UPGRADE_REQUIRED' || (m.challenge && m.version !== 3)) {
+          reject(new Error('UPGRADE_REQUIRED'))
+          return socket.destroy()
+        }
+        if (m.challenge) return send({ version: 3, nonce, proof: mac('peer', accessScope, profile, m.challenge, nonce) })
+        if (m.welcome !== mac('host', accessScope, profile, nonce, m.sid)) return socket.destroy()
         ready = true
         clearTimeout(timer)
         resolve({
@@ -337,6 +361,7 @@ export async function connectBridge(
             })
           },
           forward(page, body) {
+            if (identity().install !== install) return socket.destroy()
             send({ op: 'cdp', page, body })
           },
           close() {

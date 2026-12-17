@@ -1,0 +1,87 @@
+import { ClientSession } from './playwright/clientSession.js'
+import { TabRegistry } from './playwright/tabRegistry.js'
+import { ChromeListeners } from './playwright/chromeListeners.js'
+import { check, fail, leases, lookup, mine, versions } from './state.js'
+
+const listeners = new ChromeListeners()
+const registry = new TabRegistry(listeners)
+listeners.setEnabled(true)
+export const recovered = registry.ready
+
+export function generation(x) {
+  return (versions.get(x.id) || 0) + '/' + x.frames
+}
+
+// Native Messaging carries one official CDP channel per immutable page handle.
+class NativeClientChannel {
+  closed = false
+  constructor(member) {
+    this.member = member
+  }
+  send(body) {
+    const x = this.member
+    if (this.closed || x.done || x.task.stopping || leases.get(x.id) !== x) return
+    if (body.method === 'Page.javascriptDialogOpening') {
+      x.dialog = true
+      x.action?.onDialog?.()
+    }
+    if (body.method === 'Page.javascriptDialogClosed') x.dialog = false
+    if (['Page.frameAttached', 'Page.frameDetached', 'Page.frameNavigated', 'Page.navigatedWithinDocument'].includes(body.method)) x.frames++
+    x.task.send({ sid: x.task.sid, page: x.page, event: 'cdp', body })
+  }
+  close() {
+    if (this.closed) return
+    this.closed = true
+    this.onClose?.()
+  }
+}
+
+export function bind(x, tab, onLost) {
+  check(x)
+  const channel = new NativeClientChannel(x)
+  const session = new ClientSession(channel, registry, {
+    protocolVersion: 3, clientName: 'Aside', background: true, closeTabsOnDisconnect: false,
+  }, (command) => {
+    check(x)
+    const { method, sessionId, action } = command
+    if (channel.closed) fail('DETACHED')
+    if (!sessionId && !['Browser.getVersion', 'Browser.setDownloadBehavior', 'Target.setAutoAttach', 'Target.getTargetInfo'].includes(method)) fail('DENIED')
+    if (method === 'Page.handleJavaScriptDialog') fail('DIALOG_PENDING')
+    if (method.startsWith('Input.') && !action) fail('DENIED')
+    if (action) {
+      if (x.action?.key !== action) fail('STALE_REF')
+      if (x.action.generation !== generation(x) || x.dialog) {
+        x.action.stale = true
+        fail('STALE_REF')
+      }
+      if (method.startsWith('Input.') || (x.action.scriptedInput && method === 'Runtime.callFunctionOn')) x.action.dispatched = true
+    }
+    if (sessionId && method === 'Target.setAutoAttach' && command.params?.autoAttach)
+      command.params = { ...command.params, filter: [{ type: 'iframe' }, { exclude: true }] }
+  })
+  session.onDebuggerDetached = (tabId, reason) => {
+    if (reason === 'canceled_by_user') return onLost(tabId, 'USER_STOPPED')
+    void lookup(tabId).then(tab => {
+      if (leases.get(tabId) === x && !x.done) return onLost(tabId, tab ? 'DETACHED' : 'TARGET_CLOSED')
+    })
+  }
+  registry.claim(tab, session)
+  x.channel = channel
+  session.didInitialize()
+}
+
+export function route({ sid, page, body }, respond) {
+  try {
+    const x = mine(sid, page)
+    if (!x.channel || x.channel.closed) fail('DETACHED')
+    x.channel.onMessage(body)
+  } catch (error) {
+    respond({ sid, page, event: 'cdp', body: { id: body.id, sessionId: body.sessionId, error: { message: error.message } } })
+  }
+}
+
+export async function detach(x) {
+  if (!x.channel) return
+  x.channel.close()
+  await registry.release(x.id)
+}
