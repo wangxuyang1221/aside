@@ -1,0 +1,452 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { installProbe } from "./attached.mjs";
+export { journeyFixture } from "./journey-fixtures.mjs";
+
+function one(items, name) {
+  assert.equal(items?.length, 1, "Expected one " + name);
+  return items[0];
+}
+
+// Match complete strings against independent glyph masks rendered on the
+// observer's blank desk. The input is the image block returned over stdio.
+async function verifyPixels(observer, image, labels) {
+  const mismatches = await observer.evaluate(async ({ data, labels, width, height }) => {
+    const blob = await (await fetch("data:image/png;base64," + data)).blob();
+    const bitmap = await createImageBitmap(blob);
+    if (bitmap.width !== width || bitmap.height !== height) return ["dimensions"];
+    const ctx = new OffscreenCanvas(width, height).getContext("2d");
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    const mask = new OffscreenCanvas(400, 30).getContext("2d");
+    mask.font = "bold 20px monospace";
+    return labels.filter(([text, x, y, w = 300]) => {
+      if (x + w > width || y - 22 < 0 || y + 8 > height) return true;
+      // Match the glyph rasterization on opaque dark backgrounds in Chrome.
+      const [r, g, b] = ctx.getImageData(x, y - 22, 1, 1).data;
+      mask.fillStyle = "rgb(" + r + "," + g + "," + b + ")";
+      mask.fillRect(0, 0, w, 30);
+      mask.fillStyle = "#fff";
+      mask.fillText(text, 0, 22);
+      const expected = mask.getImageData(0, 0, w, 30).data;
+      const actual = ctx.getImageData(x, y - 22, w, 30).data;
+      let error = 0, ink = 0;
+      for (let i = 0; i < expected.length; i += 4) {
+        const lit = expected[i] > 145;
+        if (lit) ink++;
+        if (lit !== (actual[i] > 145)) error++;
+      }
+      return ink < 30 || error > 3;
+    }).map(([text]) => text);
+  }, { data: image.data, labels, width: image.width, height: image.height });
+  assert.deepEqual(mismatches, [], "Unverified screenshot text: " + mismatches.join(", "));
+}
+
+function wire(client, sentinel) {
+  const events = [];
+  async function raw(name, args) {
+    assert.ok(!JSON.stringify(args).includes(sentinel), "Synthetic secret entered MCP input");
+    const start = performance.now();
+    const result = await client.callToolRaw(name, args);
+    assert.ok(!JSON.stringify(result).includes(sentinel), "Synthetic secret entered MCP output");
+    if (process.env.ASIDE_JOURNEY_TRACE === "1") {
+      const { title, nodes, frames, pointable, width, height, change, focus, pages, code } = result.structuredContent;
+      console.log("  " + name, JSON.stringify({ title, nodes, frames, pointable, width, height, change, focus, pages, code }));
+    }
+    events.push({ name, ms: Math.round(performance.now() - start), code: result.structuredContent.code });
+    return result;
+  }
+  async function call(name, args) {
+    const result = await raw(name, args);
+    assert.ok(!result.isError, name + " failed: " + result.content[0].text);
+    return result.structuredContent;
+  }
+  async function screenshot(page, op, after) {
+    const result = await raw("screenshot", { tab: page.tab, op, after });
+    assert.ok(!result.isError, "Screenshot failed: " + result.content[0].text);
+    const shot = result.structuredContent;
+    assert.equal(shot.document, page.document);
+    assert.equal(shot.tab, page.tab);
+    assert.equal(shot.title, page.title);
+    assert.equal(shot.url, page.url);
+    const block = one(result.content.filter(b => b.type === "image"), "screenshot");
+    assert.equal(block.mimeType, "image/png");
+    return { ...shot, data: block.data };
+  }
+  return { events, raw, call, screenshot };
+}
+
+async function finish(w, task, pages) {
+  const { pages: done } = await w.call("end", { task, action: { kind: "finish" }, op: "done" });
+  for (const page of pages) {
+    const row = one(done.filter(t => t.item === page.item), "released member");
+    assert.equal(row.tabId, page.tabId);
+    assert.equal(row.retained, true, "Borrowed site tab must be retained");
+    assert.equal(row.detached, true, "Borrowed site tab must be detached");
+  }
+}
+
+const panel = { x: 250, y: 60, w: 660, h: 450 };
+const host = { by: "pixel", x: 95, y: 103, region: { x: 20, y: 84, w: 180, h: 40 } };
+
+async function desktop(h, w, browser, samples) {
+  const { context, sw, observer } = browser;
+  const { baseUrl } = h.fixture;
+  const neighbor = await h.openTrackedTab(context, sw, baseUrl + "/journey/neighbor");
+  assert.equal(await neighbor.page.locator("h1").innerText(), "Hosts 1");
+  const target = await h.openTrackedTab(context, sw, baseUrl + "/journey/h5");
+  const token = await target.page.evaluate(() => window.docToken);
+  assert.ok(token);
+  const geometry = () => target.page.evaluate(() => ({
+    width: innerWidth, height: innerHeight, outerWidth, outerHeight, x: scrollX, y: scrollY,
+    scale: visualViewport.scale, dpr: devicePixelRatio,
+  }));
+  const original = await geometry();
+  await installProbe(sw);
+  const listing = await w.call("tabs", {});
+  const row = one(listing.tabs.filter(t => t.tab === listing.current), "current H5");
+  assert.ok(row.control && row.active);
+  assert.equal(row.title, "H5 workspace");
+  assert.equal(row.url, baseUrl + "/journey/h5");
+  assert.equal(row.tabId, target.tabId);
+  const page = await w.call("bind", { source: { kind: "tab", tab: row.tab }, op: "desk.bind" });
+  assert.equal(page.tabId, target.tabId);
+  let image = await w.screenshot(page, "desk.first");
+  // Chrome's debugger notification can resize the viewport during the first
+  // capture. Only a fresh, pointable viewport authorizes the first input.
+  for (let retry = 0; !image.pointable && retry < 2; ++retry)
+    image = await w.screenshot(page, "desk.geometry." + retry);
+  const stable = await geometry();
+  console.log("  H5 geometry=" + JSON.stringify({ original, stable }));
+  assert.equal(image.pointable, true, "No pointable view");
+  assert.deepEqual([image.width, image.height], [stable.width, stable.height]);
+  assert.deepEqual([stable.outerWidth, stable.outerHeight], [original.outerWidth, original.outerHeight]);
+  if (samples) {
+    await stress(h, w, page, target.page, observer);
+  } else {
+    await verifyPixels(observer, image, [["Remote workspace", 20, 36], ["Home", 280, 100], ["Hosts", 40, 112, 155]]);
+    async function step(op, at, labels, gesture = { kind: "click" }) {
+      assert.equal(image.pointable, true, "Expected pointable before " + op);
+      const result = await w.call("pointer", { view: image.view, op, at, gesture });
+      assert.equal(result.tab, page.tab);
+      image = await w.screenshot(page, op + ".result", { op, region: panel, ms: 5000 });
+      if (gesture.kind === "wheel") {
+        const wheels = await target.page.evaluate(() => window.wheels);
+        console.log("  Wheel events=" + JSON.stringify(wheels));
+        assert.deepEqual(wheels, [[640, 420, 0, 600, true]]);
+      }
+      assert.equal(image.change, "settled", op + " did not settle");
+      await verifyPixels(observer, image, labels);
+    }
+    const hosts = ["h-17", "h-32", "h-49", "h-51"];
+    await step("desk.hosts", host, [["Hosts 4", 280, 100], ...hosts.map((id, i) => [id, 282, 140 + 44 * i])]);
+    const hostsCalls = w.events.length;
+    assert.ok(hostsCalls <= 8);
+    const count = w.events.length;
+    const first = Array.from({ length: 9 }, (_, i) => "cluster-" + (i + 1));
+    const second = Array.from({ length: 6 }, (_, i) => "cluster-" + (i + 9));
+    const last = ["cluster-11", "cluster-12", "cluster-13", "cluster-14", "cluster-15"];
+    const rows = (ids, step) => ids.map((id, i) => [id, 282, 140 + i * step]);
+    await verifyPixels(observer, image, [["Clusters", 40, 176, 160]]);
+    await step("desk.clusters", { by: "pixel", x: 95, y: 166 },
+      [["Clusters 1/2", 280, 100], ...rows(first, 42), ["Next", 40, 240, 150]]);
+    await step("desk.next", { by: "pixel", x: 90, y: 230 },
+      [["Clusters 2/2", 280, 100], ...rows(second, 64)]);
+    await step("desk.scroll", { by: "pixel", x: 640, y: 420 },
+      [["Clusters 2/2 end", 280, 100], ...rows(last, 64), ["Open", 765, 396, 90]],
+      { kind: "wheel", dx: 0, dy: 600 });
+    assert.equal(new Set([...first, ...second, ...last]).size, 15);
+    assert.ok(w.events.length - count <= 12);
+    const details = w.events.length;
+    await step("desk.detail", { by: "pixel", x: 780, y: 385, region: { x: 270, y: 369, w: 595, h: 40 } },
+      [["Cluster details", 280, 100], ["cluster-15", 280, 160], ["Zone east-4 / healthy", 280, 210]]);
+    const actual = await target.page.evaluate(() => [actions, dispatches, docToken]);
+    assert.deepEqual(actual[0], ["Hosts 4", "Clusters 1/2", "Clusters 2/2", "Clusters 2/2 end", "Cluster details"]);
+    assert.deepEqual(actual[1], [[95, 103, true], [95, 166, true], [90, 230, true], [780, 385, true]]);
+    assert.equal(actual[2], token);
+    await finish(w, page.task, [page]);
+    assert.ok(w.events.length - details <= 5);
+    // The native debugger notice persists for several seconds after detach.
+    const detached = performance.now();
+    await h.waitUntil(async () => {
+      const now = await geometry();
+      return Object.entries(original).every(([key, value]) => now[key] === value);
+    }, 10000, 50, "Chrome did not restore the H5 viewport after finish");
+    console.log("  H5 viewport restored after " + Math.round(performance.now() - detached) + " ms");
+    console.log("  B4=4 unique hosts (" + hostsCalls + " calls) B5=15 unique clusters, last row verified in detail, events=" + JSON.stringify(w.events));
+  }
+  const changes = await sw.evaluate(() => globalThis.__asideProbe.events.filter(e =>
+    e.method === "active" || e.method === "created" || e.method === "attach"));
+  assert.deepEqual(changes.map(e => [e.method, e.tabId]), [["attach", target.tabId]]);
+  assert.equal(await neighbor.page.locator("h1").innerText(), "Hosts 1");
+}
+
+async function stress(h, w, page, app, observer) {
+  let first = 0;
+  const cdp = await app.context().newCDPSession(app);
+  const shot = after => w.screenshot(page, h.nextOp(), after);
+  const prepare = (delay, i) => app.evaluate(([delay, seed]) => prepare(delay, seed), [delay, i]);
+  const click = async image => {
+    assert.equal(image.pointable, true);
+    return w.raw("pointer", { op: h.nextOp(), view: image.view, at: host, gesture: { kind: "click" } });
+  };
+  const sent = () => app.evaluate(() => dispatches.slice());
+  const allowed = ["STALE_IMAGE", "SCENE_CHANGED", "VIEW_CHANGED", "UNSUPPORTED_GEOMETRY", "USER_EDITED"];
+  function rejected(result) {
+    assert.equal(result.isError, true);
+    assert.ok(allowed.includes(result.structuredContent.code), JSON.stringify(result.structuredContent));
+    assert.equal(result.structuredContent.effect, "none");
+  }
+  for (let i = 0; i < 100; ++i) {
+    const delay = 80 + Math.round(((i * 37) % 100) * 1720 / 99);
+    await prepare(delay, i);
+    for (let retry = 0; ; retry++) {
+      const image = await shot();
+      await verifyPixels(observer, image, [["Hosts", 40, 112, 150], ["Ready " + i, 280, 100]]);
+      const result = await click(image);
+      if (!result.isError) {
+        first += retry === 0 ? 1 : 0;
+        const outcome = await shot({ op: result.structuredContent.op, region: panel, ms: 5000 });
+        assert.equal(outcome.change, "settled", "seed=" + i);
+        await verifyPixels(observer, outcome, [["Hosts 4", 280, 100], ["h-51", 282, 272]]);
+        assert.deepEqual(await sent(), [[95, 103, true]]);
+        break;
+      }
+      rejected(result);
+      assert.deepEqual(await sent(), []);
+      assert.ok(retry < 2, "Too many refusals, seed=" + i);
+    }
+    if ((i + 1) % 20 === 0) console.log("  H5 dynamic samples=" + (i + 1) + " first=" + first);
+  }
+  const zoom = pageScaleFactor => cdp.send("Emulation.setPageScaleFactor", { pageScaleFactor });
+  for (let i = 0; i <= 100; ++i) {
+    const kind = i === 100 ? "motion" : ["row", "overlay", "zoom", "user"][i % 4];
+    await prepare(80, i);
+    const image = await shot();
+    if (kind === "zoom") await zoom(1.5);
+    else if (kind === "user") await app.mouse.click(930, 525);
+    else await app.evaluate(kind => interfere(kind), kind);
+    const before = await sent();
+    try {
+      const result = await click(image);
+      assert.deepEqual(await sent(), before, "Wrong dispatch " + kind + " seed=" + i);
+      rejected(result);
+    } finally {
+      if (kind === "zoom") await zoom(1);
+    }
+  }
+  await cdp.detach();
+  await finish(w, page.task, [page]);
+  console.log("  H5 first=" + first + "/100 final=100/100 wrong=0/100 continuous-motion=rejected");
+  assert.ok(first >= 95);
+}
+
+function authorizedForm(profile, base, auth, value) {
+  return {
+    alias: "fixture.login", kind: "field", profile, origins: [base, base, auth], selector: "#access",
+    type: "password", action: auth + "/journey/connect", expires: Date.now() + 300000, value,
+  };
+}
+
+async function ssh(h, w, browser, sentinel) {
+  const { context, sw, observer } = browser;
+  const { baseUrl: base, crossSiteBaseUrl: auth } = h.fixture;
+  const url = base + "/journey/portal";
+  const target = await h.openTrackedTab(context, sw, url);
+  const portal = target.page;
+  const docToken = await portal.evaluate(() => window.docToken);
+  assert.ok(docToken);
+  await installProbe(sw);
+  const found = await w.call("tabs", { query: "Workspace portal" });
+  assert.equal(found.next, null);
+  const source = one(found.tabs.filter(t => t.url === url && t.control), "portal");
+  assert.equal(source.tabId, target.tabId);
+  const page = await w.call("bind", { op: "portal.bind", source: { kind: "tab", tab: source.tab } });
+  const { tab, task } = page;
+  assert.equal(page.tabId, target.tabId);
+  async function see(value) {
+    const tree = await w.call("snapshot", { tab, values: true, wait: {
+      kind: "all", conditions: [{ test: "text", value }], ms: 5000,
+    } });
+    assert.equal(tree.document, page.document);
+    assert.equal(tree.tab, tab);
+    assert.equal(tree.url, url);
+    assert.ok(!tree.next);
+    return tree;
+  }
+  function field(tree, name, role, origins, grant = false) {
+    const node = one(tree.nodes.filter(n => n.name === name && (!role || n.role === role)), name);
+    assert.ok(node.ref, "Missing reference for " + name);
+    if (grant) assert.equal(node.grantMatch, true);
+    const chain = [];
+    for (let id = node.frame; id;) {
+      const frame = one(tree.frames.filter(f => f.id === id), "frame for " + name);
+      assert.ok(frame.accessible && frame.document);
+      chain.unshift(frame.origin);
+      assert.ok(chain.length <= tree.frames.length);
+      id = frame.parent;
+    }
+    assert.deepEqual(chain, origins, "Wrong frame chain for " + name);
+    return { by: "ref", value: node.ref, frame: node.frame };
+  }
+  const inner = [base, base], login = [base, base, auth];
+  async function click(tree, at, op) {
+    const result = await w.call("pointer", { op, view: tree.view, at, gesture: { kind: "click" } });
+    assert.equal(result.tab, tab);
+  }
+  let d = await see("Workspace A");
+  const workspace = field(d, "Workspace A", "row", inner);
+  assert.ok(d.nodes.find(n => n.ref === workspace.value).states?.some(s => /collapsed|expanded.*false/.test(s)));
+  await click(d, workspace, "portal.expand");
+  d = await see("Web SSH");
+  await click(d, field(d, "Web SSH", "button", inner), "portal.web");
+  d = await see("Connect");
+  const protocol = await w.call("fill", { op: "portal.protocol", view: d.view, fields: [
+    { target: field(d, "Protocol", "combobox", login), value: { kind: "select", by: "label", values: ["SSH"] } },
+  ] });
+  assert.equal(protocol.completed, 1);
+  d = await see("Connect");
+  const grant = { kind: "grant", alias: "fixture.login" };
+  const filled = await w.call("fill", { op: "portal.form", view: d.view, fields: [
+    { target: field(d, "Account", "textbox", login), value: { kind: "text", text: "demo" } },
+    { target: field(d, "Access", undefined, login, true), value: grant },
+  ] });
+  assert.equal(filled.completed, 2);
+  assert.equal(filled.tab, tab);
+  d = await see("Connect");
+  const frame = portal.frame({ url: auth + "/journey/auth" });
+  const decoy = portal.frame({ url: auth + "/journey/decoy" });
+  assert.ok((await frame.locator("#access").inputValue()) === sentinel, "Wrong synthetic grant delivered");
+  assert.equal(await decoy.locator("#access").inputValue(), "");
+  await click(d, field(d, "Connect", "button", login), "portal.submit");
+  const state = await w.call("status", { task, popup: { from: tab, op: "portal.submit", ms: 5000 } });
+  const candidate = one(state.tabs.filter(t => t.access === "popup" && t.opener === tab &&
+    t.originOp === "portal.submit"), "related popup");
+  assert.ok(candidate.document);
+  assert.equal(candidate.url, base + "/journey/console");
+  const popup = one(context.pages().filter(p => p.url() === candidate.url), "Chrome popup");
+  const token = await popup.evaluate(() => window.docToken);
+  assert.ok(token);
+  const shell = await w.call("bind", { op: "shell.bind", source: { kind: "tab", tab: candidate.tab, task } });
+  assert.equal(shell.document, candidate.document);
+  assert.equal(shell.task, task);
+  assert.notEqual(shell.tab, tab);
+  let image = await w.screenshot(shell, "shell.first");
+  assert.ok(image.focus?.receiver, "Terminal lacks input focus");
+  await verifyPixels(observer, image, [["Console connected", 20, 40], ["Welcome", 20, 100], ["ready 0 >", 20, 145]]);
+  assert.deepEqual(await frame.evaluate(() => [writes, submits]), [1, 1]);
+  assert.deepEqual(await portal.evaluate(() => [installs, docToken]), [0, docToken]);
+  const created = await sw.evaluate(() => globalThis.__asideProbe.events.filter(e => e.method === "created").map(e => e.tabId));
+  assert.deepEqual(created, [shell.tabId]);
+  const loginCalls = w.events.length;
+  assert.ok(loginCalls <= 18);
+  const answers = [["alpha", "OK 17"], ["beta", "OK 83"], ["gamma", "OK 29"]];
+  const { role: receiverRole } = image.focus;
+  for (const [i, [query, answer]] of answers.entries()) {
+    assert.ok(image.focus?.receiver);
+    assert.ok(image.focus.frame);
+    assert.equal(image.focus.role, receiverRole);
+    assert.equal(await popup.evaluate(() => document.activeElement.tagName), "TEXTAREA");
+    const op = "shell.query." + i;
+    const write = await w.call("keys", {
+      op, view: image.view, stroke: { kind: "text", text: "fixture " + query, enter: true },
+    });
+    assert.equal(write.tab, shell.tab);
+    image = await w.screenshot(shell, "shell.result." + i, {
+      op, region: { x: 12, y: 65, w: 150, h: 100 }, ms: 5000,
+    });
+    assert.equal(image.change, "settled");
+    await verifyPixels(observer, image, [[answer, 20, 100], ["ready " + (i + 1) + " >", 20, 145]]);
+  }
+  await popup.locator("input").focus();
+  const rejected = await w.raw("keys", { op: "shell.refuse", view: image.view, stroke: { kind: "text", text: "refuse" } });
+  assert.equal(rejected.isError, true);
+  assert.equal(rejected.structuredContent.code, "FOCUS_CHANGED");
+  assert.equal(await popup.locator("input").inputValue(), "");
+  assert.deepEqual(await popup.evaluate(() => [docToken, queries]), [token, answers.map(([id]) => "fixture " + id)]);
+  await finish(w, task, [page, shell]);
+  assert.ok(w.events.length - loginCalls <= 12);
+  assert.equal(await popup.evaluate(() => window.docToken), token);
+  assert.equal(await portal.evaluate(() => window.docToken), docToken);
+  console.log("  B3 portal=" + loginCalls + " follow-up=" + (w.events.length - loginCalls) + " events=" + JSON.stringify(w.events));
+
+  // Adversarial checks are separate from the positive path's call budget.
+  const follow = await w.call("tabs", { query: "Workspace portal" });
+  const again = await w.call("bind", { op: "check.bind", source: { kind: "tab", tab: one(follow.tabs, "portal").tab } });
+  const fresh = () => w.call("snapshot", { tab: again.tab });
+  for (const [alias, name, origins] of [
+    ["fixture.login", "Access", login],
+    ["fixture.wrong-frame", "Other access", [base, auth]],
+    ["fixture.expired", "Access", login],
+  ]) {
+    const tree = await fresh();
+    const node = tree.nodes.find(n => n.name === name);
+    // Password controls without a grant can be absent from the accessibility tree.
+    const target = node?.ref ? field(tree, name, undefined, origins) : {
+      by: "selector", value: "#access", frame: one(tree.frames.filter(f => f.origin === auth &&
+        (tree.frames.find(p => p.id === f.parent)?.parent ? 3 : 2) === origins.length), "login frame").id,
+    };
+    const denied = await w.raw("fill", { op: h.nextOp(), view: tree.view, fields: [{ target, value: { kind: "grant", alias } }] });
+    assert.equal(denied.isError, true, "Grant should be rejected: " + alias);
+    assert.ok(["DENIED", "GRANT_REQUIRED"].includes(denied.structuredContent.code));
+    assert.equal(denied.structuredContent.completed ?? 0, 0);
+    assert.equal(await decoy.locator("#access").inputValue(), "");
+    assert.deepEqual(await frame.evaluate(() => [writes, submits]), [1, 1]);
+  }
+  const tree = await fresh();
+  await w.call("pointer", {
+    op: "check.double", view: tree.view, at: field(tree, "Open two previews", "button", [base]), gesture: { kind: "click" },
+  });
+  const previews = await w.call("status", { task: again.task, popup: { from: again.tab, op: "check.double", ms: 5000 } });
+  const options = previews.tabs.filter(t => t.access === "popup" && t.opener === again.tab);
+  assert.equal(new Set(options.map(t => t.tab)).size, 2, "Ambiguous popups collapsed to one");
+  assert.ok(options.every(t => t.url === base + "/journey/neighbor"));
+  const redirect = await fresh();
+  await w.call("pointer", {
+    op: "check.redirect", view: redirect.view, at: field(redirect, "Open redirected preview", "button", [base]),
+    gesture: { kind: "click" },
+  });
+  const redirects = await w.call("status", { task: again.task, popup: { from: again.tab, op: "check.redirect", ms: 5000 } });
+  const landed = one(redirects.tabs.filter(t => t.opener === again.tab && t.originOp === "check.redirect"), "redirected popup");
+  assert.equal(landed.url, base + "/redirect-target");
+  const proof = await w.call("bind", { op: "check.landed", source: { kind: "tab", task: again.task, tab: landed.tab } });
+  assert.equal(proof.document, landed.document);
+  assert.equal(proof.title, "Redirect Target Ready");
+  await finish(w, again.task, [again, proof]);
+  console.log("  B3 denied exhausted, wrong frame and expired grants, two unclaimed candidates and a 302");
+}
+
+export async function runJourney(h, mode) {
+  const { tracker, fixture, scratch, headed, McpClient, cliPath } = h;
+  const userDataDir = join(scratch, "chrome");
+  const { pairingCode } = h.setupProfile(userDataDir, scratch);
+  const profile = await h.launchProfile(tracker, fixture, { userDataDir, asideHome: scratch, headed });
+  const { context, sw, deskTabId, extId } = profile;
+  const pairing = new McpClient(scratch, tracker, cliPath, { cwd: scratch });
+  await pairing.initialize();
+  const { deskRow } = await h.pairViaPopup(context, extId, pairingCode, pairing, deskTabId, sw);
+  await pairing.close();
+  const sentinel = "synthetic-" + randomUUID();
+  const field = authorizedForm(deskRow.profile, fixture.baseUrl, fixture.crossSiteBaseUrl, sentinel);
+  const policy = mode !== "ssh" ? undefined : { grants: [
+    field, { ...field, alias: "fixture.wrong-frame" }, { ...field, alias: "fixture.expired", expires: Date.now() - 1 },
+  ] };
+  const cwd = join(scratch, "workspace");
+  mkdirSync(cwd);
+  const client = new McpClient(scratch, tracker, cliPath, { cwd, root: cwd, policy });
+  const w = wire(client, sentinel);
+  console.log("  chrome=" + profile.browser.pid + " mcp=" + client.pid + " scratch=" + scratch);
+  const observer = one(context.pages().filter(p => p.url() === fixture.baseUrl + "/desk"), "observer");
+  try {
+    await client.initialize();
+    const browser = { context, sw, observer };
+    if (mode === "ssh") await ssh(h, w, browser, sentinel);
+    else await desktop(h, w, browser, mode === "h5-samples");
+    assert.deepEqual(readdirSync(cwd), [], "Unexpected intermediate files in workspace");
+  } finally {
+    await client.close();
+    assert.ok(!client.stderrChunks.join("").includes(sentinel), "Synthetic secret leaked in stderr");
+  }
+}

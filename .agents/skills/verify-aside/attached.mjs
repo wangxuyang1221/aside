@@ -45,6 +45,11 @@ export async function installProbe(sw) {
   await sw.evaluate(() => {
     const probe = globalThis.__asideProbe = { events: [], gate: null, upstream: false, legacy: false };
     const record = (method, tabId, detail) => probe.events.push({ method, tabId, detail });
+    // Playwright itself may set target.attached. Inject a consistent occupancy
+    // observation alongside each failed attach, leaving real target IDs intact.
+    const targets = chrome.debugger.getTargets.bind(chrome.debugger);
+    chrome.debugger.getTargets = async () => (await targets()).map(target =>
+      probe.failure && target.tabId === probe.failure.tabId ? { ...target, attached: probe.failure.busy } : target);
     chrome.tabs.onCreated.addListener(tab => record("created", tab.id));
     chrome.tabs.onActivated.addListener(info => record("active", info.tabId));
     chrome.windows.onFocusChanged.addListener(id => record("focus", null, id));
@@ -67,6 +72,12 @@ export async function installProbe(sw) {
           probe.legacy ||= stack.includes("/cdp.js");
         }
         record(method, id, method === "sendCommand" || method === "update" ? command : undefined);
+        if (method === "attach" && probe.failure?.tabId === id) {
+          const { busy } = probe.failure;
+          probe.failure = null;
+          record("injected", id, method);
+          return Promise.reject(new Error(busy ? "Another debugger is already attached to the tab" : "Synthetic attach failure"));
+        }
         const result = call(...args);
         if (method !== probe.gate) return result;
         probe.gate = null;
@@ -111,24 +122,43 @@ export async function runScenarios(h) {
   const activate = id => sw.evaluate(tabId => chrome.tabs.update(tabId, { active: true }), id);
   const open = path => openTrackedTab(context, sw, baseUrl + path);
   const row = async (tabId, c = client, profile = profileId) => {
-    const found = (await findAll(c)).rows.find(r => r.profile === profile && r.tabId === tabId);
+    const inventory = await findAll(c);
+    const found = inventory.tabs.find(r => r.profile === profile && r.tabId === tabId);
     verify(found, "Missing original tab " + tabId);
     return found;
   };
-  const begin = async (args = {}, c = client) => (await c.callToolOk("aside_begin", {
-    v: 3, profile: profileId, window: deskWindowId, ...args,
+  const begin = async (args = {}, c = client) => (await c.callToolOk("begin", {
+    profile: profileId, window: deskWindowId, ...args,
   })).task;
-  const write = (name, task, args = {}, c = client) => c.callToolOk(name, { task, op: nextOp(name), ...args });
+  const end = (task, action = { kind: "finish" }, c = client) =>
+    c.callToolOk("end", { task, op: nextOp(), action });
+  const group = (task, action, c = client) => c.callToolOk("group", { task, op: nextOp(), action });
+  const bindArgs = (task, tab) => ({ source: { kind: "tab", task, tab }, op: nextOp() });
+  const borrow = (task, tab, c = client) => c.callToolOk("bind", bindArgs(task, tab));
+  const create = (task, url, keep = "result", c = client) =>
+    c.callToolOk("bind", { source: { kind: "new", task, url, keep }, op: nextOp() });
   const claim = async (task, id, c = client) => {
-    const result = await write("aside_claim", task, { candidate: (await row(id, c)).candidate }, c);
+    const result = await borrow(task, (await row(id, c)).tab, c);
     assert.equal(result.tabId, id, "Claim changed tab identity");
     return result;
   };
-  const snap = page => client.callToolOk("browser_snapshot", { page });
-  const target = (page, snapshot, role = "button", label = "Record check") => ({
-    page, revision: snapshot.revision, target: extractRef(snapshot.snapshot, role, label), op: nextOp(),
+  const status = (task, popup) => client.callToolOk("status", { task, popup });
+  const snap = (tab, args = {}) => client.callToolOk("snapshot", { tab, ...args });
+  const waitText = (tab, value) => snap(tab, { wait: { kind: "all", conditions: [{ test: "text", value }], ms: 5000 } });
+  const ref = (snapshot, role, label) => ({ by: "ref", value: extractRef(snapshot, role, label) });
+  const target = (snapshot, role = "button", label = "Record check") => ({
+    view: snapshot.view, at: ref(snapshot, role, label), op: nextOp(), gesture: { kind: "click" },
   });
-  const click = async (page, label) => client.callToolOk("browser_click", target(page, await snap(page), "button", label));
+  const follow = (snapshot, label) => ({
+    view: snapshot.view, to: { kind: "link", target: ref(snapshot, "link", label), where: "new" }, op: nextOp(),
+  });
+  const click = async (tab, label) => client.callToolOk("pointer", target(await snap(tab), "button", label));
+  const newMember = async (task, result) => {
+    assert.ok(result.newTab, "Missing new tab after link follow");
+    const member = (await status(task)).tabs.find(t => t.tab === result.newTab);
+    assert.equal(member?.access, "control");
+    return member;
+  };
   const events = () => sw.evaluate(() => globalThis.__asideProbe.events);
   const reset = () => sw.evaluate(() => { globalThis.__asideProbe.events.length = 0; });
   const attached = id => sw.evaluate(async tabId => {
@@ -157,7 +187,7 @@ export async function runScenarios(h) {
       } finally {
         await sw.evaluate(() => {
           const probe = globalThis.__asideProbe;
-          probe.gate = null;
+          probe.gate = probe.failure = null;
           probe.resume?.();
           probe.resume = null;
         }).catch(() => {});
@@ -189,8 +219,12 @@ export async function runScenarios(h) {
       await focus(video.tabId);
       await reset();
       const task = await begin();
-      const { page } = await claim(task, video.tabId);
+      const { tab: page } = await claim(task, video.tabId);
       const { start, state } = await playVideo(page, video.page);
+      const empty = await begin();
+      const short = (await row(deskTabId)).tab;
+      const scan = await client.callToolOk("tabs", { limit: 1 });
+      assert.ok(short && scan.next && (await client.callToolOk("status")).tasks.includes(empty));
       await noFocusChange(video.tabId);
       const started = Date.now();
       console.log("watch started", JSON.stringify({ tab: video.tabId, windowFocused: true,
@@ -207,14 +241,131 @@ export async function runScenarios(h) {
         previous = s;
       }
       verify(Date.now() - started > 900_000 && previous.time - start.time > 900, "Less than 15 minutes of playback.");
-      verify((await row(video.tabId)).busy && await connected(video.tabId), "Idle session lost its owner or debugger.");
+      const live = await client.callToolOk("status");
+      assert.deepEqual(live.tasks, [task], "The idle empty task was not collected or a live task was lost");
+      await client.callToolError("tabs", { cursor: scan.next }, "STALE_CURSOR");
+      await client.callToolError("bind", bindArgs(task, short), "STALE_CANDIDATE");
+      verify((await row(video.tabId)).owner?.own && await connected(video.tabId), "Idle session lost its owner or debugger.");
       await click(page);
       assert.equal((await readPageState(video.page)).clickCount, 1);
-      await write("aside_finish", task);
+      await end(task);
       verify(!(await connected(video.tabId)) && !(await attached(video.tabId)) && (await state()).playing, "Finish did not detach cleanly and leave video playing.");
       return "seconds=" + Math.floor((Date.now() - started) / 1000);
     });
     return ok;
+  }
+
+  const add = (task, tab, c = client) => group(task, { kind: "add", tab }, c);
+  const seal = (task, expected, c = client) =>
+    group(task, { kind: "seal", includeBorrowed: true, expected }, c);
+  const nativeGroup = async tabId => sw.evaluate(async id => {
+    const groupId = await chrome.tabs.group({ tabIds: [id] });
+    await chrome.tabGroups.update(groupId, { title: "Existing project", color: "red" });
+    return groupId;
+  }, tabId);
+  const reference = (inventory, groupId) => {
+    const ref = inventory.groups.find(g => g.id === groupId && g.profile === profileId)?.ref;
+    verify(typeof ref === "string" && ref, "Missing groupRef for existing group.");
+    return ref;
+  };
+  await scenario("attached-direct-show", async () => {
+    const original = await open("/home");
+    const id = original.tabId;
+    await original.page.locator("#draft").fill("preserve-during-show");
+    const before = await readPageState(original.page);
+    const gid = await nativeGroup(id);
+    const layout = await getGroupInfo(sw, gid);
+    await focus(deskTabId);
+    const dimensions = () => sw.evaluate(async id => {
+      const { top, left, width, height } = await chrome.windows.get(id);
+      return { top, left, width, height };
+    }, deskWindowId);
+    const size = await dimensions();
+    await reset();
+    const { tab } = await row(id);
+    const args = { tab, op: nextOp() };
+    const start = Date.now();
+    const shown = await client.callToolOk("show", args);
+    assert.ok(shown.shown && shown.active && shown.focused && shown.at >= start && shown.at <= Date.now());
+    assert.equal(shown.tabId, id);
+    assert.equal(shown.window, deskWindowId);
+    assert.equal((await getTabInfo(sw, id)).active, true);
+    assert.ok(front() && (await getWindowInfo(sw, deskWindowId)).focused);
+    assert.deepEqual((await events()).filter(e => e.method === "update").map(e => e.tabId), [id]);
+    await activate(deskTabId);
+    const offset = (await events()).length;
+    assert.deepEqual(await client.callToolOk("show", args), shown);
+    const receipt = await client.callToolOk("receipt", { scope: tab, op: args.op });
+    assert.equal(receipt.state, "settled");
+    assert.equal(receipt.effect, "done");
+    await client.callToolError("show", { tab, op: nextOp() }, "STALE_CANDIDATE");
+    assert.equal((await getTabInfo(sw, deskTabId)).active, true);
+    assert.deepEqual((await events()).slice(offset).filter(e => e.method === "update"), []);
+    assert.deepEqual((await events()).filter(e => ["group", "create", "created", "attach"].includes(e.method)), []);
+    assert.deepEqual((await client.callToolOk("status")).tasks, []);
+    assert.equal((await row(id)).owner, undefined);
+    assert.deepEqual(await dimensions(), size);
+    assert.deepEqual(await readPageState(original.page), before);
+    assert.equal((await getTabInfo(sw, id)).groupId, gid);
+    assert.deepEqual(await getGroupInfo(sw, gid), layout);
+    return "direct show updates=1, replays=0, attaches=0, remaining tasks=0";
+  });
+
+  await scenario("attached-show-user-interruption", async () => {
+    const original = await open("/issue");
+    await focus(deskTabId);
+    const { tab } = await row(original.tabId);
+    await reset();
+    await sw.evaluate(() => { globalThis.__asideProbe.gate = "update"; });
+    const args = { tab, op: nextOp() };
+    const pending = client.callToolOk("show", args);
+    void pending.catch(() => {});
+    await waitUntil(async () => (await events()).some(e => e.method === "held" && e.tabId === original.tabId),
+      3000, 20, "Show did not activate the target.");
+    await activate(deskTabId);
+    await sw.evaluate(() => globalThis.__asideProbe.resume());
+    const shown = await pending;
+    assert.ok(!shown.shown && !shown.active && shown.reason);
+    assert.equal((await client.callToolOk("receipt", { scope: tab, op: args.op })).effect, "partial");
+    assert.deepEqual(await client.callToolOk("show", args), shown);
+    assert.deepEqual((await events()).filter(e => e.method === "update").map(e => e.tabId), [original.tabId, deskTabId]);
+    assert.equal((await getTabInfo(sw, deskTabId)).active, true);
+    assert.deepEqual((await client.callToolOk("status")).tasks, []);
+  });
+
+  for (const busy of [false, true]) {
+    await scenario(busy ? "attached-debugger-busy" : "attached-acquire-failure", async () => {
+      const original = await open("/issue");
+      const { tabId } = original;
+      await original.page.locator("#draft").fill("preserve-across-attach-failure");
+      const before = await readPageState(original.page);
+      const task = await begin();
+      const layout = await add(task, (await row(tabId)).tab);
+      await sw.evaluate(failure => { globalThis.__asideProbe.failure = failure; }, { tabId, busy });
+      const args = bindArgs(task, layout.tab);
+      const failure = await client.callToolError("bind", args, busy ? "DEBUGGER_BUSY" : "ATTACH_FAILED");
+      assert.match(failure.stage, /attach/i);
+      assert.ok(failure.pages.some(p => p.tabId === tabId && p.retained), "Failed attach lost tab " + tabId + ": " + JSON.stringify(failure.pages));
+      assert.deepEqual(await client.callToolError("bind", args), failure);
+      assert.equal((await events()).filter(e => e.method === "attach").length, 1);
+      const receipt = await client.callToolOk("receipt", { scope: task, op: args.op });
+      assert.equal(receipt.cause, failure.code);
+      assert.equal(receipt.stage, failure.stage);
+      assert.equal(receipt.state, "settled");
+      assert.ok(receipt.report.pages.some(p => p.tabId === tabId && p.retained));
+      assert.equal(await attached(tabId), false);
+      const remaining = (await status(task)).tabs.filter(t => t.tabId === tabId);
+      assert.equal(remaining.length, 1);
+      assert.equal(remaining[0].access, "layout");
+      await client.callToolError("snapshot", { tab: remaining[0].tab });
+      await client.callToolError("show", { tab: failure.pages[0].item, op: nextOp() });
+      assert.equal((await getTabInfo(sw, tabId)).groupId, layout.group);
+      const resumed = await borrow(task, remaining[0].tab);
+      assert.equal(resumed.tabId, tabId);
+      await end(task);
+      assert.deepEqual(await readPageState(original.page), before);
+      assert.equal(await attached(tabId), false);
+    });
   }
 
   await scenario("attached-shared-foreground", async () => {
@@ -223,22 +374,26 @@ export async function runScenarios(h) {
     await focus(id);
     const before = await readPageState(home.page);
     const initial = await row(id);
-    verify(initial.active && initial.focused && initial.control !== "unavailable", "Active inventory disagrees with Chrome.");
-    const read = await client.callToolOk("aside_read", { candidate: initial.candidate });
-    verify(!read.page && JSON.stringify(read).includes("Repository Home"), "Read must not grant control.");
+    verify(initial.active && initial.control && (await findAll(client)).windows.some(w =>
+      w.profile === profileId && w.id === initial.window && w.focused), "Active inventory disagrees with Chrome.");
+    const read = await client.callToolOk("read", { tab: initial.tab });
+    verify(read.tab === initial.tab && read.text.includes("Repository Home"), "Read must not grant control.");
     await reset();
     const task = await begin();
-    const { page } = await claim(task, id);
+    const { tab: page } = await claim(task, id);
     verify(await connected(id) && await attached(id), "No extension debugger attachment observed on the claimed tab.");
     const edit = home.page.locator("#draft");
     await edit.fill("human");
-    const observed = await snap(page);
-    verify(observed.snapshot.includes("human"), "Snapshot missed human input.");
-    await client.callToolOk("browser_type", { ...target(page, observed, "textbox", "Draft note"), text: "agent" });
+    const observed = await snap(page, { values: true });
+    verify(observed.nodes.some(n => n.role === "textbox" && n.value === "human"), "Snapshot missed human input.");
+    await client.callToolOk("fill", { view: observed.view, op: nextOp(), fields: [
+      { target: ref(observed, "textbox", "Draft note"), value: { kind: "text", text: "agent" } },
+    ] });
     assert.equal(await edit.inputValue(), "agent");
-    await client.callToolOk("browser_select_option", {
-      ...target(page, await snap(page), "combobox", "Priority"), values: ["High"],
-    });
+    const priority = await snap(page);
+    await client.callToolOk("fill", { view: priority.view, op: nextOp(), fields: [
+      { target: ref(priority, "combobox", "Priority"), value: { kind: "select", values: ["High"] } },
+    ] });
     assert.equal(await home.page.locator("#priority").inputValue(), "High");
     await edit.fill("human-final");
     const selected = await home.page.evaluate(() => ({ focused: document.hasFocus(), input: document.activeElement.id }));
@@ -248,12 +403,13 @@ export async function runScenarios(h) {
     await activate(deskTabId);
     await reset();
     const background = await home.page.evaluate(() => ({ focused: document.hasFocus(), visibility: document.visibilityState }));
-    const action = target(page, await snap(page));
-    const performed = await client.callToolOk("browser_click", action);
-    assert.deepEqual(await client.callToolOk("browser_click", action), performed);
-    await client.callToolError("browser_click", { ...action, target: "different-node" }, "OP_CONFLICT");
-    const receipt = await client.callToolOk("aside_receipt", { task, op: action.op });
-    assert.equal(receipt.state, "observed");
+    const action = target(await snap(page));
+    const performed = await client.callToolOk("pointer", action);
+    assert.deepEqual(await client.callToolOk("pointer", action), performed);
+    await client.callToolError("pointer", { ...action, at: { by: "ref", value: "different-node" } }, "OP_CONFLICT");
+    const receipt = await client.callToolOk("receipt", { scope: task, op: action.op });
+    assert.equal(receipt.state, "settled");
+    assert.equal(receipt.effect, "done");
     await noFocusChange(deskTabId);
     const after = await readPageState(home.page);
     assert.equal(after.clickCount, 1);
@@ -264,7 +420,7 @@ export async function runScenarios(h) {
     await click(page);
     await home.page.evaluate(() => window.scrollTo(0, 322));
     await reset();
-    await write("aside_finish", task);
+    await end(task);
     const final = await readPageState(home.page);
     verify(!(await attached(id)), "Debugger remained attached after finish.");
     verify(await sw.evaluate(() => globalThis.__asideProbe.upstream && !globalThis.__asideProbe.legacy &&
@@ -276,19 +432,6 @@ export async function runScenarios(h) {
     return JSON.stringify({ headed, tab: id, upstream: true, selected, background, clicks: final.clickCount, scrollY: final.scrollY });
   });
 
-  const add = (task, candidate, c = client) => write("aside_group", task, { action: "add", candidate }, c);
-  const seal = (task, expected, c = client) =>
-    write("aside_keep", task, { scope: "group", includeBorrowed: true, expected }, c);
-  const nativeGroup = async tabId => sw.evaluate(async id => {
-    const groupId = await chrome.tabs.group({ tabIds: [id] });
-    await chrome.tabGroups.update(groupId, { title: "Existing project", color: "red" });
-    return groupId;
-  }, tabId);
-  const reference = (inventory, groupId) => {
-    const ref = inventory.first.groups.find(g => g.id === groupId && g.profile === profileId)?.groupRef;
-    verify(typeof ref === "string" && ref, "Missing groupRef for existing group.");
-    return ref;
-  };
   await scenario("attached-existing-group-and-continuation", async () => {
     const issues = await open("/issue");
     const groupId = await nativeGroup(issues.tabId);
@@ -305,27 +448,29 @@ export async function runScenarios(h) {
     await reset();
     const inventory = await findAll(client);
     const groupRef = reference(inventory, groupId);
-    const task = await begin({ groupRef });
+    const task = await begin({ group: { kind: "existing", ref: groupRef } });
     const expected = [];
     for (const { tabId } of originals) {
-      const candidate = inventory.rows.find(r => r.tabId === tabId).candidate;
+      const candidate = inventory.tabs.find(r => r.tabId === tabId).tab;
       const member = await add(task, candidate);
       assert.equal(member.tabId, tabId);
-      assert.equal(member.groupId, groupId);
-      assert.equal(member.active, tabId === home.tabId, "Group receipt must read back active state");
+      assert.equal(member.group, groupId);
+      const layout = (await status(task)).tabs.find(t => t.tab === member.tab);
+      assert.equal(layout?.active, tabId === home.tabId, "Status must read back active state");
       if (tabId === issues.tabId) assert.equal(member.placement, "alreadyGrouped");
-      verify(!member.page && member.member, "Layout add must grant a member only.");
-      expected.push(member.member);
+      assert.equal(layout.access, "layout");
+      assert.equal(layout.item, member.item);
+      expected.push(member.tab);
     }
     const kept = await seal(task, expected);
-    const finished = await write("aside_finish", task);
+    const finished = await end(task);
     const delivered = await findAll(client);
     for (const [index, tab] of originals.entries()) {
       const id = tab.tabId;
-      const entry = delivered.rows.find(r => r.tabId === id);
-      verify(entry && !entry.busy && entry.groupId === groupId, "Original missing or still held after delivery.");
-      verify(kept.members.some(m => m.tabId === id && m.groupId === groupId) &&
-        finished.pages.some(m => m.tabId === id && m.retained && m.groupId === groupId), "Missing delivery receipt.");
+      const entry = delivered.tabs.find(r => r.tabId === id);
+      verify(entry && !entry.owner && entry.group === groupId, "Original missing or still held after delivery.");
+      verify(kept.members.includes(expected[index]) &&
+        finished.pages.some(m => m.tabId === id && m.retained && m.group === groupId), "Missing delivery receipt.");
       assert.deepEqual(await readPageState(tab.page), states[index]);
       const info = await getTabInfo(sw, id);
       assert.equal(info.groupId, groupId);
@@ -343,17 +488,17 @@ export async function runScenarios(h) {
     const other = await open("/doc");
     await sw.evaluate(({ id, groupId }) => chrome.tabs.group({ tabIds: [id], groupId }), { id: other.tabId, groupId });
     const otherState = await readPageState(other.page);
-    const owner = await begin({ groupRef });
+    const owner = await begin({ group: { kind: "existing", ref: groupRef } });
     const otherClaim = await claim(owner, other.tabId);
     const peer = new McpClient(asideHome, tracker);
     try {
       await peer.initialize();
       await focus(home.tabId);
       await reset();
-      const followup = await begin({ groupRef: reference(await findAll(peer), groupId) }, peer);
-      const result = await write("aside_open", followup, { url: baseUrl + "/research-1" }, peer);
-      const receipt = await seal(followup, [result.member], peer);
-      const done = await write("aside_finish", followup, {}, peer);
+      const followup = await begin({ group: { kind: "existing", ref: reference(await findAll(peer), groupId) } }, peer);
+      const result = await create(followup, baseUrl + "/research-1", "result", peer);
+      const receipt = await seal(followup, [result.tab], peer);
+      const done = await end(followup, undefined, peer);
       const ids = originals.map(t => t.tabId).concat(other.tabId);
       for (const report of [receipt, done]) {
         assert.deepEqual(report.unmanaged.map(m => m.tabId ?? m).sort(), [...ids].sort(), "Unmanaged group members omitted");
@@ -367,11 +512,11 @@ export async function runScenarios(h) {
         assert.equal((await getTabInfo(sw, tab.tabId)).groupId, groupId);
       }
       assert.deepEqual(await readPageState(other.page), otherState);
-      verify((await row(other.tabId, peer)).busy, "Another task lost its member.");
-      await click(otherClaim.page);
+      verify((await row(other.tabId, peer)).owner, "Another task lost its member.");
+      await click(otherClaim.tab);
       assert.equal((await readPageState(other.page)).clickCount, 1);
       await noFocusChange(home.tabId);
-      await write("aside_finish", owner);
+      await end(owner);
       return "group=" + groupId + ", added=" + result.tabId + ", unmanaged=3";
     } finally {
       await peer.close();
@@ -383,24 +528,27 @@ export async function runScenarios(h) {
       const first = await open("/home");
       const second = await open("/issue");
       const task = await begin();
-      const a = await add(task, (await row(first.tabId)).candidate);
-      const b = await add(task, (await row(second.tabId)).candidate);
-      assert.equal(a.groupId, b.groupId);
-      verify(a.groupId >= 0, "First add did not create a real group.");
-      const expected = [a.member, b.member];
+      const a = await add(task, (await row(first.tabId)).tab);
+      const b = await add(task, (await row(second.tabId)).tab);
+      assert.equal(a.group, b.group);
+      verify(a.group >= 0, "First add did not create a real group.");
+      const expected = [a.tab, b.tab];
       if (phase === "finish") await seal(task, expected);
       await sw.evaluate(id => chrome.tabs.ungroup(id), second.tabId);
       if (phase === "seal") {
-        const failure = await client.callToolError("aside_keep", {
-          task, op: nextOp(), scope: "group", includeBorrowed: true, expected,
+        const failure = await client.callToolError("group", {
+          task, op: nextOp(), action: { kind: "seal", includeBorrowed: true, expected },
         }, "DELIVERY_MISMATCH");
-        verify(failure.retained?.pages?.some(p => p.member === b.member && p.reason),
+        verify(failure.pages?.some(p => p.item === b.item && p.reason),
           "Missing promised member lacks a per-page explanation.");
-        await write("aside_finish", task);
+        await end(task);
       } else {
-        const report = await write("aside_finish", task);
-        verify(report.delivered === false && report.pages.some(p => p.member === b.member &&
-          p.groupId === -1 && p.disposition !== "kept-group"), "Missing promised member did not trigger partial delivery.");
+        const op = nextOp();
+        const failure = await client.callToolError("end", { task, op, action: { kind: "finish" } }, "DELIVERY_MISMATCH");
+        assert.ok(failure.pages.some(p => p.item === b.item && p.reason));
+        const { report } = await client.callToolOk("receipt", { scope: task, op });
+        verify(report.delivered === false && report.pages.some(p => p.item === b.item &&
+          p.group === -1 && p.disposition !== "kept-group"), "Missing promised member did not trigger partial delivery.");
       }
       assert.equal((await getTabInfo(sw, second.tabId)).groupId, -1, "User layout was overwritten");
     });
@@ -412,62 +560,67 @@ export async function runScenarios(h) {
     const origin = await open("/portal");
     await focus(origin.tabId);
     const task = await begin();
-    const { page } = await claim(task, origin.tabId);
+    const { tab: page } = await claim(task, origin.tabId);
     await click(page, "Account menu");
-    await client.callToolOk("browser_click", target(page, await snap(page), "link", "My Favorites"));
-    await client.callToolOk("browser_wait", { page, expect: { text: "Personal Favorites: user-42" }, timeout: 5000 });
+    await client.callToolOk("pointer", target(await snap(page), "link", "My Favorites"));
+    await waitText(page, "Personal Favorites: user-42");
     const saved = await readPageState(origin.page);
     const reorder = origin.page.getByRole("button", { name: "Save Beta again" });
     await reset();
-    async function rejectStaleFirstItem(name, options = {}) {
+    function order(snapshot) {
+      assert.ok(snapshot.nodes.some(n => (n.name ?? n.text)?.includes("Saved most recently first")));
+      return snapshot.nodes.filter(n => n.role === "link" && n.name?.startsWith("Saved Item ")).map(n => n.name);
+    }
+    async function rejectStaleFirstItem(name) {
       const before = await snap(page);
-      verify(before.snapshot.includes("Saved most recently first") &&
-        before.snapshot.indexOf("Saved Item Alpha") < before.snapshot.indexOf("Saved Item Beta"), "Incorrect favorites order.");
-      const stale = target(page, before, "link", "Saved Item Alpha");
+      assert.deepEqual(order(before), ["Saved Item Alpha", "Saved Item Beta"]);
+      const stale = name === "navigate" ? follow(before, "Saved Item Alpha") : target(before, "link", "Saved Item Alpha");
       await reorder.click();
-      await client.callToolError(name, { ...stale, ...options }, "STALE_REF");
+      await client.callToolError(name, stale, "STALE_REF");
       const after = await readPageState(origin.page);
       assert.equal(after.href, saved.href, name + " navigated the favorites tab.");
       assert.equal(after.docToken, saved.docToken, name + " replaced the favorites document.");
       assert.equal((await events()).filter(e => e.method === "created").length, 0, name + " opened a tab.");
       const current = await snap(page);
-      verify(current.snapshot.indexOf("Saved Item Beta") < current.snapshot.indexOf("Saved Item Alpha"),
-        "Snapshot did not reflect reordering.");
+      assert.deepEqual(order(current), ["Saved Item Beta", "Saved Item Alpha"]);
       return current;
     }
-    const reordered = await rejectStaleFirstItem("browser_follow", { where: "new" });
+    const reordered = await rejectStaleFirstItem("navigate");
     // The fixture swaps both links in place. Restore Alpha before taking an independent click snapshot.
-    await client.callToolOk("browser_click", target(page, reordered, "button", "Save Beta again"));
-    const current = await rejectStaleFirstItem("browser_click");
-    const follow = { ...target(page, current, "link", "Saved Item Beta"), where: "new" };
-    const result = await client.callToolOk("browser_follow", follow);
-    await client.callToolOk("browser_wait", { page: result.page, expect: { text: "Saved Item Beta" }, timeout: 5000 });
+    await client.callToolOk("pointer", target(reordered, "button", "Save Beta again"));
+    const current = await rejectStaleFirstItem("pointer");
+    const result = await newMember(task, await client.callToolOk("navigate", follow(current, "Saved Item Beta")));
+    await waitText(result.tab, "Saved Item Beta");
     const video = context.pages().find(p => p.url() === baseUrl + "/video/beta");
     verify(video && (await getTabInfo(sw, result.tabId)).url === video.url(), "Video ID and actual result disagree.");
     await noFocusChange(origin.tabId);
     assert.equal((await events()).filter(e => e.method === "created").length, 1);
-    const show = { task, member: result.member, op: nextOp("show") };
-    const receipt = await client.callToolOk("aside_show", show);
-    verify(receipt.active && receipt.focused && receipt.tabId === result.tabId, "Show did not confirm selected tab and focused window.");
+    const show = { tab: result.tab, op: nextOp("show") };
+    const receipt = await client.callToolOk("show", show);
+    verify(receipt.shown && receipt.active && receipt.focused && receipt.tabId === result.tabId, "Show did not confirm selected tab and focused window.");
     verify((await getTabInfo(sw, result.tabId)).active && (await getWindowInfo(sw, deskWindowId)).focused &&
       front(), "Chrome did not show result.");
-    const { state, start } = await playVideo(result.page, video);
+    const { state, start } = await playVideo(result.tab, video);
     await activate(origin.tabId);
     await reset();
-    await client.callToolOk("aside_show", show);
-    await click(result.page);
+    await client.callToolOk("show", show);
+    await click(result.tab);
     await noFocusChange(origin.tabId);
-    await write("aside_finish", task);
+    await end(task);
     assert.equal((await readPageState(origin.page)).docToken, saved.docToken);
     assert.equal((await readPageState(video)).clickCount, 1);
-    const final = await state();
+    // The fixture produces 5 fps. Finish can complete before the next frame.
+    const final = await waitUntil(async () => {
+      const s = await state();
+      return (!s.playing || s.doc !== start.doc || s.time > start.time) && s;
+    }, 2500, 50, "Playback did not advance after finish.");
     verify(final.playing && final.time > start.time && final.doc === start.doc, "Playback or document lost after finish.");
     assert.equal((await getTabInfo(sw, result.tabId)).active, false);
     await noFocusChange(origin.tabId);
     return "source=" + origin.tabId + ", result=" + result.tabId + ", video=beta, playing=" + final.playing;
   });
 
-  const idle = id => waitUntil(async () => !(await row(id)).busy, 6000, 100, "Stopped tab remained occupied.");
+  const idle = id => waitUntil(async () => !(await row(id)).owner, 6000, 100, "Stopped tab remained occupied.");
   const rejected = ["USER_STOPPED", "TASK_ENDED", "STALE", "DETACHED", "OUTCOME_UNKNOWN"];
   const checkNoNewWrites = async offset => {
     const bad = (await events()).slice(offset).filter(e =>
@@ -479,10 +632,10 @@ export async function runScenarios(h) {
   async function blockedClick(original, page) {
     // Force an actual actionability wait. A disabled button cannot receive a click.
     await original.page.evaluate(() => { document.querySelector("#action").disabled = true; });
-    const args = target(page, await snap(page));
+    const args = target(await snap(page));
     const offset = (await events()).length;
     let settled = false;
-    const pending = client.callToolRaw("browser_click", args).finally(() => { settled = true; });
+    const pending = client.callToolRaw("pointer", args).finally(() => { settled = true; });
     await waitUntil(async () => (await events()).slice(offset).filter(e => e.tabId === original.tabId &&
       e.detail === "Runtime.callFunctionOn").length >= 2, 2500, 30, "No in-flight Playwright action observed.");
     verify(!settled, "Click settled before the simulated user action.");
@@ -494,7 +647,7 @@ export async function runScenarios(h) {
     await focus(original.tabId);
     await reset();
     const task = await begin();
-    const { page } = await claim(task, original.tabId);
+    const { tab: page } = await claim(task, original.tabId);
     const first = await blockedClick(original, page);
     await original.page.locator("#draft").fill("human-during-wait");
     assert.equal((await getTabInfo(sw, original.tabId)).active, true);
@@ -514,15 +667,15 @@ export async function runScenarios(h) {
       document.querySelector("#action").disabled = false;
     });
     const outcome = await stale.pending;
-    verify(outcome.isError && JSON.parse(outcome.content[0].text).code === "STALE_REF",
+    verify(outcome.isError && outcome.structuredContent.code === "STALE_REF",
       "An in-flight old route reference was not rejected as stale: " +
-      (outcome.isError ? JSON.parse(outcome.content[0].text).code : "success"));
+      (outcome.isError ? outcome.structuredContent.code : "success"));
     const afterStale = (await readPageState(original.page)).clickCount;
     assert.equal(afterStale, firstClicks);
     const afterStaleWrites = await inputs();
     assert.deepEqual(afterStaleWrites, firstWrites, "Stale click dispatched input");
     await click(page);
-    await write("aside_finish", task);
+    await end(task);
     const final = await readPageState(original.page);
     assert.equal(final.docToken, before.docToken);
     assert.equal(final.href, baseUrl + "/home?filter=another");
@@ -546,31 +699,35 @@ export async function runScenarios(h) {
 
   await scenario("attached-unknown-navigation-finish", async () => {
     const task = await begin();
-    const uncertain = await write("aside_open", task, { url: baseUrl + "/same", disposition: "temporary" });
-    const scratch = await write("aside_open", task, { url: baseUrl + "/temp-scratch", disposition: "temporary" });
-    const result = await write("aside_open", task, { url: baseUrl + "/work-result" });
-    const { page, tabId } = uncertain;
-    const args = { page, revision: (await snap(page)).revision, op: nextOp(), url: baseUrl + "/redirect-target" };
+    const uncertain = await create(task, baseUrl + "/same", "temporary");
+    const scratch = await create(task, baseUrl + "/temp-scratch", "temporary");
+    const result = await create(task, baseUrl + "/work-result");
+    const { tab, tabId } = uncertain;
+    const args = { view: (await snap(tab)).view, op: nextOp(), to: { kind: "url", url: baseUrl + "/redirect-target" } };
     const held = fixture.holdResponse("/redirect-target");
     try {
       await reset();
-      const error = await client.callToolError("browser_navigate", args, "OUTCOME_UNKNOWN", 22_000);
+      const error = await client.callToolError("navigate", args, "OUTCOME_UNKNOWN", 22_000);
       verify(held.pending(), "The browser never requested the delayed document.");
-      assert.deepEqual(await client.callToolError("browser_navigate", args, "OUTCOME_UNKNOWN", 2500), error);
-      const { pages } = await write("aside_finish", task);
+      assert.deepEqual(await client.callToolError("navigate", args, "OUTCOME_UNKNOWN", 2500), error);
+      const receipt = await client.callToolOk("receipt", { scope: task, op: args.op });
+      assert.equal(receipt.effect, "unknown");
+      assert.equal(receipt.state, "settled");
+      assert.equal(error.effect, "unknown");
+      const { pages } = await end(task);
       const navigations = (await events()).filter(e => e.method === "update" && e.detail?.url || e.detail === "Page.navigate");
       assert.deepEqual(navigations.map(e => e.tabId), [tabId], "Expected exactly one navigation across retries");
-      for (const [opened, disposition, retained, effect] of [
-        [uncertain, "handed-back", true, "unknown"],
-        [scratch, "closed", false, undefined],
-        [result, "kept", true, undefined],
+      for (const [opened, disposition, retained] of [
+        [uncertain, "handed-back", true],
+        [scratch, "closed", false],
+        [result, "kept", true],
       ]) {
-        const row = pages.find(p => p.member === opened.member);
+        const row = pages.find(p => p.item === opened.item);
         assert.ok(row, "Missing finish receipt for tab " + opened.tabId);
         const { exists } = await getTabInfo(sw, opened.tabId);
         assert.deepEqual({ tabId: row.tabId, disposition: row.disposition, retained: row.retained,
-          effect: row.effect, detached: row.detached, exists },
-          { tabId: opened.tabId, disposition, retained, effect, detached: true, exists: retained });
+          detached: row.detached, exists },
+          { tabId: opened.tabId, disposition, retained, detached: true, exists: retained });
       }
       return JSON.stringify({ error: error.code, navigations: navigations.length, handedBack: tabId,
         effect: "unknown", closed: scratch.tabId, kept: result.tabId });
@@ -585,27 +742,27 @@ export async function runScenarios(h) {
     const task = await begin();
     const a = await claim(task, original.tabId);
     const b = await claim(task, sibling.tabId);
-    const { args, pending } = await blockedClick(original, a.page);
-    const stop = { task, op: nextOp("stop"), member: a.member };
-    const halted = await client.callToolOk("aside_stop", stop, 2500);
-    verify(halted.stopped && halted.reason === "USER_STOPPED", "Page stop did not report explicit cancellation.");
+    const { args, pending } = await blockedClick(original, a.tab);
+    const stop = { task, op: nextOp("stop"), action: { kind: "stop", tab: a.tab } };
+    const halted = await client.callToolOk("end", stop, 2500);
+    verify(halted.pages.some(p => p.tabId === original.tabId && p.retained && p.detached), "Page stop did not report explicit cancellation.");
     const offset = (await events()).length;
     await original.page.evaluate(() => { document.querySelector("#action").disabled = false; });
     const outcome = await pending;
-    verify(outcome.isError && rejected.includes(JSON.parse(outcome.content[0].text).code), "In-flight write did not report interruption.");
-    assert.deepEqual(await client.callToolOk("aside_stop", stop), halted);
+    verify(outcome.isError && rejected.includes(outcome.structuredContent.code), "In-flight write did not report interruption.");
+    assert.deepEqual(await client.callToolOk("end", stop), halted);
     await idle(original.tabId);
-    await client.callToolError("browser_click", args, rejected);
-    await client.callToolError("browser_click", { ...args, op: nextOp() }, "USER_STOPPED");
-    await client.callToolError("aside_claim", { task, candidate: (await row(original.tabId)).candidate, op: nextOp() }, "USER_STOPPED");
+    await client.callToolError("pointer", args, rejected);
+    await client.callToolError("pointer", { ...args, op: nextOp() }, "USER_STOPPED");
+    await client.callToolError("bind", bindArgs(task, (await row(original.tabId)).tab), "USER_STOPPED");
     await sleep(400);
     await checkNoNewWrites(offset);
     assert.equal((await readPageState(original.page)).clickCount, 0);
-    await click(b.page);
+    await click(b.tab);
     assert.equal((await readPageState(sibling.page)).clickCount, 1);
-    await write("aside_stop", task);
+    await end(task, { kind: "stop" });
     await idle(sibling.tabId);
-    await client.callToolError("browser_snapshot", { page: b.page }, "USER_STOPPED");
+    await client.callToolError("snapshot", { tab: b.tab }, "USER_STOPPED");
     return "post-stop writes=0, sibling clicks=1";
   });
 
@@ -615,16 +772,16 @@ export async function runScenarios(h) {
   ]) {
     await scenario("attached-stop-during-" + phase, async () => {
       const origin = await open("/spa");
-      const task = await begin(phase.startsWith("follow-") ? { name: "Follow results" } : {});
-      let name = "aside_claim";
-      let args = { task, op: nextOp(), candidate: (await row(origin.tabId)).candidate };
+      const task = await begin(phase.startsWith("follow-") ? { group: { kind: "new", name: "Follow results" } } : {});
+      let name = "bind";
+      let args = bindArgs(task, (await row(origin.tabId)).tab);
       let member;
       if (phase !== "attach") {
         const source = await claim(task, origin.tabId);
-        member = source.member;
-        await click(source.page, "Advance to Step 2");
-        name = "browser_follow";
-        args = { ...target(source.page, await snap(source.page), "link", "Continue to Redirect Target"), where: "new" };
+        member = source.tab;
+        await click(source.tab, "Advance to Step 2");
+        name = "navigate";
+        args = follow(await snap(source.tab), "Continue to Redirect Target");
       }
       await reset();
       await sw.evaluate(name => { globalThis.__asideProbe.gate = name; }, gate);
@@ -632,7 +789,7 @@ export async function runScenarios(h) {
       const held = await waitUntil(async () => (await events()).find(e => e.method === "held"), 4000, 30,
         "Did not observe the requested asynchronous Chrome operation.");
       const offset = (await events()).length;
-      const stop = client.callToolOk("aside_stop", { task, member, op: nextOp() }, 2500);
+      const stop = client.callToolOk("end", { task, action: { kind: "stop", tab: member }, op: nextOp() }, 2500);
       // Attach rejection handling immediately while the fixture is still held.
       void stop.catch(() => {});
       // Cleanup may legitimately await the delayed Chrome reply. Deliver it after
@@ -643,11 +800,11 @@ export async function runScenarios(h) {
       } else await sleep(300);
       await sw.evaluate(() => globalThis.__asideProbe.resume());
       const halted = await stop;
-      verify(halted.stopped && halted.reason === "USER_STOPPED", "Stop did not confirm cancellation.");
+      verify(halted.pages.some(p => p.tabId === origin.tabId && p.retained), "Stop did not retain the source.");
       const outcome = await pending;
       await checkNoNewWrites(offset);
       verify(outcome.isError, "A late operation delivered a live handle after stop.");
-      const error = JSON.parse(outcome.content[0].text);
+      const error = outcome.structuredContent;
       await idle(origin.tabId);
       assert.deepEqual(await client.callToolError(name, args), error);
       await sleep(300);
@@ -662,11 +819,12 @@ export async function runScenarios(h) {
       const hasResult = member && gate !== "getAll";
       assert.deepEqual(created, hasResult ? [held.tabId] : []);
       if (!hasResult) return;
-      assert.equal(error.retained?.tabId, held.tabId, "Error receipt omitted or misidentified the retained result tab");
-      assert.equal(error.retained.retained, true);
-      const receipt = await client.callToolOk("aside_receipt", { task, op: args.op });
-      assert.equal(receipt.retained?.tabId, held.tabId);
-      if (error.retained.page) await client.callToolError("browser_snapshot", { page: error.retained.page }, rejected);
+      const retained = error.pages?.find(p => p.tabId === held.tabId);
+      assert.equal(retained?.retained, true, "Missing retained result tab " + held.tabId + ": " + JSON.stringify(error.pages));
+      const receipt = await client.callToolOk("receipt", { scope: task, op: args.op });
+      assert.equal(receipt.state, "settled");
+      assert.ok(receipt.report?.pages.some(p => p.item === retained.item && p.tabId === held.tabId && p.retained));
+      await client.callToolError("snapshot", { tab: retained.item });
       await idle(held.tabId);
       if (phase === "follow-ready") assert.equal((await getTabInfo(sw, held.tabId)).groupId, -1);
       return "source=" + origin.tabId + ", retained=" + held.tabId + ", code=" + error.code + ", post-stop writes=0";
@@ -675,21 +833,20 @@ export async function runScenarios(h) {
 
   await scenario("attached-stop-after-follow-delivery", async () => {
     const origin = await open("/spa");
-    const task = await begin({ name: "Follow results" });
+    const task = await begin({ group: { kind: "new", name: "Follow results" } });
     const source = await claim(task, origin.tabId);
-    await click(source.page, "Advance to Step 2");
-    const result = await client.callToolOk("browser_follow", {
-      ...target(source.page, await snap(source.page), "link", "Continue to Redirect Target"), where: "new",
-    });
-    assert.notEqual(result.member, source.member);
+    await click(source.tab, "Advance to Step 2");
+    const result = await newMember(task, await client.callToolOk("navigate",
+      follow(await snap(source.tab), "Continue to Redirect Target")));
+    assert.notEqual(result.tab, source.tab);
     const group = (await getTabInfo(sw, origin.tabId)).groupId;
     assert.ok(group >= 0 && (await getTabInfo(sw, result.tabId)).groupId === group);
-    await write("aside_stop", task, { member: source.member });
-    await client.callToolError("browser_snapshot", { page: source.page }, "USER_STOPPED");
-    await click(result.page);
+    await end(task, { kind: "stop", tab: source.tab });
+    await client.callToolError("snapshot", { tab: source.tab }, "USER_STOPPED");
+    await click(result.tab);
     const page = context.pages().find(p => p.url() === baseUrl + "/redirect-target");
     assert.equal((await readPageState(page)).clickCount, 1);
-    await write("aside_finish", task);
+    await end(task);
     return "source=" + origin.tabId + ", delivered=" + result.tabId + ", clicks=1";
   });
 
@@ -701,22 +858,22 @@ export async function runScenarios(h) {
       const clients = [client, peer];
       const tasks = await Promise.all(clients.map(c => begin({}, c)));
       const candidates = await Promise.all(clients.map(c => row(tab.tabId, c)));
-      await peer.callToolError("aside_claim", { task: tasks[1], candidate: candidates[0].candidate, op: nextOp() });
+      await peer.callToolError("bind", bindArgs(tasks[1], candidates[0].tab));
       await reset();
-      const results = await Promise.all(clients.map((c, i) => c.callToolRaw("aside_claim",
-        { task: tasks[i], candidate: candidates[i].candidate, op: nextOp() })));
+      const results = await Promise.all(clients.map((c, i) => c.callToolRaw("bind",
+        bindArgs(tasks[i], candidates[i].tab))));
       assert.equal(results.filter(r => !r.isError).length, 1);
       const loser = results.findIndex(r => r.isError);
       const winner = 1 - loser;
-      assert.equal(JSON.parse(results[loser].content[0].text).code, "BUSY");
+      assert.equal(results[loser].structuredContent.code, "BUSY");
       const owned = await row(tab.tabId, clients[loser]);
-      verify(owned.busy && owned.owner?.ownConnection === false, "Contender cannot identify the current owner.");
-      const win = JSON.parse(results[winner].content[0].text);
-      await clients[winner].callToolOk("browser_snapshot", { page: win.page });
+      verify(owned.owner?.own === false, "Contender cannot identify the current owner.");
+      const win = results[winner].structuredContent;
+      await clients[winner].callToolOk("snapshot", { tab: win.tab });
       assert.equal((await events()).filter(e => e.method === "attach").length, 1);
-      await write("aside_finish", tasks[winner], {}, clients[winner]);
+      await end(tasks[winner], undefined, clients[winner]);
       await claim(tasks[loser], tab.tabId, clients[loser]);
-      await write("aside_finish", tasks[loser], {}, clients[loser]);
+      await end(tasks[loser], undefined, clients[loser]);
       verify(!(await connected(tab.tabId)), "Debugger not detached after ownership transfer.");
     } finally {
       await peer.close();
@@ -727,20 +884,20 @@ export async function runScenarios(h) {
     const a = await open("/home");
     const b = await open("/issue");
     const task = await begin();
-    const expired = (await row(a.tabId)).candidate;
+    const expired = (await row(a.tabId)).tab;
     await a.page.reload({ waitUntil: "domcontentloaded", timeout: 8000 });
-    await client.callToolError("aside_claim", { task, candidate: expired, op: nextOp() }, ["STALE_CANDIDATE", "STALE"]);
+    await client.callToolError("bind", bindArgs(task, expired), ["STALE_CANDIDATE", "TARGET_CHANGED"]);
     const original = await claim(task, a.tabId);
     const other = await claim(task, b.tabId);
-    const old = target(original.page, await snap(original.page));
+    const old = target(await snap(original.tab));
     await reset();
     await a.page.close();
-    await client.callToolError("browser_click", old, "TARGET_CLOSED");
+    await client.callToolError("pointer", old, "TARGET_CLOSED");
     assert.equal((await readPageState(b.page)).clickCount, 0);
-    await click(other.page);
+    await click(other.tab);
     assert.equal((await readPageState(b.page)).clickCount, 1);
     assert.equal((await events()).filter(e => e.method === "created").length, 0);
-    await write("aside_finish", task);
+    await end(task);
   });
 
   async function popup() {
@@ -754,7 +911,7 @@ export async function runScenarios(h) {
     const task = await begin();
     const original = await claim(task, a.tabId);
     const sibling = await claim(task, b.tabId);
-    const old = target(original.page, await snap(original.page));
+    const old = target(await snap(original.tab));
     const panel = await popup();
     const press = async (name, parent = panel) => parent.getByRole("button", { name, exact: true }).click({ timeout: 6000 });
     const sizes = await panel.evaluate(async () => {
@@ -779,17 +936,17 @@ export async function runScenarios(h) {
     await h.capturePanel(panel, "activity");
     await press("Stop Tab " + a.tabId);
     await idle(a.tabId);
-    await client.callToolError("browser_click", old, "USER_STOPPED");
+    await client.callToolError("pointer", old, "USER_STOPPED");
     assert.equal((await readPageState(a.page)).clickCount, 0);
-    await click(sibling.page);
-    const next = target(sibling.page, await snap(sibling.page));
+    await click(sibling.tab);
+    const next = target(await snap(sibling.tab));
     await press("Stop task");
     await idle(b.tabId);
-    await client.callToolError("browser_click", next, "USER_STOPPED");
+    await client.callToolError("pointer", next, "USER_STOPPED");
     assert.equal((await readPageState(b.page)).clickCount, 1);
     const task2 = await begin();
     const again = await claim(task2, a.tabId);
-    const guarded = target(again.page, await snap(again.page));
+    const guarded = target(await snap(again.tab));
     try {
       const access = panel.getByRole("switch");
       await access.click();
@@ -799,12 +956,12 @@ export async function runScenarios(h) {
       await h.capturePanel(panel, "confirm-pause");
       await press("Keep running", confirmation);
       await confirmation.waitFor({ state: "hidden" });
-      await snap(again.page);
+      await snap(again.tab);
       await access.click();
       await press("Pause", confirmation);
-      await waitUntil(async () => (await findAll(client)).first.coverage.some(p => p.profile === profileId &&
+      await waitUntil(async () => (await findAll(client)).coverage.some(p => p.profile === profileId &&
         p.reason === "PAUSED"), 6000, 100, "Pause did not restrict this profile.");
-      await client.callToolError("browser_click", guarded);
+      await client.callToolError("pointer", guarded);
     } finally {
       await panel.getByRole("switch", { checked: false }).waitFor();
       await h.capturePanel(panel, "paused");
@@ -817,7 +974,7 @@ export async function runScenarios(h) {
     await panel.getByRole("switch", { checked: false }).waitFor();
     await panel.getByRole("switch").click();
     await idle(a.tabId);
-    await client.callToolError("browser_click", guarded);
+    await client.callToolError("pointer", guarded);
     assert.equal((await readPageState(a.page)).clickCount, 0);
   });
 
@@ -835,23 +992,32 @@ export async function runScenarios(h) {
     const task = await begin();
     const source = await claim(task, original.tabId);
     await reset();
-    const receipt = await click(source.page, "Open linked view");
+    const receipt = await click(source.tab, "Open linked view");
     verify(await original.page.evaluate(() => window.__trustedClick), "Scripted entry received no trusted click.");
     const created = (await events()).filter(e => e.method === "created");
     assert.equal(created.length, 1);
     const id = created[0].tabId;
-    assert.deepEqual(receipt.popups, [id], "Site popup ID absent from click receipt");
+    assert.equal(receipt.popupTabs?.length, 1, "Site popup missing from click receipt");
     const popupRow = await waitUntil(async () => {
       const entry = await row(id);
       return entry.url === baseUrl + "/doc" && entry.status === "complete" && entry;
     }, 5000, 100, "Site popup not found.");
-    verify(!popupRow.busy && !await attached(id), "Popup automatically inherited page authority.");
-    const popupClaim = await claim(task, id);
-    await click(popupClaim.page);
+    verify(!popupRow.owner && !await attached(id), "Popup automatically inherited page authority.");
+    const popups = (await status(task, { from: source.tab, op: receipt.op, ms: 3000 })).tabs.filter(t => t.access === "popup");
+    assert.equal(popups.length, 1);
+    const [popup] = popups;
+    assert.equal(popup.tabId, id);
+    assert.equal(popup.opener, source.tab);
+    assert.equal(popup.originOp, receipt.op);
+    assert.equal(popup.tab, receipt.popupTabs[0]);
+    await client.callToolError("snapshot", { tab: popup.tab });
+    const popupClaim = await borrow(task, popup.tab);
+    assert.equal(popupClaim.tabId, id);
+    await click(popupClaim.tab);
     const actual = context.pages().find(p => p.url() === baseUrl + "/doc");
     assert.equal((await readPageState(actual)).clickCount, 1);
     assert.equal((await readPageState(original.page)).clickCount, 0);
-    await write("aside_finish", task);
+    await end(task);
     verify((await getTabInfo(sw, id)).exists, "Finish destroyed a site popup.");
   });
 
@@ -861,8 +1027,8 @@ export async function runScenarios(h) {
     const gid = await nativeGroup(first.tabId);
     const sourceId = await nativeGroup(another.tabId);
     const groupRef = reference(await findAll(client), gid);
-    const task = await begin({ groupRef });
-    const source = await add(task, (await row(another.tabId)).candidate);
+    const task = await begin({ group: { kind: "existing", ref: groupRef } });
+    const source = await add(task, (await row(another.tabId)).tab);
     assert.equal(source.reason, "LAST_MEMBER", "Source group destruction was not prevented");
     assert.equal((await getTabInfo(sw, another.tabId)).groupId, sourceId);
     const extra = await sw.evaluate(async url => {
@@ -871,30 +1037,30 @@ export async function runScenarios(h) {
     }, baseUrl + "/win2");
     await waitUntil(async () => (await getTabInfo(sw, extra.tabId)).url === baseUrl + "/win2",
       4000, 100, "Second window did not load.");
-    const remote = await add(task, (await row(extra.tabId)).candidate);
+    const remote = await add(task, (await row(extra.tabId)).tab);
     assert.equal(remote.reason, "WINDOW_MISMATCH");
-    assert.equal(remote.windowId, extra.windowId);
-    const last = await write("aside_group", task, { action: "add", member: remote.member, moveWindow: true });
+    assert.equal(remote.window, extra.windowId);
+    const last = await group(task, { kind: "add", tab: remote.tab, moveWindow: true });
     assert.equal(last.reason, "LAST_WINDOW_TAB");
     assert.equal((await getTabInfo(sw, extra.tabId)).windowId, extra.windowId);
-    await write("aside_finish", task);
+    await end(task);
     verify((await getWindowInfo(sw, extra.windowId)).exists, "The second window was closed.");
     await sw.evaluate(id => chrome.tabs.ungroup(id), first.tabId);
-    await client.callToolError("aside_begin", { v: 3, profile: profileId, groupRef }, "STALE_GROUP");
+    await client.callToolError("begin", { profile: profileId, group: { kind: "existing", ref: groupRef } }, "STALE_GROUP");
   });
 
   await scenario("attached-manual-move-keeps-control", async () => {
     const a = await open("/home");
     const b = await open("/doc");
     const existing = await nativeGroup(b.tabId);
-    const task = await begin({ name: "Temporary group" });
+    const task = await begin({ group: { kind: "new", name: "Temporary group" } });
     const controlled = await claim(task, a.tabId);
     await sw.evaluate(({ id, groupId }) => chrome.tabs.group({ tabIds: [id], groupId }),
       { id: a.tabId, groupId: existing });
-    await click(controlled.page);
+    await click(controlled.tab);
     assert.equal((await readPageState(a.page)).clickCount, 1);
     assert.equal((await readPageState(b.page)).clickCount, 0);
-    await write("aside_finish", task);
+    await end(task);
     assert.equal((await getTabInfo(sw, a.tabId)).groupId, existing, "Finish undid a manual drag.");
     verify(!(await attached(a.tabId)), "Moved page retained a debugger after finish.");
   });
@@ -906,26 +1072,26 @@ export async function runScenarios(h) {
     const peer = new McpClient(asideHome, tracker);
     try {
       await peer.initialize();
-      const ready = await h.pairViaPopup(other.context, other.extId, pairingCode, peer, other.deskTabId, other.sw, 3, profileId);
+      const ready = await h.pairViaPopup(other.context, other.extId, pairingCode, peer, other.deskTabId, other.sw, 4, profileId);
       const second = ready.deskRow.profile;
       const a = await open("/same");
       const b = await openTrackedTab(other.context, other.sw, baseUrl + "/same");
       const all = await findAll(peer, { limit: 2 });
-      assert.deepEqual(all.first.coverage.filter(p => p.online).map(p => p.profile).sort(), [profileId, second].sort());
+      assert.deepEqual(all.coverage.filter(p => p.online).map(p => p.profile).sort(), [profileId, second].sort());
       const sockets = readdirSync(asideHome).filter(f => f.endsWith(".sock")).map(f => statSync(join(asideHome, f)));
       verify(sockets.length === 2 && sockets.every(s => s.isSocket() && !(s.mode & 0o077)), "Private per-profile socket missing.");
       const firstTask = await begin({}, peer);
       const secondTask = await begin({ profile: second, window: other.deskWindowId }, peer);
       const wrong = await row(b.tabId, peer, second);
-      await peer.callToolError("aside_claim", { task: firstTask, op: nextOp(), candidate: wrong.candidate }, "WRONG_PROFILE");
+      await peer.callToolError("bind", bindArgs(firstTask, wrong.tab), "WRONG_PROFILE");
       const firstClaim = await claim(firstTask, a.tabId, peer);
-      const secondClaim = await write("aside_claim", secondTask, { candidate: (await row(b.tabId, peer, second)).candidate }, peer);
-      const button = async page => target(page, await peer.callToolOk("browser_snapshot", { page }));
-      const old = await button(firstClaim.page);
-      await peer.callToolOk("browser_click", await button(secondClaim.page));
+      const secondClaim = await borrow(secondTask, (await row(b.tabId, peer, second)).tab, peer);
+      const button = async tab => target(await peer.callToolOk("snapshot", { tab }));
+      const old = await button(firstClaim.tab);
+      await peer.callToolOk("pointer", await button(secondClaim.tab));
       assert.equal((await readPageState(a.page)).clickCount, 0);
       assert.equal((await readPageState(b.page)).clickCount, 1);
-      const otherOld = await button(secondClaim.page);
+      const otherOld = await button(secondClaim.tab);
       const panel = await popup();
       await panel.getByRole("tab", { name: "Profile" }).click();
       await panel.getByRole("button", { name: "Make default" }).click();
@@ -934,9 +1100,9 @@ export async function runScenarios(h) {
       await panel.reload();
       await panel.getByRole("tab", { name: "Profile" }).click();
       await badge.waitFor();
-      const implicit = await peer.callToolOk("aside_begin", { v: 3 });
+      const implicit = await peer.callToolOk("begin", {});
       assert.equal(implicit.profile, profileId, "Default profile selection did not reach the native host.");
-      await write("aside_finish", implicit.task, {}, peer);
+      await end(implicit.task, undefined, peer);
       await h.capturePanel(panel, "profile");
       const revoke = panel.getByRole("button", { name: /Revoke all profiles/ });
       const ack = panel.getByRole("checkbox", { name: /all profiles.*pair again/i });
@@ -944,16 +1110,16 @@ export async function runScenarios(h) {
       assert.ok(await revoke.isDisabled());
       await ack.check();
       await panel.getByRole("button", { name: "Back" }).click();
-      assert.equal((await findAll(peer)).first.coverage.filter(p => p.online).length, 2);
+      assert.equal((await findAll(peer)).coverage.filter(p => p.online).length, 2);
       await revoke.click();
       assert.ok(!await ack.isChecked() && await revoke.isDisabled());
       await ack.check();
       await h.capturePanel(panel, "revoke");
       await revoke.click();
-      await waitUntil(async () => (await findAll(peer)).rows.length === 0, 8000, 150, "Revoke left profile inventory accessible.");
+      await waitUntil(async () => (await findAll(peer)).tabs.length === 0, 8000, 150, "Revoke left profile inventory accessible.");
       await panel.getByText("Not connected", { exact: true }).waitFor();
       await h.capturePanel(panel, "disconnected");
-      for (const args of [old, otherOld]) await peer.callToolError("browser_click", args);
+      for (const args of [old, otherOld]) await peer.callToolError("pointer", args);
       assert.equal((await readPageState(a.page)).clickCount, 0);
       assert.equal((await readPageState(b.page)).clickCount, 1);
       return "profiles=2, private sockets=2, clicks=0/1, revoked=2";

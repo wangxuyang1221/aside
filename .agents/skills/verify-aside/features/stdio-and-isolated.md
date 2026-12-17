@@ -1,29 +1,33 @@
-# Stdio MCP and Isolated Mode
+# Stdio MCP and isolated mode
 
-## Sub-features
+在仓库根目录运行 `node .agents/skills/verify-aside/verify.mjs`。使用已安装的 Playwright headless shell 或显式指定 `ASIDE_CHROMIUM_EXECUTABLE`。所有页面、Profile、项目根和安装目录均为临时夹具。
 
-- 通过 `node dist/cli.js mcp` 启动 stdio 服务并执行 `initialize` 与 `tools/list`，严格核对[新旧工具契约](parity.md)的名称并集及参数，期间不启动任何浏览器进程。
-- Aside v3 的成功和失败响应均在 `content[0].text` 返回可解析 JSON。失败响应返回 `isError: true` 且包含非空 `code` 字段。
-- 未连接已配对 Chrome 时调用 `aside_find({ v: 3 })` 不拉起浏览器，返回空行目录或带错误码的 JSON 失败响应。
-- 旧协议调用（无版本 `aside_find({})`、`aside_find({ v: 1 })`、`aside_find({ v: 2 })`、无版本或 v2 的 `aside_begin`、无任务 `aside_open({ url, mode: 'isolated' })`、无任务 `aside_open({ url })`、无参 `aside_finish({})`）均返回 `isError: true` 与 `code: "UPGRADE_REQUIRED"`，且不拉起任何浏览器。旧式 `aside_release({ page })` 同样返回带错误码的 JSON 错误。
-- 显式调用 `aside_begin({ v: 3, mode: 'isolated' })` 返回 `{ task }`，随后经由带唯一 `op` 的 `aside_open({ task, op, url })` 打开独立无头页，拒绝日用专属操作（`disposition: "result"`、`aside_show`、`aside_keep`、`aside_group`），支持 `aside_status({ task })` 与 `aside_receipt({ task, op })` 查询。
-- v3 形式的 `browser_*` 工具按需接收 `page`、`revision`、`target`、`op` 及必要的 `text` / `values` / `url` / `where` / `expect` / `timeout`，不传任务句柄。`browser_snapshot` 返回 `{ snapshot, tree, revision, location, gaps }` 且 `snapshot` 含 `[ref=...]` 标注。
-- 两张同标题同地址隔离页之间混用 `revision` 或 `target`、或传入伪造选择器均被拒绝且不触发点击。已消费的 `revision` 复用时返回 `STALE_REF` 且不造成重复点击。
-- SPA `history.pushState` 路由切换与 HTTP 302 重定向均使旧 `revision`/`target` 失效（返回 `STALE_REF`），`browser_wait({ page, expect: { text }, timeout })` 与新快照可核实最新 `location` 并继续通过 `browser_follow`、`browser_navigate` 与 `browser_click` 交互。
-- `isolated-stop-during-follow` 在显式隔离模式下延迟新页重定向后的 HTTP 响应。仅停止源成员，确认源页失效后放行响应。跟随操作与同一 `op` 重试均不得交付新句柄，任务结束前须已回收源页和未交付结果页的浏览器进程。
-- `browser_wait({ page, expect: { role }, timeout })` 按结构化节点匹配。页面纯文本含 `"- button "` 不得伪造 `button` 角色并触发超时错误，且可匹配真实的无名结构化节点（如 `main`、`list` 及延迟挂载的 `status`）。
-- 调用 `aside_release({ task, member, op })` 与 `aside_finish({ task, op })`（返回 `{ pages: [...] }`）后旧 `page` 立即失效，隔离浏览器进程随之退出。MCP 客户端正常断连（stdin EOF）或被强停（`SIGKILL`）后同样自动回收隔离 Chromium 及全部衍生子进程，不留孤儿进程。
-- `isolated-stop-during-sync-code` 与 `isolated-sigkill-during-sync-code` 在本机脚本点击夹具并同步等待 6 秒期间，分别叫停成员和强停 stdio 父进程。从触发时起 4 秒内，目标 Chromium 及其子进程须全部退出。强停时还核对执行器退出。独立会话须能用原快照继续点击。
+## Contract
 
-## How to get to it (user POV)
+- `stdio-tools-and-legacy-reject` 分别协商 2025-11-25、2025-06-18、2024-11-05。核对初始化说明、20 工具的名称、参数、嵌套类型、顺序及现代协议的返回契约。检查离线查询、全部 41 个退役名称、旧参数和混合参数不启动 Chrome，不留下任务。
+- [contract.mjs](../contract.mjs) 固定规范目录中 `{instructions,tools}` 的 SHA-256。对每层对象按键名排序，保留数组顺序，再用紧凑 JSON 编码。修改协议时先审查独立规范和迁移影响，禁止把待测构建的摘要直接当成期望。
+- 每次真实 v4 调用都通过 MCP SDK 的 AJV 校验器核对返回结构、错误信号和首块 JSON。成功时额外检查输入符合声明。现代 MCP 的 `structuredContent` 应和首块完全一致，成功截图必须附图。未知方法或退役名称用原始 JSON-RPC 验证拒绝。
 
-在 Codex CLI、T3 Code 或兼容 stdio MCP 的客户端中配置 `node dist/cli.js mcp`，并按需指定 `ASIDE_HOME` 与 `ASIDE_CHROMIUM_EXECUTABLE`。无需预先打开 Chrome，即可通过 `aside_begin({ v: 3, mode: 'isolated' })` 显式启动独立无头浏览器任务并按任务句柄管理页面。
+## Isolation and input
 
-## Driving it with verify.mjs
+- `isolated-lifecycle-and-ref-guards` 通过 `begin({mode:"isolated"})` 与 `bind({op,source:{kind:"new",task,url}})` 新建两张同名同址页。交叉组合 view 和 ref、伪装成 ref 的选择器、消费过的 view 均不能触发点击。逐项核对写入、计数、查询回执、成员归还与任务结束。隔离页拒绝日用展示、分组和交付参数。
+- `isolated-context-boundaries` 用合成登录态验证默认 fresh、同任务 shared、指定同上下文、跨任务隔离和最后一页释放后复用同名空间。
+- `isolated-redirect-and-spa` 覆盖 pushState、HTTP 302、链接跟随和地址导航。写入必须依据新观察，旧引用不得跨文档。
+- `isolated-wait-structured-role` 在页面只有字面量 `- button ` 时等待 button 必须超时，真实 main、list 和延迟出现的 status 则应通过。
 
-运行 `node .agents/skills/verify-aside/verify.mjs`（或在指定测试浏览器时传入 `ASIDE_CHROMIUM_EXECUTABLE`）。脚本在 `127.0.0.1` 随机空闲端口启动合成页面服务，使用 `/tmp` 下的独立 `ASIDE_HOME` 拉起 MCP 子进程，通过 stdio JSON-RPC 逐项验证工具清单、旧协议拒绝、隔离任务闭环、重定向/SPA、引用防护与进程回收。
+## Ordering and cleanup
 
-## Gotchas
+- `isolated-race-replay` 每轮同时发送同一意图的两种键序和另一个竞争写。核对仅一个操作号成功、同号换参冲突、回执结算。回环服务计数和最终页面点击数均须为 100。单独复现可用 `ASIDE_RACE_SEED=42 node .agents/skills/verify-aside/verify.mjs --case=isolated-race-replay`，仅单轮通过不等价于完整验证。
+- `isolated-parallel-and-cancel` 挂住第一页真实导航，发送同页导出并确认排队，按 MCP 请求 ID 取消。第二页须能独立点击。放行后检查第一项导航完成、导出回执为 CANCELLED 且没有产生文件。
+- `isolated-dialog-fill` 和 `isolated-dialog-evaluate` 在首字段写入或脚本执行时触发弹框。接受弹框后，第二字段须保持为空，脚本结果不得发布为文件。
+- `isolated-large-evaluate` 和 `isolated-large-trace` 显式导出超过 32 KiB 的脚本结果与响应正文。核对返回文件名、实际字节数、完整内容和 `settled/done` 回执。
+- `isolated-stop-during-follow` 在新页重定向后延迟 HTTP 响应，停止源页后再放行。跟随操作和重放都不可交付新句柄。任务结束前须回收隔离浏览器进程。
+- `isolated-stop-during-sync-code` 和 `isolated-sigkill-during-sync-code` 通过私有管道仅对目标会话启用本机脚本，观察脚本实际点击夹具后同步等待 6 秒。从停止成员或强停父进程起 4 秒内，目标 Chromium 及子进程应全部退出。强停时另查执行器，独立会话需能用原快照继续点击。
+- `isolated-disconnect-cleanup` 比较正常 EOF 和 SIGKILL 后真实进程树的退出状态。
 
-- `browser_snapshot({page})` 返回的 `revision` 仅对单次写入有效，执行写入或导航后必须重新获取快照再执行下一次操作。
-- 若环境未安装默认 Playwright 浏览器，应通过 `ASIDE_CHROMIUM_EXECUTABLE` 传入 Chrome for Testing 或兼容 Chromium 可执行文件路径。
+## Privacy
+
+- `isolated-sensitive-input` 在临时页面和独立 fd 中配置一次性合成值。拒绝错误字段、来源、提交地址、过期授权、未知别名、明文输入和耗尽后重放。通过页面输入计数和仅在回环服务端核对的值确认成功。授权填入后禁止读取控制台和网络记录，页面通过 `pushState` 跳转后仍须拒绝脚本和诊断导出。
+- `isolated-grant-duplicate` 在授权选择器匹配两个普通文本框时拒绝写入。只剩一个匹配项时授权成功，再加入第二项后，内联与导出的快照仍须遮蔽原值，同时保留无关字段的可读值。
+- `isolated-url-grant-bind` 和 `isolated-url-grant-navigate` 分别核对新建页和已有页收到合成网址授权。与字段授权一样，即使已启用本机执行也须拒绝脚本、诊断读取和导出。绑定内换文档后仍拒绝页内脚本及跨导航网络查询。保存的快照和 MCP 输出、错误流不得泄露合成值。
+- `isolated-policy-and-files` 检查默认拒绝本机脚本、回环点击为零、MCP 项目根外及符号链接路径写入失败、已有文件保留、自动生成文件内容和权限正确。

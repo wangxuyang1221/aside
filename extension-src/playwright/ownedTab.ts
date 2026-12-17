@@ -51,7 +51,10 @@ export class OwnedTab {
     if (!target) throw new Error('TARGET_CLOSED');
     await chrome.storage.session.set({ ['debug/' + this.tabId]: target.id });
     if (this._disposed) throw new Error('STALE');
-    await chrome.debugger.attach({ tabId: this.tabId }, requiredVersion).catch(() => { throw new Error('DEBUGGER_BUSY'); });
+    await chrome.debugger.attach({ tabId: this.tabId }, requiredVersion).catch((error: unknown) => {
+      const busy = error instanceof Error && /another debugger|already attached|already being debugged/i.test(error.message);
+      throw new Error(busy ? 'DEBUGGER_BUSY' : 'ATTACH_FAILED');
+    });
     if (this._disposed) this._attached = true; // A pending dispose must detach this late reply.
     else this._setAttached(true);
   }

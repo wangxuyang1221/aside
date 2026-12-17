@@ -36,7 +36,7 @@ type Target = {
   sessionId: string;
   targetInfo: { targetId: string };
   // Sessions of the workers and the frames of the tab. Chrome gives their ids.
-  childSessionIds: Set<string>;
+  children: Map<string, string>;
 };
 
 // One connected client. The client sends CDP commands and gets CDP events, as if it is connected to a browser
@@ -101,10 +101,24 @@ export class ClientSession {
     const target = this._targets.get(source.tabId!);
     if (!target)
       return;
-    if (method === 'Target.attachedToTarget')
-      target.childSessionIds.add(params.sessionId);
-    else if (method === 'Target.detachedFromTarget')
-      target.childSessionIds.delete(params.sessionId);
+    const parent = source.sessionId ?? target.sessionId;
+    if (parent !== target.sessionId && !target.children.has(parent))
+      return;
+    if (method === 'Target.attachedToTarget') {
+      if (!['iframe', 'worker'].includes(params.targetInfo?.type) || !params.sessionId || target.children.has(params.sessionId))
+        return;
+      target.children.set(params.sessionId, parent);
+    } else if (method === 'Target.detachedFromTarget') {
+      if (target.children.get(params.sessionId) !== parent)
+        return;
+      const detached = new Set<string>([params.sessionId]);
+      for (const [id, ancestor] of target.children) {
+        if (detached.has(ancestor))
+          detached.add(id);
+      }
+      for (const id of detached)
+        target.children.delete(id);
+    }
     this._channel.send({ sessionId: source.sessionId ?? target.sessionId, method, params });
   }
 
@@ -165,7 +179,7 @@ export class ClientSession {
         throw new Error(`No attached tab to forward browser-level command: ${method}`);
       return target;
     }
-    const target = this._findTarget(target => target.sessionId === sessionId || target.childSessionIds.has(sessionId));
+    const target = this._findTarget(target => target.sessionId === sessionId || target.children.has(sessionId));
     if (!target)
       throw new Error(`No tab found for sessionId: ${sessionId}`);
     return target;
@@ -183,7 +197,7 @@ export class ClientSession {
     // The client can lose the tab during the attach. It then gets no target, because no detach event follows.
     if (this._registry.ownedTab(tabId) !== tab)
       throw new Error(`Tab ${tabId} is not owned by this client`);
-    const target: Target = { tab, sessionId: `pw-tab-${++this._lastSessionId}`, targetInfo, childSessionIds: new Set() };
+    const target: Target = { tab, sessionId: `pw-tab-${++this._lastSessionId}`, targetInfo, children: new Map() };
     this._targets.set(tabId, target);
     this._channel.send({
       method: 'Target.attachedToTarget',

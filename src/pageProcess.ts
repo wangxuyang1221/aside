@@ -2,281 +2,258 @@ import { execFileSync, fork } from 'node:child_process'
 import { basename, dirname, join } from 'node:path'
 import { existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { isMainThread, Worker, workerData } from 'node:worker_threads'
-import type { CallToolResult, Root } from '@modelcontextprotocol/sdk/types.js'
+import { Failure, fail, token, errorCode, type Fault } from './errors.js'
 import type { Bridge, Event } from './native.js'
-import type { Binding, ExecutorResources, TabHeader } from './page.js'
-import { fail, type Args } from './tools.js'
+import type { ActionReply, Control, PageCall, Settings, Engine } from './page.js'
 
-// Chromium gets its own process group from Playwright. Verify the live group
-// leader still belongs to this executor before killing a blocked isolated job.
-function reapBlocked(workerPid: number, resources?: ExecutorResources) {
+export type Resources = { directory: string; browserPid?: number }
+export type PageState = ReturnType<Engine['status']> & { opener?: string; originOp?: string }
+export type Request =
+  | { kind: 'prepare' }
+  | { kind: 'dispose' }
+  | {
+      kind: 'init'
+      tab: string
+      url: string
+      document?: string
+      tabId?: number
+      popup?: string
+      confidential: boolean
+    }
+  | { kind: 'status' }
+  | { kind: 'close'; tab: string }
+  | { kind: 'run'; tab: string; call: PageCall; settings: Settings }
+type Incoming =
+  | { kind: 'response'; id: string; result: unknown; fault?: Fault }
+  | { kind: 'signal'; resources: Resources }
+  | { kind: 'cdp'; tab: string; body: object }
+  | { kind: 'control'; id: string; tab: string; request: Control }
+export function reapBlocked(workerPid: number, resources?: Resources) {
   if (!resources) return
   const { browserPid, directory } = resources
-  if (dirname(directory) !== tmpdir() || !basename(directory).startsWith('aside-v3-page-' + workerPid + '-') ||
-      !existsSync(join(directory, '.aside-output'))) return
+  if (
+    dirname(directory) !== tmpdir() ||
+    !basename(directory).startsWith('aside-v4-page-' + workerPid + '-') ||
+    !existsSync(join(directory, '.aside-output'))
+  )
+    return
   if (browserPid) {
     try {
-      const identity = execFileSync('/bin/ps', ['-o', 'ppid=,pgid=', '-p', String(browserPid)], { encoding: 'utf8' }).trim()
-      const [parent, group] = identity.split(/\s+/).map(Number)
+      const info = execFileSync('/bin/ps', ['-o', 'ppid=,pgid=', '-p', String(browserPid)], {
+        encoding: 'utf8',
+      }).trim()
+      const [parent, group] = info.split(/\s+/).map(Number)
       if (parent === workerPid && group === browserPid) process.kill(-browserPid, 'SIGKILL')
     } catch {}
   }
-  try { rmSync(directory, { force: true, recursive: true }) } catch {}
+  try {
+    rmSync(directory, { force: true, recursive: true })
+  } catch {}
 }
 
-class Executor {
-  private process = fork(fileURLToPath(import.meta.url), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
-  private pending = new Map<string, (m: Args) => void>()
+function minimalEnv() {
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of [
+    'HOME',
+    'TMPDIR',
+    'PATH',
+    'LANG',
+    'LC_ALL',
+    'ASIDE_CHROMIUM_EXECUTABLE',
+    'PLAYWRIGHT_BROWSERS_PATH',
+    'SystemRoot',
+  ])
+    if (process.env[key]) env[key] = process.env[key]
+  return env
+}
+// One process per acquired daily tab or isolated browser context. The parent owns
+// the browser kill deadline even when an authorized snippet blocks the event loop.
+export class PageProcess {
+  private child = fork(fileURLToPath(new URL('./executor.js', import.meta.url)), [], {
+    execArgv: [],
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    env: minimalEnv(),
+  })
+  private pending = new Map<string, (answer: Extract<Incoming, { kind: 'response' }>) => void>()
+  private controls = new Map<string, (request: Control) => Promise<string>>()
+  private resources?: Resources
+  private closing?: Promise<void>
   private exited: Promise<void>
-  private resources?: ExecutorResources
-  owner?: PageProcess
-
+  private dailyTab?: string
+  private bridge?: Bridge
+  private lost?: () => void
+  private reusable = true
   constructor() {
-    this.exited = new Promise(resolve => {
+    this.exited = new Promise((resolve) => {
       const exit = () => {
-        for (const finish of this.pending.values()) finish({ error: 'OUTCOME_UNKNOWN' })
+        for (const [id, receive] of this.pending)
+          receive({
+            kind: 'response',
+            id,
+            result: null,
+            fault: { code: 'OUTCOME_UNKNOWN', effect: 'unknown', stage: 'executor' },
+          })
+        if (!this.closing) this.lost?.()
         resolve()
       }
-      this.process.once('exit', exit)
-      this.process.on('error', () => this.process.pid ? this.process.kill() : exit())
+      this.child.once('exit', exit)
+      this.child.once('error', () => (this.child.pid ? this.child.kill() : exit()))
     })
-    this.process.on('message', (m: Args) => {
-      if (m.resources) {
-        const owner = this.owner
-        if (!this.resources && owner && owner.page === m.page)
-          this.resources = owner.bridge ? { directory: m.resources.directory } : m.resources
-      } else if (m.cdp || m.rpc) {
-        const owner = this.owner
-        if (owner && owner.page === m.page) void owner.forward(m)
-      } else this.pending.get(m.id)?.(m)
+    this.child.on('message', (m: Incoming) => {
+      if (m.kind === 'response') return this.pending.get(m.id)?.(m)
+      if (m.kind === 'signal') {
+        this.resources = m.resources
+        return
+      }
+      if (this.closing) return
+      if (m.kind === 'cdp') {
+        if (this.bridge && m.tab === this.dailyTab) this.bridge.forward(m.tab, m.body)
+        return
+      }
+      const control = this.controls.get(m.tab)
+      if (!control) return this.send({ kind: 'reply', id: m.id, error: 'DENIED' })
+      void control(m.request).then(
+        (value) => this.send({ kind: 'reply', id: m.id, value }),
+        (e) => this.send({ kind: 'reply', id: m.id, error: errorCode(e) }),
+      )
     })
   }
-  send(m: Args) {
-    if (this.process.connected) this.process.send(m, () => {})
+  prepare() {
+    return this.call({ kind: 'prepare' })
   }
-  get available() {
-    return this.process.connected
+  bind(bridge: Bridge, tab: string, lost: () => void) {
+    this.bridge = bridge
+    this.dailyTab = tab
+    this.lost = lost
+    return this
   }
-  call<T>(name: string, args: Args): Promise<T> {
-    if (!this.process.connected) fail('STALE')
+  async reset() {
+    if (this.pending.size || this.closing || !this.reusable || !this.bridge) return false
+    this.bridge = undefined
+    this.dailyTab = undefined
+    this.lost = undefined
+    return this.call({ kind: 'dispose' }).then(
+      () => true,
+      () => false,
+    )
+  }
+  private send(m: object) {
+    if (this.child.connected) this.child.send(m, () => {})
+  }
+  receive(body: Event['body']) {
+    this.send({ kind: 'cdp', body })
+  }
+  private call<T>(request: Request, signal?: AbortSignal) {
+    if (this.closing || !this.child.connected) fail('STALE_REF', 'executor')
+    const id = token('rpc')
     return new Promise<T>((resolve, reject) => {
-      const id = randomUUID()
-      this.pending.set(id, m => {
+      const cancel = () => this.send({ kind: 'cancel', id })
+      this.pending.set(id, (m) => {
+        signal?.removeEventListener('abort', cancel)
         this.pending.delete(id)
-        if (m.error) reject(Object.assign(new Error(m.error), { initializationError: m.initializationError }))
-        else resolve(m.result)
+        if (m.fault) reject(new Failure(m.fault))
+        else resolve(m.result as T)
       })
-      this.process.send({ id, name, args }, error => {
-        if (error) this.pending.get(id)?.({ error: 'OUTCOME_UNKNOWN' })
-      })
+      this.send({ kind: 'request', id, request })
+      signal?.addEventListener('abort', cancel, { once: true })
+      if (signal?.aborted) cancel()
     })
+  }
+  init(options: Omit<Extract<Request, { kind: 'init' }>, 'kind'>) {
+    if (options.confidential) this.reusable = false
+    return this.call<Awaited<ReturnType<Engine['initial']>>>({ kind: 'init', ...options })
+  }
+  status() {
+    return this.call<PageState[]>({ kind: 'status' })
+  }
+  async release(tab: string) {
+    // A synchronous local script can starve sibling messages in this context.
+    const timer = setTimeout(() => void this.close(), 1000)
+    try {
+      await this.call({ kind: 'close', tab })
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  onLost(lost: () => void) {
+    this.lost = lost
+  }
+  async run(
+    tab: string,
+    call: PageCall,
+    settings: Settings,
+    signal: AbortSignal,
+    control: (r: Control) => Promise<string>,
+  ) {
+    if (this.controls.has(tab)) fail('BUSY', 'executor')
+    if (
+      call.name === 'run_local' ||
+      (call.name === 'navigate' && call.args.to.kind === 'grant') ||
+      (call.name === 'fill' && call.args.fields.some((f) => f.value.kind === 'grant'))
+    )
+      this.reusable = false
+    this.controls.set(tab, control)
+    try {
+      return await this.call<ActionReply>({ kind: 'run', tab, call, settings }, signal)
+    } finally {
+      this.controls.delete(tab)
+    }
   }
   close() {
-    if (this.process.connected) this.process.disconnect()
-    const deadline = setTimeout(() => {
-      if (this.process.pid) reapBlocked(this.process.pid, this.resources)
-      this.process.kill('SIGKILL')
-    }, this.resources ? 2000 : 20000)
-    deadline.unref()
-    return this.exited.finally(() => clearTimeout(deadline))
+    return (this.closing ??= this.shutdown())
+  }
+  private async shutdown() {
+    if (this.child.connected) this.child.disconnect()
+    const timer = setTimeout(() => {
+      if (this.child.pid) reapBlocked(this.child.pid, this.resources)
+      this.child.kill('SIGKILL')
+    }, 1600)
+    try {
+      await this.exited
+    } finally {
+      clearTimeout(timer)
+    }
   }
 }
 
-// Prepare one executor with the first task. Only fully disposed built-in v3
-// sessions can return to the pool; executors that ran standard code retire.
-export class PagePool {
-  private idle?: Executor
-  private warmed?: Promise<unknown>
+// Retain at most one empty executor per MCP connection. The browser connection
+// is torn down before reuse. Executors that saw a grant or a local script retire.
+export class DailyPool {
+  private idle?: Promise<PageProcess>
   private closed = false
-  warm() {
-    if (this.closed) fail('STALE')
-    if (!this.warmed) {
-      const worker = this.idle = new Executor()
-      this.warmed = worker.call('ready', {}).catch(async error => {
-        if (this.idle === worker) this.idle = undefined
-        this.warmed = undefined
-        await worker.close()
-        throw error
-      })
+  prepare() {
+    if (!this.idle && !this.closed) {
+      const worker = new PageProcess()
+      this.idle = worker.prepare().then(
+        () => worker,
+        async (e) => {
+          this.idle = undefined
+          await worker.close()
+          throw e
+        },
+      )
     }
-    return this.warmed
+    return this.idle
   }
-  take() {
-    if (this.closed) fail('STALE')
-    const next = this.idle?.available ? this.idle : new Executor()
+  async take() {
+    if (this.closed) fail('TASK_ENDED')
+    const available = this.idle
     this.idle = undefined
-    return next
+    return available ?? new PageProcess()
   }
-  async put(worker: Executor) {
-    if (!this.closed && !this.idle?.available && worker.available) this.idle = worker
-    else await worker.close()
+  async release(w: PageProcess) {
+    if (!this.closed && !this.idle && (await w.reset()) && !this.closed && !this.idle)
+      this.idle = Promise.resolve(w)
+    else await w.close()
   }
   async close() {
     this.closed = true
-    await this.idle?.close()
+    const p = this.idle
     this.idle = undefined
+    await p?.then(
+      (w) => w.close(),
+      () => {},
+    )
   }
-}
-
-// One executor holds exactly one live page lease. Stop and revocation run in the parent.
-export class PageProcess {
-  private worker: Executor
-  private closing?: Promise<void>
-  private inFlight = 0
-  private standardUsed = false
-  initializationError?: string
-
-  constructor(
-    private pool: PagePool,
-    readonly page: string,
-    readonly task: string,
-    readonly member: string,
-    readonly tabId?: number,
-    readonly bridge?: Bridge,
-    public openingFrom?: string,
-  ) {
-    this.worker = pool.take()
-    this.worker.owner = this
-  }
-  async forward(m: Args) {
-    if (this.closing || !this.bridge) return
-    if (m.cdp) return this.bridge.forward(this.page, m.cdp)
-    let response: Args
-    try {
-      if (!['check', 'action', 'complete', 'playwrightBegin', 'playwrightEnd'].includes(m.rpc)) fail('DENIED')
-      const value = await this.bridge.request(m.rpc, { ...m.args, page: this.page, task: this.task })
-      response = { value }
-    } catch (e) { response = { error: (e as Error).message } }
-    this.worker.send({ reply: m.id, page: this.page, ...response })
-  }
-  receive(cdp: Event['body']) {
-    if (!this.closing) this.worker.send({ page: this.page, cdp })
-  }
-  private async call<T>(name: string, args: Args) {
-    if (this.closing) fail('STALE')
-    this.inFlight++
-    try { return await this.worker.call<T>(name, args) }
-    finally { this.inFlight-- }
-  }
-  async initialize(url?: string) {
-    try {
-      return await this.call<Args>('initialize', { url, page: this.page, task: this.task, member: this.member, tabId: this.tabId })
-    } catch (e) {
-      this.initializationError = (e as Args).initializationError
-      throw e
-    }
-  }
-  async run(name: string, args: Args, open: (url: string, source?: Args) => Promise<unknown>) {
-    const result = await this.call<Args>(name, args)
-    return result.openUrl ? open(result.openUrl, result.source) : result
-  }
-  headers(): Promise<TabHeader[]> {
-    if (this.bridge) return this.bridge.request<Omit<TabHeader, 'id'>>('tabInfo', { page: this.page }).then(h => [{ ...h, id: this.page }])
-    return this.call('headers', {})
-  }
-  closeLocal(id: string) {
-    if (this.bridge) fail('DENIED')
-    return this.call('closeLocal', { id })
-  }
-  raw(name: string, args: Args, roots: Root[], readOnly: boolean, selected?: string) {
-    this.standardUsed = true
-    return this.call<CallToolResult>('playwright', { name, args, roots, readOnly, selected })
-  }
-  invalidate() {
-    this.closing ??= this.dispose()
-  }
-  private async dispose() {
-    this.worker.owner = undefined
-    if (!this.bridge || this.inFlight || this.standardUsed) return this.worker.close()
-    try {
-      await this.worker.call('dispose', {})
-      await this.pool.put(this.worker)
-    } catch { await this.worker.close() }
-  }
-  close() {
-    this.invalidate()
-    return this.closing!
-  }
-}
-
-if (!isMainThread && workerData?.parentPid) {
-  // A synchronous snippet cannot receive IPC disconnect if the stdio parent dies.
-  setInterval(() => {
-    if (process.ppid !== workerData.parentPid) {
-      reapBlocked(process.pid, workerData.resources)
-      process.kill(process.pid, 'SIGKILL')
-    }
-  }, 500)
-} else if (process.send && process.argv[1] === fileURLToPath(import.meta.url)) {
-  process.umask(0o077)
-  const { Binding, reapOutputs } = await import('./page.js')
-  reapOutputs()
-  let binding: Binding | undefined
-  let starting: Promise<unknown> | undefined
-  const parentPid = process.ppid
-  let watchdog: Worker | undefined
-  const pending = new Map<string, (m: Args) => void>()
-  const send = (message: Args) => {
-    if (process.connected) process.send!(message, () => {})
-  }
-  const bridgeFor = (page: string): Bridge => ({
-    forward: (_page, cdp) => send({ cdp, page }),
-    close() {},
-    request<T>(rpc: string, args: Args) {
-      if (!process.connected) fail('STALE')
-      const id = randomUUID()
-      return new Promise<T>((resolve, reject) => {
-        pending.set(id, m => {
-          pending.delete(id)
-          if (m.error) reject(new Error(m.error))
-          else resolve(m.value)
-        })
-        send({ rpc, id, args, page })
-      })
-    },
-  })
-  async function dispose() {
-    binding?.invalidate()
-    await starting?.catch(() => {})
-    await binding?.close()
-    starting = binding = undefined
-  }
-  process.once('disconnect', async () => {
-    for (const finish of pending.values()) finish({ error: 'STALE' })
-    await dispose()
-    process.exit(0)
-  })
-  process.on('message', async (m: Args) => {
-    if (m.reply) return pending.get(m.reply)?.(m)
-    if (m.cdp) return binding?.page === m.page && binding?.receive(m.cdp)
-    const { id, name, args } = m
-    try {
-      let result
-      if (name === 'ready') result = true
-      else if (name === 'dispose') result = await dispose()
-      else if (name === 'initialize') {
-        if (binding) fail('BUSY')
-        binding = new Binding(args.page, args.task, args.member, args.tabId, args.tabId === undefined ? undefined : bridgeFor(args.page))
-        result = await (starting = binding.initialize(args.url))
-      } else if (name === 'headers') result = await binding!.headers()
-      else if (name === 'closeLocal') result = await binding!.closeLocal(args.id)
-      else if (name === 'playwright') {
-        if (args.name === 'browser_run_code_unsafe' && !watchdog) {
-          const resources = await binding!.executorResources()
-          send({ page: binding!.page, resources })
-          watchdog = new Worker(new URL(import.meta.url), { workerData: { parentPid, resources } })
-          watchdog.unref()
-        }
-        result = await binding!.raw(args.name, args.args, args.roots, args.readOnly, args.selected)
-      }
-      else result = await binding!.run(name, args, async (openUrl, source) => ({ openUrl, source }))
-      send({ id, result })
-    } catch (e) {
-      const error = e instanceof Error && /^[A-Z_]+$/.test(e.message) ? e.message : 'TOOL_FAILED'
-      send({ id, error, initializationError: binding?.initializationError })
-    }
-  })
 }
