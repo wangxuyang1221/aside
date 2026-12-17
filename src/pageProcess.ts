@@ -12,7 +12,15 @@ export type PageState = ReturnType<Engine['status']> & { opener?: string; origin
 export type Request =
   | { kind: 'prepare' }
   | { kind: 'dispose' }
-  | { kind: 'init'; tab: string; url: string; document?: string; tabId?: number; popup?: string }
+  | {
+      kind: 'init'
+      tab: string
+      url: string
+      document?: string
+      tabId?: number
+      popup?: string
+      confidential: boolean
+    }
   | { kind: 'status' }
   | { kind: 'close'; tab: string }
   | { kind: 'run'; tab: string; call: PageCall; settings: Settings }
@@ -152,15 +160,9 @@ export class PageProcess {
       if (signal?.aborted) cancel()
     })
   }
-  init(tab: string, url: string, tabId?: number, document?: string, popup?: string) {
-    return this.call<Awaited<ReturnType<Engine['initial']>>>({
-      kind: 'init',
-      tab,
-      url,
-      tabId,
-      document,
-      popup,
-    })
+  init(options: Omit<Extract<Request, { kind: 'init' }>, 'kind'>) {
+    if (options.confidential) this.reusable = false
+    return this.call<Awaited<ReturnType<Engine['initial']>>>({ kind: 'init', ...options })
   }
   status() {
     return this.call<PageState[]>({ kind: 'status' })
@@ -184,8 +186,10 @@ export class PageProcess {
     signal: AbortSignal,
     control: (r: Control) => Promise<string>,
   ) {
+    if (this.controls.has(tab)) fail('BUSY', 'executor')
     if (
       call.name === 'run_local' ||
+      (call.name === 'navigate' && call.args.to.kind === 'grant') ||
       (call.name === 'fill' && call.args.fields.some((f) => f.value.kind === 'grant'))
     )
       this.reusable = false

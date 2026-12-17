@@ -8,8 +8,12 @@ export const grantFixture = `<!doctype html><title>Access check</title>
     <input type="password" id="other" aria-label="Other field">
     <output id="count">0 changes</output>
   </form>
+  <button id="route" onclick="history.pushState(null, '', '#next'); this.textContent='Next section'">Continue</button>
+  <input id="first" oninput="alert('Pause')"><input id="second">
   <script>
     let n = 0;
+    const token = new URLSearchParams(location.search).get("token");
+    if (token) fetch("/confirm", { method: "POST", body: token });
     document.addEventListener("input", e => {
       document.querySelector("#count").textContent = ++n + " changes";
       if (e.target.id === "secret") fetch("/confirm", { method: "POST", body: e.target.value });
@@ -182,6 +186,94 @@ export async function runReliability(h) {
     assert.ok(client.rootRequests >= 5);
   }, { root: workspace });
 
+  for (const tool of ["evaluate", "trace"]) {
+    const root = makeAsideHome(scratch, "exports-" + tool);
+    await run("isolated-large-" + tool, async ({ open, call, client, task }) => {
+      const { tab, view } = await open("/same");
+      const op = nextOp(), file = "large.txt";
+      let args = { op, view, fn: "() => 'x'.repeat(40000)", format: "string", file };
+      let expected = "x".repeat(40000);
+      if (tool === "trace") {
+        await call("evaluate", { op: nextOp(), view, fn: "() => fetch('/long').then(r => r.text()).then(t => t.length)" });
+        const { data } = await call("trace", { tab, query: { kind: "network" } });
+        const { index } = data.requests.find(row => row.url === origin + "/long");
+        args = { tab, query: { kind: "detail", index, part: "response-body" }, save: { op, path: file } };
+        expected = await (await fetch(origin + "/long")).text();
+      }
+      const { structuredContent: result } = await client.callToolRaw(tool, args);
+      const receipt = await call("receipt", { scope: task, op });
+      const path = join(root, file);
+      assert.ok(Buffer.byteLength(expected) > 32 * 1024);
+      assert.deepEqual({
+        error: result.code, file: result.file, bytes: existsSync(path) ? statSync(path).size : 0,
+        state: receipt.state, effect: receipt.effect, cause: receipt.cause,
+      }, { error: undefined, file, bytes: Buffer.byteLength(expected), state: "settled", effect: "done", cause: undefined });
+      assert.ok(readFileSync(path, "utf8") === expected, "Export content differs from the original");
+    }, { root });
+  }
+
+  for (const tool of ["fill", "evaluate"]) {
+    const root = makeAsideHome(scratch, "pending-" + tool);
+    await run("isolated-dialog-" + tool, async ({ open, call, task }) => {
+      const { tab, view } = await open("/grant");
+      const fields = ["#first", "#second"].map(value => ({
+        target: { by: "selector", value }, value: { kind: "text", text: "changed" },
+      }));
+      const args = tool === "fill" ? { fields } : { fn: "() => { alert('Pause'); return 42 }", file: "late.txt" };
+      const pending = await call(tool, { op: nextOp(), view, ...args });
+      assert.equal(pending.pending, "dialog");
+      const prompt = (await call("status", { task })).tabs.find(row => row.tab === tab).prompt;
+      assert.equal(prompt.message, "Pause");
+      await call("respond", { op: nextOp(), view: prompt.view, answer: { kind: "dialog", accept: true } });
+      const after = await call("snapshot", { tab, wait: { kind: "delay", ms: 250 } });
+      if (tool === "fill") {
+        const values = await call("evaluate", { op: nextOp(), view: after.view, format: "string",
+          fn: "() => ['first','second'].map(id => document.getElementById(id).value).join('|')" });
+        assert.equal(values.result, "changed|");
+      } else {
+        assert.deepEqual(readdirSync(root), [], "An interrupted evaluate published a file after respond");
+      }
+    }, { root });
+  }
+
+  async function checkProtected(client, tab, root) {
+    const failures = [];
+    async function denied(name, args) {
+      const { structuredContent: result } = await client.callToolRaw(name, args);
+      if (result.code !== "DENIED" || result.effect !== "none")
+        failures.push([args.save ? "trace.save" : args.query?.kind ?? name, result.code ?? "succeeded", result.effect]);
+    }
+    const ticket = async () => ({ op: nextOp(), view: (await client.callToolOk("snapshot", { tab })).view });
+    await denied("evaluate", { ...await ticket(), fn: "() => 1" });
+    await denied("run_local", { ...await ticket(), source: { kind: "code", code: "async page => page.title()" } });
+    for (const kind of ["network", "console"]) await denied("trace", { tab, query: { kind } });
+    await denied("trace", { tab, query: { kind: "network" }, save: { op: nextOp(), path: "trace.json" } });
+    if (readdirSync(root).length) failures.push("published trace");
+    const saved = await client.callToolOk("snapshot", { tab, values: true, save: { op: nextOp(), path: "safe.json" } });
+    const text = readFileSync(join(root, saved.file), "utf8");
+    assert.ok(!text.includes(queryMarker) && !text.includes(sentinel), "Synthetic marker leaked in the saved snapshot");
+    await client.callToolOk("navigate", { op: nextOp(), view: saved.view, to: { kind: "url", url: origin + "/same" } });
+    await denied("evaluate", { ...await ticket(), fn: "() => 1" });
+    await denied("trace", { tab, query: { kind: "network", all: true } });
+    assert.ok(!client.leaked, "Synthetic marker leaked on MCP stdout or stderr");
+    assert.deepEqual(failures, []);
+  }
+
+  for (const method of ["bind", "navigate"]) {
+    const root = makeAsideHome(scratch, "url-" + method);
+    const url = { kind: "grant", alias: "entry" };
+    const grant = { alias: url.alias, kind: "url", profile: "isolated", origin,
+      value: origin + "/grant?token=" + sentinel, expires: Date.now() + 60_000 };
+    await run("isolated-url-grant-" + method, async ({ open, call, client, task }) => {
+      const before = fixture.confirmations();
+      const { tab } = method === "bind"
+        ? await call("bind", { op: nextOp(), source: { kind: "new", task, url } })
+        : await call("navigate", { op: nextOp(), view: (await open("/same")).view, to: url });
+      await waitUntil(() => fixture.confirmations() === before + 1, 3000, 25, "The URL grant did not reach the intended page");
+      await checkProtected(client, tab, root);
+    }, { root, policy: { grants: [grant], runLocal: true }, markers: [sentinel] });
+  }
+
   const grant = {
     alias: "test", kind: "field", profile: "isolated", origins: [origin], selector: "#secret",
     type: "password", action: origin + "/confirm", expires: Date.now() + 60_000, value: sentinel,
@@ -189,6 +281,7 @@ export async function runReliability(h) {
   const grants = [grant, { ...grant, alias: "expired", expires: 1 },
     { ...grant, alias: "elsewhere", origins: [fixture.crossSiteBaseUrl] },
     { ...grant, alias: "wrong-action", action: origin + "/unexpected" }];
+  const fieldRoot = makeAsideHome(scratch, "field-root");
   await run("isolated-sensitive-input", async ({ open, call, client, task }) => {
     const { tab } = await open("/grant?token=" + queryMarker + "#" + queryMarker);
     const snap = () => call("snapshot", { tab, values: true });
@@ -218,7 +311,10 @@ export async function runReliability(h) {
     }
     assert.equal(fixture.confirmations(), before + 1);
     assert.ok(hasText(await snap(), "1 changes"), "Input was replayed");
-    assert.ok(!client.leaked, "Synthetic marker leaked on MCP stdout or stderr");
-  }, { policy: { grants }, markers: [sentinel, queryMarker] });
+    await call("pointer", { op: nextOp(), view: (await snap()).view,
+      at: { by: "selector", value: "#route" }, gesture: { kind: "click" } });
+    assert.ok(hasText(await snap(), "Next section"));
+    await checkProtected(client, tab, fieldRoot);
+  }, { root: fieldRoot, policy: { grants, runLocal: true }, markers: [sentinel, queryMarker] });
   return passed;
 }

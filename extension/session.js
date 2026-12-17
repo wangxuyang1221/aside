@@ -22,10 +22,7 @@ class NativeClientChannel {
   send(body) {
     const x = this.member
     if (this.closed || x.done || x.task.stopping || leases.get(x.id) !== x) return
-    if (body.method === 'Page.javascriptDialogOpening') {
-      x.dialog = true
-      x.action?.onDialog?.()
-    }
+    if (body.method === 'Page.javascriptDialogOpening') x.dialog = true
     if (body.method === 'Page.javascriptDialogClosed') x.dialog = false
     x.task.send({ sid: x.task.sid, page: x.page, event: 'cdp', body })
   }

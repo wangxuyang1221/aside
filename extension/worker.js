@@ -115,7 +115,6 @@ async function report(task) {
       url: displayUrl(tab.url),
       document: frame?.documentId,
       closeProof: x.proof?.key,
-      pending: x.pending,
     })
     for (const [id, p] of x.popups) {
       if (leases.has(id) || p.at + 120000 < Date.now()) continue

@@ -13,6 +13,8 @@ import {
   failure,
   Failure,
   guard,
+  inlineLimit,
+  jsonBytes,
   safeURL,
   token,
   type Reply,
@@ -385,6 +387,7 @@ export class Session {
             candidate: c?.key,
             member: prior?.item,
             fromPage: parent?.tab,
+            generation: parent?.generation,
             current: src.kind === 'current',
             window: src.kind === 'new' ? src.window : undefined,
             disposition: src.kind === 'new' ? src.keep : undefined,
@@ -399,13 +402,14 @@ export class Session {
       }
       m.parent = parent
       check()
-      const initial = await m.worker!.init(
-        m.tab,
-        url,
-        m.tabId,
-        remote?.location?.documentId,
-        isolated && popup ? tab : undefined,
-      )
+      const initial = await m.worker!.init({
+        tab: m.tab,
+        url: isolated ? url : 'about:blank',
+        tabId: m.tabId,
+        document: remote?.location?.documentId,
+        popup: isolated && popup ? tab : undefined,
+        confidential: src.kind === 'new' && typeof src.url === 'object',
+      })
       check()
       if (remote) {
         const ready = await t.bridge!.request<{ generation: string }>('ready', { ...common, page: m.tab })
@@ -455,12 +459,20 @@ export class Session {
     await m.task.bridge?.request('stop', { task: m.task.id, member: m.item }).catch(() => {})
     await this.forget(m, 'OUTCOME_UNKNOWN')
   }
-  private async list(t: Task): Promise<Pick<Output<'status'>, 'tabs' | 'sealed' | 'released'>> {
-    const remote = t.bridge ? await t.bridge.request<RemoteStatus>('status', { task: t.id }) : undefined
+  private async list(
+    t: Task,
+    from?: Member,
+  ): Promise<Pick<Output<'status'>, 'tabs' | 'sealed' | 'released'>> {
+    // An action only needs its popup hints. Don't wait for unrelated executors.
+    const remote =
+      t.bridge && (!from || from.tabId)
+        ? await t.bridge.request<RemoteStatus>('status', { task: t.id })
+        : undefined
     const rows: Row[] = []
-    const engines = new Set([...t.members.values()].map((m) => m.worker).filter((w): w is PageProcess => !!w))
+    const members = !from ? [...t.members.values()] : from.tabId ? [] : [from]
+    const engines = new Set(members.map((m) => m.worker).filter((w): w is PageProcess => !!w))
     const states = (await Promise.all([...engines].map((w) => w.status()))).flat()
-    for (const r of remote?.members ?? []) {
+    for (const r of from ? [] : (remote?.members ?? [])) {
       const tab = r.page ?? r.ticket
       const state = states.find((s) => s.tab === tab)
       if (state?.prompt) this.views.set(state.prompt.view, this.member(tab, t))
@@ -493,7 +505,7 @@ export class Session {
     }
     for (const state of states) {
       const { tab, prompt, closed, opener, ...rest } = state
-      if (closed) continue
+      if (closed || (from && !opener)) continue
       if (opener) {
         const source = t.members.get(opener)
         if (source) {
@@ -505,12 +517,19 @@ export class Session {
       const m = t.members.get(tab)
       if (!m || m.tabId) continue
       if (prompt) this.views.set(prompt.view, m)
-      const proof = (m.proof = {
-        key: token('proof'),
-        doc: state.document,
-        expires: Date.now() + 30000,
-        revision: t.revision,
-      })
+      if (prompt || m.uncertain || m.closing || m.waiting || t.sealed) m.proof = undefined
+      else if (
+        !m.proof ||
+        m.proof.doc !== state.document ||
+        m.proof.revision !== t.revision ||
+        m.proof.expires <= Date.now()
+      )
+        m.proof = {
+          key: token('proof'),
+          doc: state.document,
+          expires: Date.now() + 30000,
+          revision: t.revision,
+        }
       rows.push({
         ...rest,
         tab,
@@ -519,7 +538,7 @@ export class Session {
         source: m.source,
         context: m.context,
         access: 'control',
-        closeProof: prompt || m.uncertain || t.sealed ? undefined : proof.key,
+        closeProof: m.proof?.key,
       })
     }
     return {
@@ -616,42 +635,46 @@ export class Session {
     const m = tab ? this.member(tab, t) : undefined
     if (!stopping && (t.finishing || m?.closing)) fail('BUSY')
     if (t.ended) fail(t.stopping ?? 'TASK_ENDED')
-    if (action.kind === 'close') {
-      if (!m?.worker || m.uncertain || t.sealed) fail('TAB_PROTECTED')
-      if (!m.tabId) {
-        const proof = m.proof
-        m.proof = undefined
-        const state = (await m.worker.status()).find((s) => s.tab === m.tab)
-        if (
-          !proof ||
-          proof.key !== action.closeProof ||
-          proof.expires < Date.now() ||
-          proof.revision !== t.revision ||
-          proof.doc !== state?.document ||
-          state.prompt
-        )
-          fail('TAB_PROTECTED')
-      }
-    }
+    // Never seal an in-flight page just to wait for a destructive close.
+    if (action.kind === 'close' && (!m?.worker || m.waiting || m.uncertain || t.sealed)) fail('TAB_PROTECTED')
     if (!m) {
       t.finishing = true
       if (stopping) t.stopping = 'USER_STOPPED'
     } else m.closing = true
-    if (!stopping) {
-      const draining = m ? [m.queue] : [...t.inflight]
-      const timer = new AbortController()
-      try {
-        await Promise.race([Promise.allSettled(draining), delay(5000, undefined, { signal: timer.signal })])
-      } finally {
-        timer.abort()
-      }
-    }
-    const reason = stopping ? 'USER_STOPPED' : 'STALE_REF'
-    const list = m ? [m] : [...t.members.values()]
-    const local = list.filter((p) => !p.tabId)
-    const closing = Promise.all(local.map((p) => this.forget(p, reason)))
-    const result: Report = { pages: [] }
     try {
+      if (action.kind === 'close' && m && !m.tabId) {
+        const proof = m.proof
+        m.proof = undefined
+        const state = (await m.worker!.status()).find((s) => s.tab === m.tab)
+        if (
+          !proof ||
+          proof.key !== action.closeProof ||
+          proof.expires <= Date.now() ||
+          proof.revision !== t.revision ||
+          proof.doc !== state?.document ||
+          state.closed ||
+          state.prompt ||
+          m.lost ||
+          m.uncertain ||
+          t.sealed ||
+          t.stopping
+        )
+          fail('TAB_PROTECTED')
+      }
+      if (!stopping && action.kind !== 'close') {
+        const draining = m ? [m.queue] : [...t.inflight]
+        const timer = new AbortController()
+        try {
+          await Promise.race([Promise.allSettled(draining), delay(5000, undefined, { signal: timer.signal })])
+        } finally {
+          timer.abort()
+        }
+      }
+      const reason = stopping ? 'USER_STOPPED' : 'STALE_REF'
+      const list = m ? [m] : [...t.members.values()]
+      const local = list.filter((p) => !p.tabId)
+      const closing = Promise.all(local.map((p) => this.forget(p, reason)))
+      const result: Report = { pages: [] }
       if (t.bridge && (!m || m.tabId)) {
         const response = await t.bridge.request<RemoteReport & Remote>(
           action.kind === 'close' ? 'closeTab' : action.kind,
@@ -682,8 +705,8 @@ export class Session {
       return { op: a.op, ...result }
     } catch (e) {
       if (!t.ended) {
-        t.finishing = false
         if (m) m.closing = false
+        else t.finishing = false
       }
       throw e
     }
@@ -714,6 +737,7 @@ export class Session {
   private async page(m: Member, c: PageCall, signal: AbortSignal, receipt: Receipt): Promise<Reply> {
     const { task: t, worker, tab } = m
     if (!worker) fail('STALE_REF', 'route')
+    this.verify(m)
     if (m.waiting >= 32) fail('CAPACITY', 'queue')
     m.waiting++
     const readOnly = c.name === 'snapshot' || c.name === 'trace' || c.name === 'screenshot'
@@ -766,8 +790,10 @@ export class Session {
         key: auth?.key,
         document: auth?.document,
       }
+      const expiry = new AbortController()
+      const active = AbortSignal.any([signal, expiry.signal])
       const control = async (r: Control): Promise<string> => {
-        guard(signal)
+        guard(active)
         this.verify(m)
         if (r.kind === 'grant') {
           const field =
@@ -806,25 +832,31 @@ export class Session {
         this.verify(m)
         guard(signal)
         receipt.state = 'dispatched'
-        if (!readOnly) m.view = undefined
+        if (!readOnly) {
+          m.view = undefined
+          m.proof = undefined
+        }
         const timeout = new Promise<never>((_, reject) => {
           if (!readOnly) {
             interrupt = () => reject(new Failure({ code: 'CANCELLED', effect: 'unknown', stage: 'cancel' }))
             signal.addEventListener('abort', interrupt, { once: true })
           }
           timer = setTimeout(
-            () =>
+            () => {
+              expiry.abort()
               reject(
                 new Failure({
                   code: readOnly ? 'WAIT_TIMEOUT' : 'OUTCOME_UNKNOWN',
                   effect: readOnly ? 'none' : 'unknown',
                   stage: 'deadline',
                 }),
-              ),
+              )
+            },
             Math.max(1, deadline - Date.now()),
           )
         })
-        const result = await Promise.race([worker.run(tab, c, settings, signal, control), timeout])
+        const result = await Promise.race([worker.run(tab, c, settings, active, control), timeout])
+        clearTimeout(timer)
         if (result.open) {
           const child = await this.acquire(
             t,
@@ -836,6 +868,7 @@ export class Session {
           )
           result.data = { ...result.data, newTab: child.tab }
         }
+        if (op && jsonBytes(result.data) > inlineLimit) fail('PAYLOAD_TOO_LARGE', 'output', 'done')
         success = true
         const done = await finish({
           effect: 'done',
@@ -850,10 +883,13 @@ export class Session {
         )
           this.remember(m, result.data.view)
         if (op && c.name !== 'emulate' && !readOnly && (!bridge || done?.hasPopup)) {
-          const popups = (await this.list(t)).tabs
+          const hints = await this.list(t, m).catch(() => undefined)
+          this.verify(m)
+          const popupTabs = hints?.tabs
             ?.filter((row) => row.opener === tab && row.originOp === op)
             .map((row) => row.tab)
-          if (popups?.length) result.data = { ...result.data, popupTabs: popups }
+          if (popupTabs?.length && jsonBytes({ ...result.data, popupTabs }) <= inlineLimit)
+            result.data = { ...result.data, popupTabs }
         }
         return result
       } catch (error) {
@@ -988,28 +1024,28 @@ export class Session {
           op,
           c,
           async (r) => {
-            if (
-              !source.task &&
-              (source.kind !== 'tab' || this.members.has(source.tab) || this.popups.has(source.tab))
-            )
-              fail('INVALID_ARGUMENT')
-            const t = source.task
-              ? this.get(source.task)
-              : this.create({ profile: this.catalog.resolve(scope).profile })
+            let implicit: Task | undefined
             try {
-              return await this.track(t, async () => {
+              if (
+                !source.task &&
+                (source.kind !== 'tab' || this.members.has(source.tab) || this.popups.has(source.tab))
+              )
+                fail('INVALID_ARGUMENT')
+              const task = source.task
+                ? this.get(source.task)
+                : (implicit = this.create({ profile: this.catalog.resolve(scope).profile }))
+              return await this.track(task, async () => {
                 r.state = 'dispatched'
-                const data = await this.acquire(t, source, op, scope, signal)
-                if (!source.task) this.ledger.expire(scope)
-                return { data }
+                return { data: await this.acquire(task, source, op, scope, signal) }
               })
             } catch (e) {
-              if (!source.task) {
-                await t.bridge?.request('finish', { task: t.id }).catch(() => {})
-                t.ended = Date.now()
-                this.ledger.expire(scope)
+              if (implicit) {
+                await implicit.bridge?.request('finish', { task: implicit.id }).catch(() => {})
+                implicit.ended = Date.now()
               }
               throw e
+            } finally {
+              if (!source.task && !this.members.has(scope)) this.ledger.expire(scope)
             }
           },
           valid,

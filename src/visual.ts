@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { fail, guard } from './errors.js'
 import type { Aim, Input, Rect } from './tools.js'
-import { Observations, secretFields } from './observe.js'
+import { Observations } from './observe.js'
 import { fileType, publish } from './policy.js'
 
 type Shot = Input<'screenshot'>
@@ -134,7 +134,7 @@ export class Visual {
     const rect = clip ?? { x: 0, y: 0, w: before.width, h: before.height }
     if (clip && (clip.x + clip.w > before.width || clip.y + clip.h > before.height))
       fail('UNSUPPORTED_GEOMETRY')
-    const mask = page.frames().map((f) => f.locator(secretFields))
+    const mask = page.frames().map((f) => f.locator(this.obs.maskedFields))
     const options = { type: 'png' as const, scale, omitBackground, mask, maskColor: '#303030', timeout: 5000 }
     const png = locator
       ? await locator.screenshot(options)
@@ -260,7 +260,7 @@ export class Visual {
       if (
         !(await hit.evaluate(
           (el, p) => !!el && el === document.elementFromPoint(p.x, p.y) && !el.matches(p.secret),
-          { ...point, secret: secretFields },
+          { ...point, secret: this.obs.maskedFields },
         ))
       )
         fail('SCENE_CHANGED', 'hit')

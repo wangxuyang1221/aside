@@ -151,7 +151,6 @@ export async function inventory(sid) {
   const rows = tabs.map((t) => {
     const id = t.id
     const x = leases.get(id)
-    const w = windows.find((w) => w.id === t.windowId)
     const key = id >= 0 ? issueCandidate(sid, t) : undefined
     const reason = x
       ? 'BUSY'
@@ -180,8 +179,6 @@ export async function inventory(sid) {
       status: t.status,
       discarded: t.discarded,
       frozen: t.frozen,
-      focused: w?.focused,
-      windowState: w?.state,
       owner: x && {
         id: x.task.alias || 'pending',
         name: x.task.name,

@@ -20,7 +20,7 @@ function send(packet: object) {
 const engines = new Map<string, Engine>()
 const popups = new Map<
   string,
-  { page: Page; opener: string; originOp?: string; document: string; expires: number }
+  { page: Page; opener: string; originOp?: string; document: string; expires: number; title?: string }
 >()
 let browser: Browser | undefined, context: Promise<BrowserContext> | undefined
 let transport: ConnectOverCDPTransport | undefined
@@ -155,22 +155,43 @@ async function execute(req: Request, signal: AbortSignal) {
       fail('STALE_CANDIDATE', 'bind')
     if (req.popup) popups.delete(req.popup)
     const page = popup?.page ?? (req.tabId !== undefined ? ctx.pages()[0] : await ctx.newPage())
-    const engine = new Engine(req.tab, page, (r) => control(req.tab, r), req.document ?? popup?.document)
+    const engine = new Engine(
+      req.tab,
+      page,
+      (r) => control(req.tab, r),
+      req.document ?? popup?.document,
+      req.confidential,
+    )
     engines.set(req.tab, engine)
     if (req.tabId === undefined) {
       page.on('popup', (popup) => {
-        popups.set(token('popup'), {
+        const id = token('popup')
+        popups.set(id, {
           page: popup,
           opener: req.tab,
           originOp: engine.lastOp,
           document: token('doc'),
           expires: Date.now() + 120000,
         })
+        // Sample optional metadata off the write path. A redirect or prompt can block title().
+        void popup
+          .waitForLoadState('domcontentloaded')
+          .then(() => popup.title())
+          .then(
+            (title) => {
+              const candidate = popups.get(id)
+              if (candidate) candidate.title = clean(title)
+            },
+            () => {},
+          )
       })
       if (!popup && req.url !== 'about:blank')
         await page.goto(req.url, { waitUntil: 'domcontentloaded', timeout: 15000 })
     }
-    return engine.initial()
+    return engine.initial().catch((error) => {
+      if (page.isClosed()) fail('TARGET_CLOSED', 'pageReady')
+      throw error
+    })
   }
   if (req.kind === 'status') {
     const rows: PageState[] = [...engines.values()].map((e) => e.status())
@@ -186,19 +207,20 @@ async function execute(req: Request, signal: AbortSignal) {
         opener: p.opener,
         originOp: p.originOp,
         closed: false,
-        title: clean(await p.page.title()),
+        title: p.title,
         url: safeURL(p.page.url()),
       })
     }
     return rows
   }
   const engine = engines.get(req.tab)
-  if (!engine) fail('STALE_REF')
   if (req.kind === 'close') {
+    if (!engine) return
     engines.delete(req.tab)
-    await engine.page.close()
+    if (!engine.page.isClosed()) await engine.page.close()
     return
   }
+  if (!engine) fail('STALE_REF')
   if (req.call.name === 'run_local' && !watch) {
     watch = new Worker(new URL(import.meta.url), { workerData: { parentPid: process.ppid, resources } })
     watch.unref()

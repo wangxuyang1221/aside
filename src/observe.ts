@@ -26,7 +26,7 @@ type Reference = {
   index?: number
   value?: string
 }
-export const secretFields =
+const secretFields =
   'input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete^=cc-]'
 export function origins(frame: Frame) {
   const chain: string[] = []
@@ -89,6 +89,10 @@ function focusInfo({ el }: { el: Element | null }, secret: string) {
 }
 
 export class Observations {
+  readonly grantedFields = new Set<string>()
+  get maskedFields() {
+    return [secretFields, ...this.grantedFields].join(',')
+  }
   private docs = new WeakMap<Frame, string>()
   private frames = new Map<string, Frame>()
   private frameDocuments = new Map<string, string>()
@@ -161,7 +165,7 @@ export class Observations {
       // Keep identity in the page. A raw ElementHandle eagerly initializes both
       // Playwright worlds and a DOM preview even for an unfocused body.
       const handle = await frame.evaluateHandle(() => ({ el: document.activeElement }))
-      const meta = await handle.evaluate(focusInfo, secretFields)
+      const meta = await handle.evaluate(focusInfo, this.maskedFields)
       if (!meta) {
         await handle.dispose()
         return
@@ -189,7 +193,7 @@ export class Observations {
   async checkFocus(checkValue = true) {
     const f = this.focused
     if (!f || f.frame.isDetached() || this.document(f.frame) !== f.doc) fail('FOCUS_CHANGED', 'focus')
-    const current = await f.handle.evaluate(focusInfo, secretFields).catch(() => null)
+    const current = await f.handle.evaluate(focusInfo, this.maskedFields).catch(() => null)
     if (!current?.connected || !current.focus) fail('FOCUS_CHANGED', 'focus')
     if (current.sensitive || f.sensitive) fail('GRANT_REQUIRED', 'focus')
     if (checkValue && f.value !== current.value) fail('USER_EDITED', 'focus')
@@ -238,7 +242,6 @@ export class Observations {
     return locator
   }
   async snapshot(a: Input<'snapshot'>, rules: Rules[], signal: AbortSignal) {
-    const until = Date.now() + (a.wait?.ms ?? 5000)
     const start = a.under?.frame
       ? this.frames.get(a.under.frame)
       : a.under?.by === 'ref'
@@ -246,6 +249,7 @@ export class Observations {
         : undefined
     const under = a.under ? await this.resolve(a.under) : undefined
     if (a.wait?.kind === 'delay') await delay(a.wait.ms, undefined, { signal })
+    const until = Date.now() + (a.wait?.kind === 'delay' ? 5000 : (a.wait?.ms ?? 5000))
     do {
       guard(signal)
       const stamp = this.stamp
@@ -460,7 +464,11 @@ export class Observations {
                   )
                   .then((info) => {
                     if (rules.some((rule) => permitted(rule, frame, info))) row.grantMatch = true
-                    if (!info.sensitive && !row.grantMatch) {
+                    if (
+                      !info.sensitive &&
+                      !row.grantMatch &&
+                      !info.selectors.some((s) => this.grantedFields.has(s))
+                    ) {
                       r.value = info.value
                       if (a.values && typeof info.value === 'string') row.value = clean(info.value, 512)
                     }

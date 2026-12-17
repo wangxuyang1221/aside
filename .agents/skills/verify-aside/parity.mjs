@@ -797,18 +797,86 @@ async function tabsAndNavigation(s, p, daily) {
   console.log("  verified P13 P14 P24 navigation, history, explicit addressing, close and isolated storage");
 }
 
-async function popup(s, p, daily) {
-  const { h, call, open, end } = s;
+async function openReceipt(s, p) {
   const { task, tab } = p;
-  const base = h.fixture.baseUrl;
   const view = await p.snapshot();
   const click = await p.pointer(ref(view, "button", "Open receipt"), { kind: "click" }, view);
-  const list = await call("status", { task, popup: { from: tab, op: click.op, ms: 5000 } });
+  const list = await s.call("status", { task, popup: { from: tab, op: click.op, ms: 5000 } });
   const candidates = list.tabs.filter(t => t.access === "popup" && t.opener === tab && t.originOp === click.op);
   assert.equal(candidates.length, 1);
   const [candidate] = candidates;
   assert.ok(candidate.document);
-  assert.equal(candidate.url, base + "/doc");
+  assert.equal(candidate.url, s.h.fixture.baseUrl + "/doc");
+  return candidate;
+}
+
+async function isolatedPopup(s, opener, receipt) {
+  const { task, tab } = receipt;
+  const proof = () => s.proof(task, tab);
+  const protectedClose = closeProof => s.fail("end", {
+    task, op: s.op(), action: { kind: "close", tab, closeProof },
+  }, "TAB_PROTECTED", 3000);
+  const stale = await proof();
+  // Let the site change the document without issuing a write against the target tab.
+  await opener.evaluate("() => { receipt.location = '/parity'; return true; }");
+  await s.h.waitUntil(() => opener.evaluate("() => receipt.document.title === 'Dispatch board'"),
+    5000, 25, "Receipt did not navigate");
+  await protectedClose(stale);
+  assert.equal((await receipt.snapshot()).title, "Dispatch board");
+  const beforePrompt = await proof();
+  assert.equal((await receipt.pointer(selector("#ask"))).pending, "dialog");
+  await protectedClose(beforePrompt);
+  const row = (await s.status(task)).find(t => t.tab === tab);
+  assert.ok(row.prompt && !row.closeProof);
+  await receipt.write("respond", { answer: { kind: "dialog", accept: false } }, row.prompt);
+
+  const beforeWrite = await proof();
+  const gate = s.h.fixture.holdResponse("/parity-gate");
+  const writing = receipt.evaluate("async () => { await fetch('/parity-gate'); return note.value = 'completed'; }");
+  try {
+    await s.h.waitUntil(gate.pending, 5000, 25, "Receipt write did not reach the gate");
+    await protectedClose(beforeWrite);
+  } finally {
+    gate.resume();
+    assert.equal(await writing, "completed");
+  }
+  const valid = await proof();
+  await s.status(task);
+  assert.equal(await opener.evaluate("() => note.value = receipt.document.querySelector('#note').value"), "completed");
+  await s.end(task, "close", tab, valid);
+  assert.equal(await opener.evaluate("() => receipt.closed"), true);
+
+  const before = await opener.evaluate("() => events.length");
+  await openReceipt(s, opener);
+  const navigation = s.h.fixture.holdResponse("/parity-gate");
+  try {
+    await opener.evaluate("() => { receipt.location = '/parity-gate'; return true; }");
+    await s.h.waitUntil(navigation.pending, 5000, 25, "Popup navigation did not start");
+    await opener.pointer(selector("#mark"));
+  } finally {
+    navigation.resume();
+  }
+  await s.h.waitUntil(() => opener.evaluate("() => receipt.document.body?.innerText === 'Released'"),
+    5000, 25, "Popup did not land");
+  const vanished = (await s.status(task)).find(t => t.opener === opener.tab && t.access === "popup");
+  assert.equal(vanished?.url, s.h.fixture.baseUrl + "/parity-gate");
+  // Bind immediately after the popup observes closure, even if Playwright has not seen its close event yet.
+  assert.equal(await opener.evaluate(`() => new Promise(done => {
+    receipt.reportClosed = done;
+    receipt.setTimeout('window.close(); reportClosed(window.closed)', 0);
+  })`), true);
+  await s.fail("bind", { source: { kind: "tab", tab: vanished.tab, task }, op: s.op() },
+    ["TARGET_CLOSED", "STALE_CANDIDATE"]);
+  await opener.pointer(selector("#mark"));
+  assert.deepEqual(await opener.evaluate(`() => events.slice(${before})`), ["mark", "mark"]);
+  console.log("  verified isolated close proofs, disappeared popup and continued opener input");
+}
+
+async function popup(s, p, daily) {
+  const { h, open, end } = s;
+  const { task } = p;
+  const base = h.fixture.baseUrl;
+  const candidate = await openReceipt(s, p);
   const lease = await s.bind({ kind: "tab", tab: candidate.tab, task });
   assert.equal(lease.document, candidate.document);
   const receipt = s.page(lease);
@@ -831,7 +899,7 @@ async function popup(s, p, daily) {
   }
   await fill(receipt, "original receipt");
   assert.equal(await receipt.evaluate("el => el.value", selector("#draft")), "original receipt");
-  if (!daily) return;
+  if (!daily) return isolatedPopup(s, p, receipt);
   const page = daily.context.pages().find(p => p.url() === base + "/doc");
   assert.equal(await page.locator("#draft").inputValue(), "original receipt");
   await end(task);

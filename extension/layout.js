@@ -25,9 +25,12 @@ const groups = chrome.tabGroups
 const tabs = chrome.tabs
 
 async function layout(x, work, windows = [x.window], groupId) {
+  let lock
   if (groupId !== undefined) {
-    if (groupLocks.has(groupId)) fail('GROUP_BUSY')
-    groupLocks.set(groupId, x.task)
+    lock = groupLocks.get(groupId) ?? { task: x.task, count: 0 }
+    if (lock.task !== x.task) fail('GROUP_BUSY')
+    lock.count++
+    groupLocks.set(groupId, lock)
   }
   const pending = Promise.all(windows.map((id) => queues.get(id))).then(async () => {
     x.moving = true
@@ -42,7 +45,7 @@ async function layout(x, work, windows = [x.window], groupId) {
   try {
     return await pending
   } finally {
-    if (groupId !== undefined) groupLocks.delete(groupId)
+    if (lock && --lock.count === 0) groupLocks.delete(groupId)
     for (const id of windows) if (queues.get(id) === tail) queues.delete(id)
   }
 }
@@ -152,13 +155,8 @@ async function create(task, a) {
   taskFor(task.sid, task.id)
   if (a.fromPage) {
     check(source)
-    if (a.documentId) {
-      const doc = await ready(source)
-      check(source)
-      if (a.documentId !== doc.documentId || a.generation !== generation(source)) fail('STALE_REF')
-    }
+    if (a.generation !== generation(source)) fail('STALE_REF')
   }
-  taskFor(task.sid, task.id)
   task.window ??= window
   const touched = new Set()
   creating.add(touched)
@@ -434,7 +432,7 @@ export function show(sid, a) {
       if (c.private) fail('PRIVATE_READ_ONLY')
       if (leases.has(c.id) || [...creating].some((p) => p.has(c.id))) fail('BUSY')
       tickets.delete(a.candidate)
-      x = { task: { sid }, id: c.id, reading: true, presenting: true, window: c.window }
+      x = { task: { sid }, id: c.id, reading: true, window: c.window }
       leases.set(x.id, x)
     } else {
       x = taskFor(sid, a.task).members.get(a.member)
@@ -655,7 +653,6 @@ export function release(x, preserve) {
       groupId: t?.groupId,
       detached: !x.quarantined,
       reason: x.lost || x.task.stopReason || x.reason,
-      effect: x.action || x.uncertain ? 'unknown' : undefined,
     }
     x.task.history.set(x.member, result)
     x.task.members.delete(x.member)

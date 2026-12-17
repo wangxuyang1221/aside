@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import type { Effect, Name, Output } from './tools.js'
 
+export const inlineLimit = 32 * 1024
+export const jsonBytes = (data: object) => Buffer.byteLength(JSON.stringify(data))
 export const token = (kind: string) => kind + '_' + randomBytes(18).toString('base64url')
 export type Report = Omit<Output<'end'>, 'op'>
 export type Fact = { item: string; tabId?: number; retained: boolean; reason: string }

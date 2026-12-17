@@ -72,12 +72,16 @@ export class Trace {
         })
     })
   }
+  get isConfidential() {
+    return this.hidden
+  }
   confidential() {
     this.hidden = true
+    this.requests.length = this.messages.length = 0
   }
   async query(q: Input<'trace'>['query']): Promise<Data> {
-    if (this.overflow) fail('CAPACITY', 'trace')
     if (this.hidden) fail('DENIED', 'trace')
+    if (this.overflow) fail('CAPACITY', 'trace')
     if (q.kind === 'console')
       return {
         kind: q.kind,

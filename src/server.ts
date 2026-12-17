@@ -12,7 +12,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import { Session } from './session.js'
 import { loadPolicy } from './policy.js'
-import { fail, project, type Reply } from './errors.js'
+import { fail, inlineLimit, project, type Reply } from './errors.js'
 import { instructions, contracts, tools, type Command, type Name } from './tools.js'
 
 type Validators = Record<`${'input' | 'output'}_${Name}`, (value: unknown) => boolean>
@@ -66,7 +66,7 @@ export async function serve() {
       const reply = await session.call(call, signal)
       const json = JSON.stringify(reply.data)
       if (!validators[`output_${call.name}`](JSON.parse(json))) fail('TOOL_FAILED', 'output', 'unknown')
-      if (Buffer.byteLength(json) > (call.name === 'tabs' ? 65536 : 32768))
+      if (Buffer.byteLength(json) > (call.name === 'tabs' ? 2 * inlineLimit : inlineLimit))
         fail('PAYLOAD_TOO_LARGE', 'output', 'done')
       return result(reply, transport.modern)
     } catch (e) {
