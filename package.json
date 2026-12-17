@@ -1,0 +1,27 @@
+{
+  "name": "aside",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "bin": {
+    "aside": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc && node --check extension/worker.js && node scripts/build-extension.mjs",
+    "check": "tsc --noEmit && node --check extension/worker.js",
+    "test": "pnpm build && node .agents/skills/verify-aside/verify.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.25.2",
+    "@playwright/mcp": "0.0.87",
+    "playwright-core": "1.66.0-alpha-2026-12-10"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.11",
+    "typescript": "5.9.3"
+  }
+}

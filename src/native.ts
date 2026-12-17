@@ -1,0 +1,225 @@
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { connect, createServer, type Socket } from 'node:net'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
+
+const home = process.env.ASIDE_HOME || join(homedir(), '.aside')
+const socketPath = join(home, 'bridge.sock')
+const keyPath = join(home, 'pair')
+const hostName = 'dev.aside.bridge'
+const maxMessage = 16 * 1024 * 1024
+
+function extensionOrigin() {
+  const { key } = JSON.parse(readFileSync(new URL('../extension/manifest.json', import.meta.url), 'utf8'))
+  const digest = createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex')
+  const id = [...digest.slice(0, 32)].map((c) => 'abcdefghijklmnop'[parseInt(c, 16)]).join('')
+  return 'chrome-extension://' + id + '/'
+}
+function checkHome() {
+  const stat = lstatSync(home)
+  if (!isAbsolute(home) || !stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o077)
+    throw new Error('Aside requires a private, user-owned state directory (0700).')
+  if (Buffer.byteLength(socketPath) > 100) throw new Error('Choose a shorter ASIDE_HOME.')
+}
+
+export function setup(userData?: string) {
+  const chrome = userData ?? join(homedir(), 'Library/Application Support/Google/Chrome')
+  if (!isAbsolute(chrome) || !isAbsolute(home)) throw new Error('Use absolute paths.')
+  const hosts = join(chrome, 'NativeMessagingHosts')
+  const manifest = join(hosts, hostName + '.json')
+  const path = join(home, 'native-host')
+  const origin = extensionOrigin()
+  if (existsSync(manifest)) {
+    const prev = JSON.parse(readFileSync(manifest, 'utf8'))
+    if (prev.path !== path || prev.allowed_origins?.[0] !== origin)
+      throw new Error('A different host registration already exists.')
+  }
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  checkHome()
+  if (!existsSync(keyPath)) writeFileSync(keyPath, randomBytes(32), { mode: 0o600, flag: 'wx' })
+  const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'"
+  const cli = fileURLToPath(new URL('./cli.js', import.meta.url))
+  const wrapper =
+    '#!/bin/sh\nexport ASIDE_HOME=' +
+    quote(home) +
+    '\nexec ' +
+    quote(process.execPath) +
+    ' ' +
+    quote(cli) +
+    ' native-host "$@"\n'
+  const temp = path + '.' + randomUUID()
+  writeFileSync(temp, wrapper, { mode: 0o700, flag: 'wx' })
+  renameSync(temp, path)
+  mkdirSync(hosts, { recursive: true })
+  writeFileSync(
+    manifest,
+    JSON.stringify(
+      { name: hostName, description: 'Aside', path, type: 'stdio', allowed_origins: [origin] },
+      null,
+      2,
+    ) + '\n',
+    { mode: 0o600 },
+  )
+}
+
+type Wire = Record<string, unknown>
+export type Event = { event: 'cdp' | 'lost'; page: string; body: Record<string, any> }
+function sign() {
+  checkHome()
+  const key = readFileSync(keyPath)
+  if (key.length !== 32) throw new Error('Invalid pairing data.')
+  return (...values: string[]) => createHmac('sha256', key).update(JSON.stringify(values)).digest('hex')
+}
+function listen(socket: Socket, receive: (data: Record<string, any>) => void) {
+  socket.on('error', () => socket.destroy())
+  createInterface({ input: socket })
+    .on('error', () => socket.destroy())
+    .on('line', (line) => {
+      try {
+        receive(JSON.parse(line))
+      } catch {
+        socket.destroy()
+      }
+    })
+  return (data: Wire) => {
+    if (socket.destroyed) return
+    if (socket.writableLength > maxMessage) return void socket.destroy()
+    socket.write(JSON.stringify(data) + '\n')
+  }
+}
+
+// Native Messaging limits each host-to-extension frame to 1 MiB.
+function writeNative(message: Wire) {
+  const json = JSON.stringify(message)
+  const frame = (data: string) => {
+    const header = Buffer.alloc(4)
+    header.writeUInt32LE(Buffer.byteLength(data))
+    process.stdout.write(Buffer.concat([header, Buffer.from(data)]))
+  }
+  if (json.length > maxMessage || process.stdout.writableLength > maxMessage) process.exit(1)
+  if (Buffer.byteLength(json) < 900000) return frame(json)
+  const chunkId = randomUUID()
+  for (let i = 0; i < json.length; i += 64000)
+    frame(JSON.stringify({ chunkId, i, part: json.slice(i, i + 64000), last: i + 64000 >= json.length }))
+}
+
+export function host(origin: string) {
+  if (origin !== extensionOrigin()) throw new Error('Invalid extension origin.')
+  const mac = sign()
+  const peers = new Map<string, (data: Wire) => void>()
+  const server = createServer((socket) => {
+    const sid = randomUUID(),
+      challenge = randomUUID()
+    const timer = setTimeout(() => socket.destroy(), 4000)
+    socket.on('close', () => {
+      clearTimeout(timer)
+      if (peers.delete(sid)) writeNative({ op: 'drop', sid })
+    })
+    const send = listen(socket, (m) => {
+      if (!peers.has(sid)) {
+        if (typeof m.nonce !== 'string' || m.proof !== mac(challenge, m.nonce)) return socket.destroy()
+        clearTimeout(timer)
+        peers.set(sid, send)
+        send({ sid, welcome: mac(m.nonce, sid) })
+      } else writeNative({ ...m, sid })
+    })
+    send({ challenge })
+  })
+  let buffer = Buffer.alloc(0)
+  process.stdin.on('data', (part: Buffer) => {
+    buffer = Buffer.concat([buffer, part])
+    while (buffer.length >= 4) {
+      const size = buffer.readUInt32LE()
+      if (size > maxMessage) process.exit(1)
+      if (buffer.length < size + 4) break
+      const packet = JSON.parse(buffer.subarray(4, size + 4).toString())
+      buffer = buffer.subarray(size + 4)
+      peers.get(packet.sid)?.(packet)
+    }
+  })
+  process.stdin.on('end', () => {
+    server.close()
+    process.exit()
+  })
+  process.stdout.on('error', () => process.exit(1))
+  // Never replace a live profile's socket.
+  let retried = false
+  server.on('error', (e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EADDRINUSE' || retried) process.exit(1)
+    retried = true
+    const probe = connect(socketPath, () => process.exit(1))
+    probe.on('error', (error) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED' || !lstatSync(socketPath).isSocket())
+        process.exit(1)
+      unlinkSync(socketPath)
+      server.listen(socketPath)
+    })
+  })
+  server.on('listening', () => chmodSync(socketPath, 0o600))
+  server.listen(socketPath)
+}
+
+export type Bridge = {
+  request<T>(op: string, args: Wire): Promise<T>
+  forward(page: string, body: object): void
+  close(): void
+}
+export async function connectBridge(onEvent: (m: Event) => void, onDisconnect: () => void): Promise<Bridge> {
+  const mac = sign(),
+    nonce = randomUUID()
+  const socket = connect(socketPath)
+  const pending = new Map<string, (data: Wire) => void>()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => socket.destroy(), 4000)
+    let ready = false
+    socket.on('close', () => {
+      clearTimeout(timer)
+      reject(new Error('PROFILE_OFFLINE'))
+      if (ready) onDisconnect()
+      for (const fn of pending.values()) fn({ error: 'PROFILE_OFFLINE' })
+    })
+    const send = listen(socket, (m) => {
+      if (!ready) {
+        if (m.challenge) return send({ nonce, proof: mac(m.challenge, nonce) })
+        if (m.welcome !== mac(nonce, m.sid)) return socket.destroy()
+        ready = true
+        clearTimeout(timer)
+        resolve({
+          request<T>(op: string, args: Wire) {
+            if (socket.destroyed) return Promise.reject(new Error('PROFILE_OFFLINE'))
+            return new Promise<T>((ok, fail) => {
+              const id = randomUUID()
+              const expiry = setTimeout(() => socket.destroy(), 12000)
+              pending.set(id, (response) => {
+                clearTimeout(expiry)
+                pending.delete(id)
+                if (response.error) fail(new Error(String(response.error)))
+                else ok(response.value as T)
+              })
+              send({ id, op, args })
+            })
+          },
+          forward(page, body) {
+            send({ op: 'cdp', page, body })
+          },
+          close() {
+            socket.destroy()
+          },
+        })
+      } else if (m.id) pending.get(m.id)?.(m)
+      else if (m.event) onEvent(m as Event)
+    })
+  })
+}

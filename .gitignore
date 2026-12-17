@@ -38,3 +38,6 @@ id_ed25519
 # Logs and macOS metadata
 *.log
 .DS_Store
+
+# Built from the public extension key and package version
+/extension/manifest.json
