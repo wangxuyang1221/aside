@@ -59,6 +59,7 @@ export class ClientSession {
 
   onClose?: () => void;
   onDebuggerDetached?: (tabId: number, reason: string) => void;
+  onRootCommand?: (command: CDPCommand, tab: OwnedTab) => Promise<unknown> | undefined;
 
   constructor(channel: ClientChannel, registry: TabRegistry, options: SessionOptions,
     private readonly authorize: (command: CDPCommand) => void) {
@@ -108,18 +109,19 @@ export class ClientSession {
   }
 
   private async _handleMessage(command: CDPCommand): Promise<void> {
-    const { id, method, sessionId } = command;
+    const { id, sessionId } = command;
     try {
       await this._initialized;
       this.authorize(command);
-      const result = await this._handleCommand(method, command.params, sessionId);
+      const result = await this._handleCommand(command);
       this._channel.send({ id, sessionId, result: result ?? {} });
     } catch (error: any) {
       this._channel.send({ id, sessionId, error: cdpError(error) });
     }
   }
 
-  private async _handleCommand(method: string, params: any, sessionId: string | undefined): Promise<unknown> {
+  private async _handleCommand(command: CDPCommand): Promise<unknown> {
+    const { method, params, sessionId } = command;
     switch (method) {
       case 'Browser.getVersion':
         return { protocolVersion: '1.3', product: 'Chrome/Extension-Bridge', userAgent: 'CDP-Bridge-Server/1.0.0' };
@@ -147,6 +149,11 @@ export class ClientSession {
     }
     checkCdpMethod(method);
     const target = this._targetForSession(method, sessionId);
+    if (target.sessionId === sessionId) {
+      const handled = this.onRootCommand?.(command, target.tab);
+      if (handled)
+        return await handled;
+    }
     return await target.tab.sendCommand(target.sessionId === sessionId ? undefined : sessionId, method, params);
   }
 

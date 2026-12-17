@@ -4,7 +4,7 @@ Aside 的网页控制使用 Microsoft Playwright Extension 0.7.0 的会话实现
 
 | File | Local changes |
 | --- | --- |
-| `clientSession.ts` | 保留官方单根附着、CDP 分派及子会话映射。加入逐条命令的作用域校验，禁用通道内隐式建页和关页，将根附着错误交还调用方。 |
+| `clientSession.ts` | 保留官方单根附着、CDP 分派及子会话映射。加入逐条命令的作用域校验，禁用通道内隐式建页和关页，将根附着错误交还调用方。通过策略与会话检查后，根页命令可交由 [Aside](../extension/session.js) 处理视口截图。 |
 | `ownedTab.ts` | 跟踪正在附着的调用。解绑、取消及 worker 重启时只清理本扩展记录的页面。把意外断开通知给拥有该页的任务。 |
 | `tabRegistry.ts` | 标签由任务逐页分配。站点弹出页的 opener 和原生组的成员关系都只作发现线索。 |
 | `cdpPolicy.ts`、`channel.ts`、`chromeListeners.ts`、`types.ts` | 沿用上游策略、接口和监听器。模块引用使用带扩展名的 ES module 路径。 |

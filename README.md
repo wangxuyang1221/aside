@@ -44,6 +44,8 @@ await browser_close({})
 
 标准调用接受 Playwright 的原生引用、选择器及可选参数，返回原生文本、图片和文件链接。可以用 `browser_handle_dialog` 处理提示框，用 `browser_file_upload` 回应文件选择器，通过 `browser_network_requests` 的编号读取请求详情。文件路径按客户端工作区解析，自动命名的产物由 Playwright 管理，结束任务后可以继续打开。
 
+在日用 Chrome 中，普通视口和屏内元素截图先读取当前视口，再在扩展内裁切和缩放，避免截图时网页短暂缩小。默认的 `scale: "css"` 按 CSS 像素输出，`scale: "device"` 保留设备像素。Playwright 仍会把离屏目标滚入视口。超长整页、`browser_resize` 启用的设备模拟、透明背景和无法可靠裁切的请求保留原生截图行为，仍可能闪烁。
+
 已通过 `aside_claim` 或 `aside_open` 取得页面时，调用 `aside_select({task,page})` 即可在该页使用标准工具。切换自动化目标不会把日用 Chrome 拉到前台。带 `page` 的 v3 快照仍返回 JSON，写操作仍使用 `revision`、`target` 和 `op`。标准写操作后请重新获取 v3 快照。
 
 `browser_tabs` 展示当前任务的页面。网站打开的普通弹出页可以从列表选中，随后继续操作其原始文档。新建日用标签会继承登录态。使用 `isolatedContext` 指定名称可创建临时隔离上下文，同名标签共享 Cookie 和本地存储。显式关闭自建页会移除该标签。要关闭借入的原页，先列出标签，再用该次列表的 `index` 指定它。固定、已移交或有待处理对话框的日用页受保护。`browser_close` 结束当前任务，归还借入原页，保留日用结果并回收隔离浏览器。

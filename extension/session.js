@@ -1,6 +1,7 @@
 import { ClientSession } from './playwright/clientSession.js'
 import { TabRegistry } from './playwright/tabRegistry.js'
 import { ChromeListeners } from './playwright/chromeListeners.js'
+import { captureScreenshot } from './screenshot.js'
 import { check, fail, leases, lookup, mine, ordinary, versions } from './state.js'
 
 const listeners = new ChromeListeners()
@@ -60,6 +61,38 @@ export function bind(x, tab, onLost) {
     if (sessionId && method === 'Target.setAutoAttach' && command.params?.autoAttach)
       command.params = { ...command.params, filter: [{ type: 'iframe' }, { exclude: true }] }
   })
+  let emulated = false
+  let transparent = false
+  session.onRootCommand = ({ method, params, action }, owned) => {
+    if (method === 'Emulation.setDeviceMetricsOverride') emulated = true
+    if (method === 'Emulation.clearDeviceMetricsOverride') emulated = false
+    if (method === 'Emulation.setDefaultBackgroundColorOverride') transparent = !!params?.color
+    const scope = x.action
+    if (!action || emulated || transparent || !['browser_take_screenshot', 'browser_run_code_unsafe'].includes(scope?.tool)) return
+    // Pair the clip with the exact layout Playwright used to construct it.
+    // A second read can already have a different scroll origin.
+    if (method === 'Page.getLayoutMetrics') {
+      return owned.sendCommand(undefined, method, params).then(metrics => {
+        scope.layout = metrics
+        return metrics
+      })
+    }
+    if (method !== 'Page.captureScreenshot' || !scope.layout) return
+    const metrics = scope.layout
+    delete scope.layout
+    const validate = () => {
+      check(x)
+      if (channel.closed) fail('DETACHED')
+      if (x.action?.key !== action) fail('STALE_REF')
+    }
+    return captureScreenshot(params, metrics, (name, args) => {
+      validate()
+      return owned.sendCommand(undefined, name, args)
+    }).then(result => {
+      validate()
+      return result
+    })
+  }
   session.onDebuggerDetached = (tabId, reason) => {
     if (reason === 'canceled_by_user') return onLost(tabId, 'USER_STOPPED')
     void lookup(tabId).then(tab => {

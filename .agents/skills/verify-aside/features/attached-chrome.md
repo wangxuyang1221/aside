@@ -15,6 +15,14 @@
 - `attached-favorites-reorder-and-show-once` 借用已登录的活动首页，通过真实菜单进入本人收藏页。列表明确标注按收藏时间倒序，夹具含广告与推荐。分别为 `browser_follow` 和 `browser_click` 获取独立快照，再在原节点上交换两项的标题和地址。两次使用旧首项引用都必须返回 `STALE_REF`，原页地址与文档不变，且建页数为零。重拍后核实新首项，只在后台打开一个结果，检查视频标题与地址。显式 `aside_show` 后核对选中标签及窗口焦点，点击播放后读取真实媒体状态。切回原页再重试同一展示操作，不得再次切页。结束时保留源页和播放中的结果页。
 - `attached-popup-and-native-click` 要求站点脚本收到可信点击。核对 Chrome 实际创建的唯一弹页与回执中的 ID，弹页不得自动获得控制权，单独借用后才能点击。
 
+## Screenshot fidelity and window flicker
+
+`--screenshots` 单独运行 `screenshots-attached`。临时 Chrome 使用原生窗口和网站缩放，分别在 100% 与 110% 下滚动 1000 CSS 像素。通过真实 stdio 获取默认 CSS 视口、指定文件名的 device 视口、贴右边缘的屏内元素和脚本 Page、Locator、ElementHandle 截图。核对 PNG、JPEG、WebP、自动文件和内联字节、视口四角、元素四角和中心、滚动与几何。元素按文档坐标向外取整后换算像素，视口按网页实测 CSS 尺寸和设备尺寸核对。另测离屏元素和脚本 clip 的可用性，允许原生滚动和画面变化。
+
+ScreenCaptureKit 按测试 PID 采集独立窗口。每隔 4 个逻辑像素采样，相邻帧绿色通道差值大于 24 的采样点占比超过 7% 时判为大幅变化。每次调用前 8 ms 到返回后 150 ms 内，独立 CDP 会话发送的旧式 clip 必须命中，普通快照、原生无裁剪截图和所有受测截图必须无命中。原生无裁剪图还须与网页实测的设备像素尺寸一致。采集丢失或阳性对照未命中时不能判通过。此阈值只适用于静态夹具上的全局缩放，不衡量局部动效。
+
+采集开始前要求系统前台为测试 Chrome。每档结束时核对原窗口仍选中该标签且页面可见，另记系统前台状态。用户切走应用后，独立窗口流仍跟随测试窗口，不重新抢焦。日志中的 `evidence=` 指向单独保留的 `/tmp/aside-screenshots-*`。按 `trials.jsonl` 的毫秒时间与 `frames.txt` 对齐，查看首帧及变化超过 2% 的 PPM 缩略图，对照按缩放和调用命名的截图。
+
 ## Native groups and delivery
 
 - `attached-existing-group-and-continuation` 预建仅有后台 Issues 原页 I 的原生组 G，另有活动首页 H。只通过 MCP 发现并传入 G 的 `groupRef`。先加入 I，收到 `alreadyGrouped`，再加入 H。逐一核对 `tabId`、`groupId`、`active`。以 `includeBorrowed:true` 和 `expected:[MI,MH]` 封存交付。核对组 ID、名称、颜色、原文档和草稿、H 仍选中，以及从发现到结束的建页和 debugger 附着次数均为零。另一任务在 G 中持有无关页，新的 stdio 会话重找 G 并续加结果页。封存和结束均应列出无关成员，持有者仍能写入。

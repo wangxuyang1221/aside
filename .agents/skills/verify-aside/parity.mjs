@@ -82,7 +82,7 @@ export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch 
   }
 </script>`;
 
-function driver(client, cwd) {
+export function driver(client, cwd) {
   const called = new Set();
   async function raw(name, args = {}) {
     const result = await client.callToolRaw(name, args);
