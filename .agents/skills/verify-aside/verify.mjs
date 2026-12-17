@@ -868,17 +868,32 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       verify(infoABefore.index !== infoBBefore.index, "Duplicate tabs did not have distinct indices.");
 
       await shareTabAsUser(sw, tabA.tabId, deskTabId);
-      await shareTabAsUser(sw, tabB.tabId, deskTabId);
+      await shareTabAsUser(sw, tabB.tabId);
+
+      // Claiming while the newly shared tab is still in the foreground must fail with USER_ACTIVE without consuming the share.
+      const fgTabB = await waitUntil(async () => {
+        const res = await client.callToolOk("aside_find", { query: "Shared Project Board" });
+        const b = res.tabs.find((tab) => tab.index === infoBBefore.index);
+        return res.tabs.length === 2 && b?.active === true ? b : null;
+      }, 6_000, 150, "Foreground shared tab B did not appear active in aside_find.");
+      assertFindTabShape(fgTabB);
+      verify(fgTabB.busy === false, "Foreground shared tab B reported busy before claim.");
+      const fgErr = await client.callToolError("aside_claim", { candidate: fgTabB.candidate });
+      verify(/\bUSER_ACTIVE\b/.test(fgErr), `Expected USER_ACTIVE when claiming foreground tab, got: ${fgErr}`);
+
+      // Switching away without clicking the icon again must keep tab B shared, not busy, and claimable with a fresh candidate.
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
 
       const found = await waitUntil(async () => {
         const res = await client.callToolOk("aside_find", { query: "Shared Project Board" });
-        return res.tabs.length === 2 ? res : null;
-      }, 6_000, 150, "Two duplicate shared tabs did not appear in aside_find.");
+        return res.tabs.length === 2 && res.tabs.every((tab) => !tab.active) ? res : null;
+      }, 6_000, 150, "Two duplicate shared tabs did not remain visible in background after USER_ACTIVE.");
 
       for (const tab of found.tabs) assertFindTabShape(tab);
       const candA = found.tabs.find((tab) => tab.index === infoABefore.index);
       const candB = found.tabs.find((tab) => tab.index === infoBBefore.index);
       verify(candA && candB && candA.candidate !== candB.candidate, "Duplicate tabs could not be distinguished by index and candidate.");
+      verify(candA.busy === false && candB.busy === false, "Shared background tabs reported busy after switching away.");
 
       const claimA = await client.callToolOk("aside_claim", { candidate: candA.candidate });
       const claimB = await client.callToolOk("aside_claim", { candidate: candB.candidate });
@@ -930,6 +945,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       verify(infoAAfter.index === infoABefore.index && infoBAfter.index === infoBBefore.index, `Tab indices were not restored (A ${infoABefore.index}->${infoAAfter.index}, B ${infoBBefore.index}->${infoBAfter.index}).`);
       verify(deskAfter.active === true, "Foreground desk tab lost active state during background borrow.");
     } finally {
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
       await tabA.page.close().catch(() => {});
       await tabB.page.close().catch(() => {});
     }

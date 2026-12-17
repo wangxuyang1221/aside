@@ -46,7 +46,7 @@ node -p 'require("node:path").resolve("dist/cli.js")'
 - `browser_snapshot(page)` 返回可访问性快照和 `revision`。将当前快照中的元素引用作为 `target`。
 - `browser_click(page, revision, target)` 与 `browser_type(page, revision, target, text)` 使用一次性引用。每次操作后重新取得快照。工具只支持这一组页面操作。
 - `aside_release(page)` 归还单页，任务结束时调用 `aside_finish()` 清理本连接持有的所有页。
-- `PROFILE_OFFLINE` 表示没有连到扩展。`USER_ACTIVE` 表示页面仍在前台。`BUSY` 表示已有其他借用。`STALE` 和 `STALE_REF` 分别要求重新查找页面或获取快照。`OUTCOME_UNKNOWN` 表示写入可能已经生效，先人工核对，避免重复执行。
+- `PROFILE_OFFLINE` 表示没有连到扩展。刚分享后遇到 `USER_ACTIVE`，切到其他标签页，再用 `aside_find` 获取新候选即可。`BUSY` 表示已有其他借用。`STALE` 和 `STALE_REF` 分别要求重新查找页面或获取快照。`OUTCOME_UNKNOWN` 表示写入可能已经生效，先人工核对，避免重复执行。
 
 ## Trust and cleanup
 

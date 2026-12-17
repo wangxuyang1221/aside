@@ -127,7 +127,9 @@ async function claim(sid, candidate) {
     x.ready = true
     return { page: x.page, grouped: x.group !== undefined }
   } catch (e) {
-    await release(x)
+    // The user may still be switching away from the page they just shared.
+    if (e.message === 'USER_ACTIVE' && x.group === undefined && !x.done) leases.delete(x.id)
+    else await release(x)
     throw e
   }
 }
