@@ -26,7 +26,7 @@ import {
   observeLayout,
   describe,
 } from './layout.js'
-import { route, generation } from './cdp.js'
+import { route, generation, recoverAttachments } from './cdp.js'
 
 let port,
   profile,
@@ -183,7 +183,8 @@ async function control(m) {
     connected = false
     pendingRevoke = false
     await chrome.storage.local.remove(['grant', 'pendingRevoke'])
-    await chrome.storage.session.clear()
+    const keys = Object.keys(await chrome.storage.session.get(null))
+    await chrome.storage.session.remove(keys.filter((key) => key.startsWith('op/')))
   }
   if (m.control === 'ready') {
     await chrome.storage.local.set({ grant: m.grant })
@@ -296,6 +297,7 @@ chrome.alarms.onAlarm.addListener(async ({ name }) => {
 })
 async function start() {
   await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+  await recoverAttachments()
   const saved = await chrome.storage.local.get(['profile', 'paused', 'pendingRevoke'])
   profile = saved.profile || uuid().replaceAll('-', '')
   paused = !!saved.paused

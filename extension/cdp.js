@@ -6,6 +6,26 @@ function event(x, body) {
   x.task.send({ sid: x.task.sid, page: x.page, event: 'cdp', body })
 }
 
+// A terminated MV3 worker can leave its debugger session attached. A session
+// record and a command through this extension must identify the same root.
+const attachment = (id) => 'debug/' + id
+export async function recoverAttachments() {
+  const saved = await chrome.storage.session.get(null)
+  for (const [key, target] of Object.entries(saved)) {
+    if (!key.startsWith('debug/')) continue
+    const tabId = Number(key.slice(6))
+    const info = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo').catch(() => null)
+    if (info?.targetInfo.targetId === target) {
+      try {
+        await chrome.debugger.detach({ tabId })
+      } catch {
+        continue
+      }
+    }
+    await chrome.storage.session.remove(key)
+  }
+}
+
 export function observeDebugger(lose) {
   chrome.debugger.onDetach.addListener(({ tabId }) => {
     const x = leases.get(tabId)
@@ -67,6 +87,9 @@ async function attach(x) {
   const { targetInfo } = await debug(x, 'Target.getTargetInfo')
   if (targetInfo.type !== 'page' || !targetInfo.browserContextId || targetInfo.url !== before.url)
     fail('TARGET_MISMATCH')
+  await chrome.storage.session.set({ [attachment(x.id)]: targetInfo.targetId })
+  x.target = targetInfo.targetId
+  check(x)
   const { frameTree } = await debug(x, 'Page.getFrameTree')
   const { executionContextId } = await debug(x, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id })
   const { result } = await debug(x, 'Runtime.evaluate', {
@@ -76,7 +99,6 @@ async function attach(x) {
   })
   x.scroll = { world: executionContextId, position: result.value, doc: before.documentId }
   if ((await ready(x)).documentId !== before.documentId) fail('STALE')
-  x.target = targetInfo.targetId
   event(x, {
     method: 'Target.attachedToTarget',
     params: {
@@ -89,7 +111,11 @@ async function attach(x) {
 
 export async function detach(x) {
   await x.attaching?.catch(() => {})
-  if (!x.attached) return
+  if (x.attached) await disconnectDebugger(x)
+  if (x.target && !x.quarantined) await chrome.storage.session.remove(attachment(x.id)).catch(() => {})
+}
+
+async function disconnectDebugger(x) {
   if (x.scroll && !x.touched && !x.dialog) {
     const doc = await documentFor(x.id)
     if (doc?.documentId === x.scroll.doc && !x.touched) {
