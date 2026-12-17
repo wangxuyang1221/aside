@@ -10,6 +10,7 @@
 - `browser_*` 工具仅接收 `page`、`revision`、`target`、`op` 及必要的 `text` / `url` / `where` / `expect` / `timeout`，不传任务句柄。`browser_snapshot` 返回 `{ snapshot, tree, revision, location, gaps }` 且 `snapshot` 含 `[ref=...]` 标注。
 - 两张同标题同地址隔离页之间混用 `revision` 或 `target`、或传入伪造选择器均被拒绝且不触发点击；已消费的 `revision` 复用时返回 `STALE_REF` 且不造成重复点击。
 - SPA `history.pushState` 路由切换与 HTTP 302 重定向均使旧 `revision`/`target` 失效（返回 `STALE_REF`），`browser_wait({ page, expect: { text }, timeout })` 与新快照可核实最新 `location` 并继续通过 `browser_follow`、`browser_navigate` 与 `browser_click` 交互。
+- `browser_wait({ page, expect: { role }, timeout })` 基于结构化节点匹配：页面纯文本含 `"- button "` 不得伪造 `button` 角色并触发超时错误，且可匹配真实的无名结构化节点（如 `main`、`list` 及延迟挂载的 `status`）。
 - 调用 `aside_release({ task, member, op })` 与 `aside_finish({ task, op })`（返回 `{ pages: [...] }`）后旧 `page` 立即失效，隔离浏览器进程随之退出；MCP 客户端正常断连（stdin EOF）或被强停（`SIGKILL`）后同样自动回收隔离 Chromium 及全部衍生子进程，不留孤儿进程。
 
 ## How to get to it (user POV)

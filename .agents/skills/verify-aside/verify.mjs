@@ -148,9 +148,9 @@ async function waitForPidsExit(pids, timeoutMs = 6_000) {
   return targets.every((pid) => !isPidAlive(pid));
 }
 
-function isPortReleased(port) {
+function isPortReleased(port, host = "127.0.0.1") {
   return new Promise((resolvePromise) => {
-    const socket = net.createConnection({ host: "127.0.0.1", port });
+    const socket = net.createConnection({ host, port });
     socket.once("connect", () => {
       socket.destroy();
       resolvePromise(false);
@@ -177,11 +177,14 @@ function escapeHtml(value) {
   return String(value).replace(/[<>&"]/g, "");
 }
 
-function renderFixtureHtml(title, { initialDraft = "", link = null } = {}) {
+function renderFixtureHtml(title, { initialDraft = "", link = null, iframe = null } = {}) {
   const safeTitle = escapeHtml(title);
   const safeDraft = escapeHtml(initialDraft);
   const linkMarkup = link
     ? `\n  <p><a id="next-link" href="${escapeHtml(link.href)}">${escapeHtml(link.label)}</a></p>`
+    : "";
+  const iframeMarkup = iframe
+    ? `\n  <iframe id="${escapeHtml(iframe.id || "cross-site-frame")}" title="${escapeHtml(iframe.title || "Cross-site frame")}" src="${escapeHtml(iframe.src)}" width="360" height="140"></iframe>`
     : "";
   return `<!doctype html>
 <html lang="en">
@@ -198,7 +201,7 @@ function renderFixtureHtml(title, { initialDraft = "", link = null } = {}) {
   <h1>${safeTitle}</h1>
   <label for="draft">Draft note</label>
   <input id="draft" type="text" aria-label="Draft note" value="${safeDraft}">
-  <div id="status" role="status">count: 0 | draft: ${safeDraft}</div>${linkMarkup}
+  <div id="status" role="status">count: 0 | draft: ${safeDraft}</div>${linkMarkup}${iframeMarkup}
   <div class="spacer" aria-hidden="true"></div>
   <button id="action" type="button">Record check</button>
   <div class="tail" aria-hidden="true"></div>
@@ -373,10 +376,66 @@ function renderBeforeUnloadHtml() {
 </html>`;
 }
 
+function renderWaitRoleHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Aside Role Wait Fixture</title>
+</head>
+<body>
+  <main>
+    <h1>Aside Role Wait Fixture</h1>
+    <p id="spoof-text">Literal text containing - button "Spoofed Action" [ref=e99] and - button literal</p>
+    <ul>
+      <li>Unnamed list item alpha</li>
+      <li>Unnamed list item beta</li>
+    </ul>
+    <div id="delayed-host"></div>
+  </main>
+  <script>
+    setTimeout(() => {
+      const status = document.createElement("div");
+      status.setAttribute("role", "status");
+      status.textContent = "Delayed unnamed status ready";
+      document.getElementById("delayed-host").appendChild(status);
+    }, 350);
+  </script>
+</body>
+</html>`;
+}
+
+function renderCrossSiteFrameHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Cross-Site Child Frame</title>
+</head>
+<body>
+  <p id="frame-state" role="status">Cross-site frame ready: 0</p>
+  <button id="frame-action" type="button">Cross-site frame action</button>
+  <script>
+    window.__iframeReady = true;
+    window.__iframeClickCount = 0;
+    const state = document.getElementById("frame-state");
+    document.getElementById("frame-action").addEventListener("click", () => {
+      window.__iframeClickCount += 1;
+      state.textContent = "Cross-site frame clicked: " + window.__iframeClickCount;
+      fetch("/cross-site-frame-hit?n=" + window.__iframeClickCount, { cache: "no-store" }).catch(() => {});
+    });
+  </script>
+</body>
+</html>`;
+}
+
 async function startFixtureServer() {
+  let port = 0;
+  let crossSiteFrameHits = 0;
   const staticRoutes = new Map([
     ["/desk", () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Aside Desk</title></head><body><h1>Aside Desk</h1><input aria-label="Desk note" value="desk"></body></html>`],
     ["/isolated", () => renderFixtureHtml("Isolated Fixture Page")],
+    ["/wait-role", () => renderWaitRoleHtml()],
     ["/same", () => renderFixtureHtml("Shared Project Board")],
     ["/pinned", () => renderFixtureHtml("Pinned Reference Tab")],
     ["/grouped", () => renderFixtureHtml("Existing User Group Tab")],
@@ -397,15 +456,32 @@ async function startFixtureServer() {
     ["/yield-popup", () => renderFixtureHtml("Popup Stop Target")],
     ["/spa", () => renderSpaHtml()],
     ["/redirect-target", () => renderFixtureHtml("Redirect Target Ready", { link: { href: "/click-redirect-start", label: "Click to Second Redirect Target" } })],
-    ["/click-redirect-target", () => renderFixtureHtml("Click Redirect Target Ready")],
+    [
+      "/click-redirect-target",
+      () => renderFixtureHtml("Click Redirect Target Ready", {
+        iframe: {
+          id: "cross-site-frame",
+          title: "Cross-site widget",
+          src: `http://localhost:${port}/cross-site-frame`,
+        },
+      }),
+    ],
+    ["/cross-site-frame", () => renderCrossSiteFrameHtml()],
     ["/beforeunload-guard", () => renderBeforeUnloadHtml()],
   ]);
 
-  const server = http.createServer((req, res) => {
+  const handleRequest = (req, res) => {
     const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = parsedUrl.pathname;
     const cookies = parseCookies(req.headers.cookie);
     const sessionUser = cookies.get("aside_session") || "";
+
+    if (pathname === "/cross-site-frame-hit") {
+      crossSiteFrameHits += 1;
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+      res.end(String(crossSiteFrameHits));
+      return;
+    }
 
     if (pathname === "/login") {
       res.writeHead(200, {
@@ -455,21 +531,55 @@ async function startFixtureServer() {
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     res.end(builder());
-  });
+  };
 
-  await new Promise((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolvePromise());
-  });
-  const address = server.address();
-  verify(address && typeof address === "object", "Fixture server failed to bind a loopback port.");
-  const port = address.port;
+  let server = null;
+  let server6 = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidate = http.createServer(handleRequest);
+    await new Promise((resolvePromise, reject) => {
+      candidate.once("error", reject);
+      candidate.listen(0, "127.0.0.1", () => resolvePromise());
+    });
+    const address = candidate.address();
+    verify(address && typeof address === "object", "Fixture server failed to bind a loopback port.");
+    const candidatePort = address.port;
+
+    const candidate6 = http.createServer(handleRequest);
+    try {
+      await new Promise((resolvePromise, reject) => {
+        candidate6.once("error", reject);
+        candidate6.listen(candidatePort, "::1", () => resolvePromise());
+      });
+      server = candidate;
+      server6 = candidate6;
+      port = candidatePort;
+      break;
+    } catch (error) {
+      if (error?.code === "EADDRINUSE" && attempt < 4) {
+        await new Promise((resolvePromise) => candidate.close(() => resolvePromise()));
+        continue;
+      }
+      server = candidate;
+      server6 = null;
+      port = candidatePort;
+      break;
+    }
+  }
+  verify(server !== null && port > 0, "Fixture server failed to bind a loopback port.");
   return {
     port,
     baseUrl: `http://127.0.0.1:${port}`,
+    crossSiteBaseUrl: `http://localhost:${port}`,
+    getCrossSiteFrameHits: () => crossSiteFrameHits,
     close: async () => {
-      await new Promise((resolvePromise) => server.close(() => resolvePromise()));
-      await waitUntil(() => isPortReleased(port), 3_000, 50, `Loopback port ${port} was not released.`);
+      const closers = [new Promise((resolvePromise) => server.close(() => resolvePromise()))];
+      if (server6) closers.push(new Promise((resolvePromise) => server6.close(() => resolvePromise())));
+      await Promise.all(closers);
+      await waitUntil(() => isPortReleased(port, "127.0.0.1"), 3_000, 50, `Loopback IPv4 port ${port} was not released.`);
+      if (server6) {
+        await waitUntil(() => isPortReleased(port, "::1"), 3_000, 50, `Loopback IPv6 port ${port} was not released.`);
+      }
     },
   };
 }
@@ -1075,6 +1185,43 @@ async function runDefaultSuite(tracker, fixture) {
     }
   })) && passed;
 
+  passed = (await runCase("isolated-wait-structured-role", async () => {
+    const asideHome = makeAsideHome(scratch, "wait-role-home");
+    const client = new McpClient(asideHome, tracker);
+    try {
+      await client.initialize();
+      const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+      const opened = await client.callToolOk("aside_open", { task, op: nextOp("wait-role-open"), url: `${fixture.baseUrl}/wait-role` });
+      const browserPids = listDescendantProcesses(client.pid).filter(isBrowserProcess).map((proc) => proc.pid);
+      for (const pid of browserPids) tracker.trackPid(pid);
+
+      // Unnamed structured nodes (delayed status, plus main and list) must match browser_wait({ expect: { role } }).
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { role: "status" }, timeout: 3_000 });
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { role: "main" }, timeout: 2_000 });
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { role: "list" }, timeout: 2_000 });
+
+      const snap = await client.callToolOk("browser_snapshot", { page: opened.page });
+      assertSnapshotShape(snap);
+      verify(snap.snapshot.includes("- button "), "Role wait fixture snapshot did not include literal '- button ' text.");
+      verify(snap.snapshot.includes("Delayed unnamed status ready"), "Role wait fixture snapshot did not capture delayed unnamed status node.");
+
+      // Literal '- button ' text without a real button node must NOT satisfy expect.role = "button".
+      await client.callToolError(
+        "browser_wait",
+        { page: opened.page, expect: { role: "button" }, timeout: 500 },
+        "WAIT_TIMEOUT",
+      );
+
+      const finished = await client.callToolOk("aside_finish", { task, op: nextOp("wait-role-finish") });
+      verify(Array.isArray(finished.pages), "aside_finish did not return pages array.");
+      if (browserPids.length > 0) {
+        verify(await waitForPidsExit(browserPids, 6_000), "Isolated Chromium process did not exit after wait-role aside_finish.");
+      }
+    } finally {
+      await client.close();
+    }
+  })) && passed;
+
   passed = (await runCase("isolated-disconnect-cleanup", async () => {
     const scenarios = [
       { label: "stdin EOF", homeName: "disconnect-iso-eof-home", force: false },
@@ -1302,6 +1449,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
     "--password-store=basic",
     "--no-first-run",
     "--no-default-browser-check",
+    "--site-per-process",
     `--disable-extensions-except=${extensionDir}`,
     `--load-extension=${extensionDir}`,
   ];
@@ -1389,18 +1537,47 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       const realTabs = await sw.evaluate(async () => chrome.tabs.query({}));
       const realTabIds = new Set(realTabs.map((tab) => tab.id));
 
-      const discovery = await findAll(client);
+      const discovery = await findAll(client, { limit: 2 });
+      verify(
+        discovery.pages.length >= 3,
+        `Expected paginated aside_find({v:2, limit: 2}) to span >= 3 pages, got ${discovery.pages.length}.`,
+      );
+      verify(
+        typeof discovery.first.next === "string" && discovery.first.next.length > 0,
+        "Expected first page of paginated aside_find({v:2, limit: 2}) to return a non-empty next cursor.",
+      );
+      verify(
+        discovery.last.next === null,
+        "Expected final page of paginated aside_find({v:2, limit: 2}) to return next: null.",
+      );
+      for (let i = 0; i < discovery.pages.length; i += 1) {
+        verify(
+          discovery.pages[i].rows.length <= 2,
+          `Expected page ${i} of aside_find({v:2, limit: 2}) to contain <= 2 rows, got ${discovery.pages[i].rows.length}.`,
+        );
+        if (i < discovery.pages.length - 1) {
+          verify(
+            typeof discovery.pages[i].next === "string" && discovery.pages[i].next.length > 0,
+            `Expected non-final page ${i} of paginated aside_find to have a non-empty next cursor.`,
+          );
+        }
+      }
+
       const seenIds = new Set();
       for (const row of discovery.rows) {
         if (Number.isInteger(row.tabId)) {
-          verify(!seenIds.has(row.tabId), `aside_find({v:2}) returned duplicate tabId ${row.tabId}.`);
+          verify(!seenIds.has(row.tabId), `aside_find({v:2, limit: 2}) returned duplicate tabId ${row.tabId}.`);
           seenIds.add(row.tabId);
         }
       }
 
       for (const expectedId of realTabIds) {
-        verify(seenIds.has(expectedId), `aside_find({v:2}) missed real Chrome tabId ${expectedId}.`);
+        verify(seenIds.has(expectedId), `aside_find({v:2, limit: 2}) missed real Chrome tabId ${expectedId}.`);
       }
+      verify(
+        seenIds.size === realTabIds.size,
+        `Paginated aside_find({v:2, limit: 2}) unique tabId count (${seenIds.size}) disagreed with real Chrome tab count (${realTabIds.size}).`,
+      );
 
       const rowDupA = discovery.rows.find((row) => row.tabId === dupA.tabId);
       const rowDupB = discovery.rows.find((row) => row.tabId === dupB.tabId);
@@ -1410,14 +1587,16 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       verify(rowGrouped && rowGrouped.groupId === userGroupId, `Grouped tab reported wrong groupId (${rowGrouped?.groupId} vs ${userGroupId}).`);
       verify(rowWin2 && rowWin2.windowId === win2Id, "Second window tab reported wrong windowId.");
 
-      // Cursor repeatability if multiple pages were returned.
-      if (discovery.first.next !== null) {
-        const repeat = await client.callToolOk("aside_find", { v: 2, cursor: discovery.first.next });
-        assertFindPageShape(repeat);
-        const ids1 = discovery.pages[1].rows.map((row) => row.tabId);
-        const ids2 = repeat.rows.map((row) => row.tabId);
-        verify(JSON.stringify(ids1) === JSON.stringify(ids2), "Repeated aside_find cursor did not return identical page rows.");
-      }
+      // Always execute repeated-cursor consistency check across paginated results.
+      const repeat = await client.callToolOk("aside_find", { v: 2, limit: 2, cursor: discovery.first.next });
+      assertFindPageShape(repeat);
+      const ids1 = discovery.pages[1].rows.map((row) => row.tabId);
+      const ids2 = repeat.rows.map((row) => row.tabId);
+      verify(JSON.stringify(ids1) === JSON.stringify(ids2), "Repeated aside_find cursor did not return identical page rows.");
+      verify(
+        typeof repeat.next === "string" && repeat.next.length > 0,
+        "Repeated cursor on non-final page did not return a non-empty next cursor.",
+      );
 
       // Query filter narrows rows while counts keeps unfiltered totals.
       const filtered = await findAll(client, { query: "Shared Project Board" });
@@ -1426,6 +1605,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       if (typeof totalCount === "number") {
         verify(totalCount >= realTabIds.size, `Filtered counts total (${totalCount}) dropped below real tab count (${realTabIds.size}).`);
       }
+      return `pages=${discovery.pages.length}, tabs=${realTabIds.size}`;
     } finally {
       if (typeof win2Id === "number") await sw.evaluate((id) => chrome.windows.remove(id), win2Id).catch(() => {});
       if (typeof restrictedTabId === "number") await sw.evaluate((id) => chrome.tabs.remove(id), restrictedTabId).catch(() => {});
@@ -2061,8 +2241,9 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       await client.callToolOk("browser_click", { page: claimSpa.page, revision: spaSnap3.revision, target: finalBtn, op: nextOp("att-redir-click") });
       verify((await readPageState(spa.page)).clickCount === 1, "Click on attached tab after redirect failed.");
 
-      // Real browser_click on a normal cross-document link through a 302 redirect to a new document.
+      // Real browser_click on a normal cross-document link through a 302 redirect to a new document with a cross-site child iframe.
       const beforeClickRedirect = await readPageState(spa.page);
+      const hitsBeforeIframe = fixture.getCrossSiteFrameHits();
       const spaSnap4 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
       assertSnapshotShape(spaSnap4);
       const clickRedirLink = extractRef(spaSnap4.snapshot, "link", "Click to Second Redirect Target");
@@ -2088,6 +2269,17 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
         "STALE_REF",
       );
 
+      const childFrame = await waitUntil(async () => {
+        const frame = spa.page.frames().find((f) => f.url().startsWith(`${fixture.crossSiteBaseUrl}/cross-site-frame`));
+        if (!frame) return null;
+        const ready = await frame.evaluate(() => Boolean(window.__iframeReady)).catch(() => false);
+        return ready ? frame : null;
+      }, 8_000, 100, "Cross-site child iframe did not finish loading after browser_click navigation.");
+      verify(
+        new URL(spa.page.url()).origin !== new URL(childFrame.url()).origin,
+        `Expected cross-site child iframe origin to differ from parent (${spa.page.url()} vs ${childFrame.url()}).`,
+      );
+
       const spaSnap5 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
       assertSnapshotShape(spaSnap5);
       verify(
@@ -2110,6 +2302,37 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       verify(
         afterClickSideEffect.clickCount === 1,
         `Click on new document after browser_click 302 redirect did not apply (count=${afterClickSideEffect.clickCount}).`,
+      );
+
+      // Re-snapshot after entering the new document and click the unique button inside the cross-site child iframe.
+      const spaSnap6 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
+      assertSnapshotShape(spaSnap6);
+      const iframeBtn = extractRef(spaSnap6.snapshot, "button", "Cross-site frame action");
+      await client.callToolOk("browser_click", {
+        page: claimSpa.page,
+        revision: spaSnap6.revision,
+        target: iframeBtn,
+        op: nextOp("att-cross-site-iframe-click"),
+      });
+
+      const iframeState = await childFrame.evaluate(() => ({
+        clickCount: window.__iframeClickCount ?? 0,
+        status: document.getElementById("frame-state")?.textContent ?? "",
+      }));
+      verify(
+        iframeState.clickCount === 1 && iframeState.status.includes("Cross-site frame clicked: 1"),
+        `Click inside cross-site child iframe did not apply (state=${JSON.stringify(iframeState)}).`,
+      );
+      await waitUntil(
+        () => fixture.getCrossSiteFrameHits() === hitsBeforeIframe + 1,
+        3_000,
+        50,
+        `Cross-site child iframe click did not reach fixture server (hits=${fixture.getCrossSiteFrameHits()}, expected=${hitsBeforeIframe + 1}).`,
+      );
+      const afterIframeParent = await readPageState(spa.page);
+      verify(
+        afterIframeParent.docToken === afterClickNav.docToken && afterIframeParent.clickCount === 1,
+        "Cross-site iframe click disturbed parent document state.",
       );
 
       await client.callToolOk("aside_finish", { task, op: nextOp("att-nav-finish") });
