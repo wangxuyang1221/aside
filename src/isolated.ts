@@ -15,6 +15,7 @@ export class Isolated {
     readonly page: string,
     readonly task: string,
     readonly member: string,
+    public openingFrom?: string,
   ) {
     this.exited = new Promise((resolve) => {
       // A parent-initiated IPC disconnect can leave the stdio 'close'
@@ -62,6 +63,7 @@ if (process.send && process.argv[1] === fileURLToPath(import.meta.url)) {
   const binding = new Binding(randomUUID(), randomUUID(), randomUUID())
   let starting: Promise<unknown> | undefined
   process.once('disconnect', async () => {
+    binding.invalidate()
     await starting?.catch(() => {})
     await binding.close()
   })

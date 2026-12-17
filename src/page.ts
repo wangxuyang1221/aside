@@ -21,9 +21,9 @@ type Observation = {
   location: { url: string; title: string; documentId?: string }
   generation: string
   popups: number[]
-  activePopup?: number
+  stale?: boolean
 }
-type Reference = { ref: string; link?: string }
+type Reference = { ref: string; link?: string; linkIndex?: number; name?: string }
 type Node = {
   role: string
   name?: string
@@ -41,6 +41,15 @@ function hasRole(tree: (Node | string)[], role: string): boolean {
   )
 }
 
+function linksIn(tree: (Node | string)[], links: Node[] = []): Node[] {
+  for (const node of tree) {
+    if (typeof node === 'string') continue
+    if (node.role === 'link' && node.ref) links.push(node)
+    if (node.children) linksIn(node.children, links)
+  }
+  return links
+}
+
 // A navigation can create paused child targets before the triggering click
 // resolves. Let Playwright initialize and resume them independently of input.
 const sessionSetup = new Set([
@@ -52,6 +61,7 @@ const sessionSetup = new Set([
   'Runtime.enable',
   'Runtime.releaseObject',
   'Runtime.runIfWaitingForDebugger',
+  'Target.setAutoAttach',
   'Inspector.enable',
   'Log.enable',
   'Network.enable',
@@ -62,7 +72,7 @@ const sessionSetup = new Set([
 // Only reap private directories marked by this version after the owner exited.
 export function reapOutputs() {
   for (const entry of readdirSync(tmpdir(), { withFileTypes: true })) {
-    const match = /^aside-v2-page-([1-9]\d*)-[a-zA-Z0-9]{6}$/.exec(entry.name)
+    const match = /^aside-v[23]-page-([1-9]\d*)-[a-zA-Z0-9]{6}$/.exec(entry.name)
     if (!match || !entry.isDirectory()) continue
     const path = join(tmpdir(), entry.name)
     try {
@@ -87,6 +97,7 @@ export class Binding {
   private transport?: ConnectOverCDPTransport
   private target?: string
   private initError = false
+  initializationError?: string
   private ready = false
   private revision?: string
   private refs = new Map<string, Reference>()
@@ -110,15 +121,17 @@ export class Binding {
   invalidate() {
     this.initError = true
     this.transport?.close()
+    if (!this.bridge) void this.browser?.close().catch(() => {})
   }
 
   receive(message: Event['body']) {
     if (!this.transport || this.closing) return
-    // A beforeunload prompt can activate the tab and revoke the lease before
-    // the navigation response arrives. Preserve the cause across that handoff.
     if (message.method === 'Page.javascriptDialogOpening') this.dialogPending = true
     if (message.method === 'Page.javascriptDialogClosed') this.dialogPending = false
-    if (message.error && !this.ready) this.initError = true
+    if (message.error && !this.ready) {
+      this.initError = true
+      if (/^[A-Z_]+$/.test(message.error.message)) this.initializationError ??= message.error.message
+    }
     if (message.method === 'Target.attachedToTarget' && !message.sessionId) {
       const info = message.params.targetInfo
       if (this.target || info.type !== 'page' || info.tabId !== this.tabId) {
@@ -173,8 +186,14 @@ export class Binding {
         executablePath: process.env.ASIDE_CHROMIUM_EXECUTABLE,
         timeout: 15000,
       })
+      if (this.initError) {
+        await this.browser.close()
+        fail('STALE')
+      }
       this.context = await this.browser.newContext({ acceptDownloads: false })
+      if (this.initError) fail('STALE')
       this.tab = await this.context.newPage()
+      if (this.initError) fail('STALE')
       await this.tab.goto(url!, { waitUntil: 'domcontentloaded', timeout: 15000 })
     }
     await this.validate()
@@ -183,7 +202,7 @@ export class Binding {
         this.localEpoch++
         this.revision = undefined
       })
-    this.output = mkdtempSync(join(tmpdir(), 'aside-v2-page-' + process.pid + '-'))
+    this.output = mkdtempSync(join(tmpdir(), 'aside-v3-page-' + process.pid + '-'))
     writeFileSync(join(this.output, '.aside-output'), '', { flag: 'wx', mode: 0o600 })
     this.inner = await createConnection(
       {
@@ -199,7 +218,7 @@ export class Binding {
       async () => this.context!,
     )
     const [server, client] = InMemoryTransport.createLinkedPair()
-    this.client = new Client({ name: 'aside-page', version: '0.2.0' })
+    this.client = new Client({ name: 'aside-page', version: '0.3.0' })
     await this.inner.connect(server)
     await this.client.connect(client)
     // A failed CDP initialization can still yield a Page object.
@@ -242,6 +261,7 @@ export class Binding {
     if (before.generation !== seen.generation || seen.location.url !== this.tab!.url()) fail('STALE_REF')
     const lines: string[] = [],
       gaps: string[] = []
+    let linkIndex = 0
     const render = (node: Node | string, depth: number) => {
       const indent = '  '.repeat(depth)
       if (typeof node === 'string') {
@@ -255,7 +275,9 @@ export class Binding {
         delete node.ref
         if (/^(f\d+)?e\d+$/.test(ref)) {
           const token = randomUUID()
-          this.refs.set(token, { ref, link: node.role === 'link' ? node.url : undefined })
+          this.refs.set(token, node.role === 'link'
+            ? { ref, link: node.url, name: node.name, linkIndex: linkIndex++ }
+            : { ref })
           node.ref = token
           line += ' [ref=' + token + ']'
         }
@@ -297,7 +319,7 @@ export class Binding {
     } while (Date.now() < end)
     fail('WAIT_TIMEOUT')
   }
-  run(name: string, args: Args, open: (url: string) => Promise<unknown>) {
+  run(name: string, args: Args, open: (url: string, source?: Args) => Promise<unknown>) {
     const result = this.queue.then(() => this.perform(name, args, open))
     this.queue = result.then(
       () => {},
@@ -308,7 +330,7 @@ export class Binding {
   private async perform(
     name: string,
     args: Args,
-    open: (url: string) => Promise<unknown>,
+    open: (url: string, source?: Args) => Promise<unknown>,
   ): Promise<unknown> {
     if (name === 'browser_snapshot') return this.snapshot()
     if (name === 'browser_wait') return this.wait(args)
@@ -325,27 +347,30 @@ export class Binding {
     this.revision = undefined
     this.refs.clear()
     let url = args.url
-    if (name === 'browser_follow' || (this.bridge && name === 'browser_click' && target?.link)) {
+    if ((name === 'browser_click' || name === 'browser_follow') && target?.linkIndex !== undefined) {
+      const fresh = await this.tab!.ariaSnapshotJSON({ mode: 'ai', timeout: 5000 }) as (Node | string)[]
+      const current = linksIn(fresh)[target.linkIndex]
+      if (current?.ref !== target.ref || current.name !== target.name || current.url !== target.link)
+        fail('STALE_REF')
+    }
+    if (name === 'browser_follow') {
       if (!target?.link) fail('NOT_A_LINK')
       const link = await this.tab!.getByRef(target.ref).evaluate(
         (el) =>
           el instanceof HTMLAnchorElement && !el.hasAttribute('download')
             ? {
                 href: el.href,
-                target: el.target || el.ownerDocument.querySelector('base')?.target || '',
+                base: el.baseURI,
               }
             : null,
         undefined,
         { timeout: 3000 },
-      )
+      ).catch(() => fail('STALE_REF'))
       if ((await this.validate()).generation !== seen.generation) fail('STALE_REF')
-      if (name === 'browser_follow') {
-        if (!link || !ordinary(link.href)) fail('NOT_A_LINK')
-        url = link.href
-        if (args.where === 'new') return open(url)
-      } else if (link?.target && !['_self', '_parent', '_top'].includes(link.target.toLowerCase())) {
-        fail('FOCUS_RISK')
-      }
+      if (!link || !ordinary(link.href)) fail('NOT_A_LINK')
+      if (new URL(target.link, link.base).href !== link.href) fail('STALE_REF')
+      url = link.href
+      if (args.where === 'new') return open(url, { fromPage: this.page, generation: seen.generation, documentId: seen.location.documentId })
     }
     const action = {
       task: this.task,
@@ -354,6 +379,7 @@ export class Binding {
       key: randomUUID(),
       generation: seen.generation,
       documentId: seen.location.documentId,
+      scriptedInput: name === 'browser_type' || name === 'browser_select_option',
       url,
     }
     if (this.bridge) {
@@ -372,7 +398,7 @@ export class Binding {
       } else
         await this.invoke(
           name,
-          name === 'browser_type' ? { target: target!.ref, text: args.text } : { target: target!.ref },
+          { target: target!.ref, ...(name === 'browser_type' ? { text: args.text } : name === 'browser_select_option' ? { values: args.values } : {}) },
         )
     } catch {
       failed = this.uncertain = true
@@ -383,9 +409,9 @@ export class Binding {
       const result = this.bridge
         ? await this.bridge.request<Observation>('complete', { ...action, uncertain: failed })
         : await this.validate()
-      if (result.activePopup !== undefined) {
-        this.uncertain = true
-        throw Object.assign(new Error('FOCUS_RISK'), { retained: { tabId: result.activePopup } })
+      if (result.stale) {
+        this.uncertain = false
+        fail('STALE_REF')
       }
       if (!failed)
         return {
@@ -395,9 +421,10 @@ export class Binding {
           navigated: seen.generation !== result.generation,
         }
     } catch (e) {
+      if (e instanceof Error && e.message === 'STALE_REF' && !this.uncertain) throw e
       this.uncertain = true
       if (this.dialogPending) fail('DIALOG_PENDING')
-      if (e instanceof Error && ['DIALOG_PENDING', 'FOCUS_RISK'].includes(e.message)) throw e
+      if (e instanceof Error && e.message === 'DIALOG_PENDING') throw e
     }
     fail('OUTCOME_UNKNOWN')
   }

@@ -17,12 +17,12 @@ export function changed(id) {
   if (id !== undefined) versions.set(id, changes)
 }
 export function check(x) {
+  if (x?.lost || x?.task.stopReason) fail(x.lost || x.task.stopReason)
   if (!x || x.done || x.task.stopping || leases.get(x.id) !== x) fail('STALE')
 }
 export function mine(sid, page) {
   const x = [...leases.values()].find((x) => x.task.sid === sid && page && x.page === page)
   check(x)
-  x.task.active = Date.now()
   return x
 }
 export function ordinary(url) {
@@ -46,17 +46,13 @@ export async function documentFor(id) {
 export async function current(x) {
   check(x)
   const t = await lookup(x.id)
-  if (!t || t.windowId !== x.window || t.incognito !== x.task.private) fail('STALE')
-  if (t.active || split(t)) {
-    const w = await chrome.windows.get(t.windowId)
-    if (
-      w.focused &&
-      (t.active ||
-        (await chrome.tabs.query({ windowId: t.windowId, active: true }))[0]?.splitViewId === t.splitViewId)
-    )
-      fail('USER_ACTIVE')
-  }
   check(x)
+  if (!t) fail('TARGET_CLOSED')
+  if (t.incognito !== x.task.private) fail('STALE')
+  if (t.windowId !== x.window && !x.moving) {
+    x.window = t.windowId
+    x.touched = true
+  }
   return t
 }
 export async function ready(x) {
@@ -92,7 +88,7 @@ export async function ready(x) {
 }
 export function candidate(sid, key) {
   const c = tickets.get(key)
-  if (!c || c.sid !== sid || c.expires < Date.now() || versions.get(c.id) !== c.version) fail('STALE')
+  if (!c || c.group || c.sid !== sid || c.expires < Date.now() || versions.get(c.id) !== c.version) fail('STALE_CANDIDATE')
   return c
 }
 export async function verifyCandidate(c) {
@@ -104,7 +100,7 @@ export async function verifyCandidate(c) {
     t.incognito !== c.private ||
     versions.get(c.id) !== c.version
   )
-    fail('STALE')
+    fail('STALE_CANDIDATE')
   return t
 }
 export function prune() {
@@ -145,11 +141,6 @@ export async function inventory(sid) {
         version: versions.get(id),
         expires: Date.now() + 120000,
       })
-    const active =
-      w?.focused &&
-      (t.active ||
-        (split(t) &&
-          tabs.some((v) => v.windowId === t.windowId && v.active && t.splitViewId === v.splitViewId)))
     const reason = x
       ? 'BUSY'
       : !key || !ordinary(t.url)
@@ -160,9 +151,7 @@ export async function inventory(sid) {
             ? 'NOT_READY'
             : t.incognito
               ? 'PRIVATE_READ_ONLY'
-              : active
-                ? 'USER_ACTIVE'
-                : undefined
+              : undefined
     return {
       tabId: id,
       windowId: t.windowId,
@@ -184,24 +173,32 @@ export async function inventory(sid) {
       busy: !!x,
       owner: x && {
         name: x.task.name,
+        task: x.task.id,
         ownConnection: x.task.sid === sid,
         access: x.page ? 'control' : 'layout',
       },
       candidate: key,
-      read:
-        !reason || reason === 'USER_ACTIVE' || reason === 'PRIVATE_READ_ONLY' ? 'on-demand' : 'unavailable',
+      layout: !x && key && !t.pinned && !split(t) ? 'on-demand' : 'unavailable',
+      read: !reason || reason === 'PRIVATE_READ_ONLY' ? 'on-demand' : 'unavailable',
       control: !reason ? 'on-demand' : 'unavailable',
       reason,
     }
   })
+  const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null)
   return {
     rows,
-    groups,
+    groups: groups.map(g => {
+      const groupRef = uuid()
+      tickets.set(groupRef, { sid, group: true, id: g.id, window: g.windowId,
+        private: windows.find(w => w.id === g.windowId)?.incognito, expires: Date.now() + 120000 })
+      return { ...g, groupRef }
+    }),
     windows: windows.map(({ id, type, state, focused, incognito }) => ({
       id,
       type,
       state,
       focused,
+      lastFocused: id === last?.id,
       incognito,
     })),
     unstable,

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { runScenarios, favoritesList, videoFixture } from "./attached.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
@@ -23,6 +24,8 @@ const REQUIRED_TOOLS = [
   "aside_claim",
   "aside_open",
   "aside_keep",
+  "aside_show",
+  "aside_stop",
   "aside_receipt",
   "aside_release",
   "aside_finish",
@@ -30,6 +33,7 @@ const REQUIRED_TOOLS = [
   "browser_wait",
   "browser_click",
   "browser_type",
+  "browser_select_option",
   "browser_hover",
   "browser_follow",
   "browser_navigate",
@@ -201,6 +205,7 @@ function renderFixtureHtml(title, { initialDraft = "", link = null, iframe = nul
   <h1>${safeTitle}</h1>
   <label for="draft">Draft note</label>
   <input id="draft" type="text" aria-label="Draft note" value="${safeDraft}">
+  <label>Priority<select id="priority"><option>Low</option><option>High</option></select></label>
   <div id="status" role="status">count: 0 | draft: ${safeDraft}</div>${linkMarkup}${iframeMarkup}
   <div class="spacer" aria-hidden="true"></div>
   <button id="action" type="button">Record check</button>
@@ -325,10 +330,7 @@ function renderFavoritesHtml(user) {
 <head><meta charset="utf-8"><title>My Favorites - ${safeUser}</title></head>
 <body>
   <h1>Personal Favorites: ${safeUser}</h1>
-  <ul>
-    <li>Saved Item Alpha</li>
-    <li>Saved Item Beta</li>
-  </ul>
+  ${favoritesList}
 </body>
 </html>`;
 }
@@ -432,6 +434,7 @@ function renderCrossSiteFrameHtml() {
 async function startFixtureServer() {
   let port = 0;
   let crossSiteFrameHits = 0;
+  let heldResponse;
   const staticRoutes = new Map([
     ["/desk", () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Aside Desk</title></head><body><h1>Aside Desk</h1><input aria-label="Desk note" value="desk"></body></html>`],
     ["/isolated", () => renderFixtureHtml("Isolated Fixture Page")],
@@ -451,9 +454,9 @@ async function startFixtureServer() {
     ["/layout-target", () => renderFixtureHtml("Layout Mutex Target")],
     ["/mutex-target", () => renderFixtureHtml("Control Mutex Target")],
     ["/peer-page", () => renderFixtureHtml("Peer Connection Page")],
-    ["/yield-fg", () => renderFixtureHtml("Foreground Yield Target")],
-    ["/yield-tab", () => renderFixtureHtml("Tab Takeover Target")],
-    ["/yield-popup", () => renderFixtureHtml("Popup Stop Target")],
+    ["/home", () => renderFixtureHtml("Repository Home")],
+    ["/video/alpha", () => videoFixture("Alpha")],
+    ["/video/beta", () => videoFixture("Beta")],
     ["/spa", () => renderSpaHtml()],
     ["/redirect-target", () => renderFixtureHtml("Redirect Target Ready", { link: { href: "/click-redirect-start", label: "Click to Second Redirect Target" } })],
     [
@@ -530,7 +533,9 @@ async function startFixtureServer() {
       return;
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-    res.end(builder());
+    if (heldResponse?.path === pathname) {
+      heldResponse.send = () => res.end(builder());
+    } else res.end(builder());
   };
 
   let server = null;
@@ -572,6 +577,17 @@ async function startFixtureServer() {
     baseUrl: `http://127.0.0.1:${port}`,
     crossSiteBaseUrl: `http://localhost:${port}`,
     getCrossSiteFrameHits: () => crossSiteFrameHits,
+    holdResponse(path) {
+      const held = heldResponse = { path };
+      return {
+        pending: () => !!held.send,
+        resume() {
+          if (heldResponse !== held) return;
+          heldResponse = undefined;
+          held.send?.();
+        },
+      };
+    },
     close: async () => {
       const closers = [new Promise((resolvePromise) => server.close(() => resolvePromise()))];
       if (server6) closers.push(new Promise((resolvePromise) => server6.close(() => resolvePromise())));
@@ -585,7 +601,7 @@ async function startFixtureServer() {
 }
 
 class McpClient {
-  constructor(asideHome, tracker) {
+  constructor(asideHome, tracker, cli = cliPath) {
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = "";
@@ -593,10 +609,10 @@ class McpClient {
     this.closed = false;
     this.exitInfo = "";
 
-    const env = { ...process.env, ASIDE_HOME: asideHome };
+    const env = { ...process.env, ASIDE_HOME: asideHome, TMPDIR: asideHome };
     if (chromiumExecutable) env.ASIDE_CHROMIUM_EXECUTABLE = chromiumExecutable;
 
-    this.child = spawn(process.execPath, [cliPath, "mcp"], {
+    this.child = spawn(process.execPath, [cli, "mcp"], {
       cwd: repoRoot,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -679,7 +695,7 @@ class McpClient {
     const res = await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "aside-verifier", version: "2.0.0" },
+      clientInfo: { name: "aside-verifier", version: "3.0.0" },
     });
     verify(!res.error, `MCP initialize returned JSON-RPC error: ${JSON.stringify(res.error)}`);
     this.notify("notifications/initialized", {});
@@ -717,7 +733,7 @@ class McpClient {
 
   async callToolError(name, args = {}, expectedCode = null, timeoutMs = 30_000) {
     const result = await this.callToolRaw(name, args, timeoutMs);
-    verify(result.isError === true, `Expected ${name} to fail with isError: true, but it succeeded: ${result.content[0].text.slice(0, 200)}`);
+    verify(result.isError === true, "Expected " + name + " to fail with " + (expectedCode || "isError") + ", but it succeeded.");
     let parsed;
     try {
       parsed = JSON.parse(result.content[0].text);
@@ -784,8 +800,7 @@ class CleanupTracker {
 
   trackContext(context) {
     this.contexts.add(context);
-    const browserPid = context.browser?.()?.process?.()?.pid;
-    if (browserPid) this.trackPid(browserPid);
+    for (const proc of listDescendantProcesses(process.pid)) this.trackPid(proc.pid);
   }
 
   trackServer(server) {
@@ -796,7 +811,12 @@ class CleanupTracker {
     this.dirs.add(dir);
   }
 
-  async cleanup() {
+  cleanup() {
+    return this.cleaning ??= this.dispose();
+  }
+
+  async dispose() {
+    for (const proc of listDescendantProcesses(process.pid)) this.trackPid(proc.pid);
     for (const client of [...this.clients]) {
       for (const proc of listDescendantProcesses(client.pid)) this.trackPid(proc.pid);
       await client.close().catch(() => {});
@@ -804,17 +824,17 @@ class CleanupTracker {
     this.clients.clear();
 
     for (const context of [...this.contexts]) {
-      const browserPid = context.browser?.()?.process?.()?.pid;
-      if (browserPid) {
-        this.trackPid(browserPid);
-        for (const proc of listDescendantProcesses(browserPid)) this.trackPid(proc.pid);
-      }
       await Promise.race([context.close().catch(() => {}), sleep(5_000)]);
     }
     this.contexts.clear();
 
     for (const server of [...this.servers]) {
-      await server.close().catch(() => {});
+      try {
+        await server.close();
+        console.log("fixture released port=" + server.port);
+      } catch (error) {
+        this.portError = error;
+      }
     }
     this.servers.clear();
 
@@ -845,6 +865,7 @@ class CleanupTracker {
     }
     this.dirs.clear();
 
+    if (this.portError) throw this.portError;
     return { trackedPidCount: this.pids.size, lingeringPids: lingering };
   }
 }
@@ -877,13 +898,13 @@ function assertSnapshotShape(data) {
 }
 
 function assertFindPageShape(page) {
-  verify(Array.isArray(page.rows), "aside_find({v:2}) did not return rows array.");
-  verify(page.windows !== undefined && page.windows !== null, "aside_find({v:2}) is missing windows.");
-  verify(page.groups !== undefined && page.groups !== null, "aside_find({v:2}) is missing groups.");
-  verify(page.counts && typeof page.counts === "object", "aside_find({v:2}) is missing counts object.");
-  verify(page.coverage && typeof page.coverage === "object", "aside_find({v:2}) is missing coverage object.");
-  verify(page.scan !== undefined && page.scan !== null, "aside_find({v:2}) is missing scan.");
-  verify(page.next === null || typeof page.next === "string", "aside_find({v:2}) next must be null or string cursor.");
+  verify(Array.isArray(page.rows), "aside_find({v:3}) did not return rows array.");
+  verify(page.windows !== undefined && page.windows !== null, "aside_find({v:3}) is missing windows.");
+  verify(page.groups !== undefined && page.groups !== null, "aside_find({v:3}) is missing groups.");
+  verify(page.counts && typeof page.counts === "object", "aside_find({v:3}) is missing counts object.");
+  verify(page.coverage && typeof page.coverage === "object", "aside_find({v:3}) is missing coverage object.");
+  verify(page.scan !== undefined && page.scan !== null, "aside_find({v:3}) is missing scan.");
+  verify(page.next === null || typeof page.next === "string", "aside_find({v:3}) next must be null or string cursor.");
 }
 
 function assertTabRowShape(row) {
@@ -895,6 +916,10 @@ function assertTabRowShape(row) {
   verify(typeof row.active === "boolean", "TabRow is missing boolean active.");
   verify(Number.isInteger(row.groupId) || row.groupId === null, "TabRow is missing integer/null groupId.");
   verify(typeof row.busy === "boolean", "TabRow is missing boolean busy.");
+  verify(typeof row.focused === "boolean", "TabRow is missing window focus.");
+  for (const key of ["read", "control", "layout"]) {
+    verify(["on-demand", "unavailable"].includes(row[key]), "TabRow is missing capability " + key);
+  }
   verify(
     row.candidate === null || row.candidate === undefined || (typeof row.candidate === "string" && row.candidate.length > 0),
     "TabRow has invalid candidate field.",
@@ -907,7 +932,7 @@ async function findAll(client, extraArgs = {}) {
   const rows = [];
   let cursor = undefined;
   for (let i = 0; i < 50; i += 1) {
-    const args = cursor === undefined ? { v: 2, ...extraArgs } : { v: 2, ...extraArgs, cursor };
+    const args = cursor === undefined ? { v: 3, ...extraArgs } : { v: 3, ...extraArgs, cursor };
     const page = await client.callToolOk("aside_find", args);
     assertFindPageShape(page);
     for (const row of page.rows) assertTabRowShape(row);
@@ -915,7 +940,7 @@ async function findAll(client, extraArgs = {}) {
     rows.push(...page.rows);
     if (page.next === null) break;
     cursor = page.next;
-    verify(i < 49, "aside_find({v:2}) exceeded 50 pages without terminating.");
+    verify(i < 49, "aside_find({v:3}) exceeded 50 pages without terminating.");
   }
   return { rows, pages, first: pages[0], last: pages[pages.length - 1] };
 }
@@ -967,7 +992,11 @@ function makeAsideHome(root, name) {
   return dir;
 }
 
+const selectedCase = process.argv.slice(2).find(arg => arg.startsWith("--case="))?.slice(7);
+let matched = false;
 async function runCase(name, fn) {
+  if (selectedCase && name !== selectedCase) return true;
+  matched = true;
   const startedAt = Date.now();
   try {
     const detail = await fn();
@@ -976,7 +1005,7 @@ async function runCase(name, fn) {
     return true;
   } catch (error) {
     const elapsed = Date.now() - startedAt;
-    const detail = error instanceof Error ? error.message : String(error);
+    const detail = String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
     console.error(`FAIL ${name} (${elapsed}ms): ${detail}`);
     return false;
   }
@@ -993,30 +1022,34 @@ async function runDefaultSuite(tracker, fixture) {
       await client.initialize();
       const tools = await client.listTools();
       const names = new Set(tools.map((tool) => tool.name));
+      verify(tools.length === REQUIRED_TOOLS.length, "Unexpected v3 tool count: " + tools.length);
       for (const required of REQUIRED_TOOLS) {
-        verify(names.has(required), `tools/list is missing required v2 tool "${required}".`);
+        verify(names.has(required), `tools/list is missing required v3 tool "${required}".`);
       }
 
       const browsersAfterList = listDescendantProcesses(client.pid).filter(isBrowserProcess);
       verify(browsersAfterList.length === 0, `tools/list unexpectedly launched ${browsersAfterList.length} browser process(es).`);
 
       const status = await client.callToolOk("aside_status", {});
-      verify(status && typeof status === "object", "aside_status({}) did not return a JSON object.");
+      verify(status.protocol === 3, "Expected aside_status protocol 3.");
 
-      // v2 find offline must not launch any browser.
-      const findRaw = await client.callToolRaw("aside_find", { v: 2 });
+      // v3 find offline must not launch any browser.
+      const findRaw = await client.callToolRaw("aside_find", { v: 3 });
       const findPayload = JSON.parse(findRaw.content[0].text);
       if (findRaw.isError) {
-        verify(typeof findPayload.code === "string" && findPayload.code.length > 0, "Offline aside_find({v:2}) error missing code.");
+        verify(typeof findPayload.code === "string" && findPayload.code.length > 0, "Offline aside_find({v:3}) error missing code.");
       } else {
         assertFindPageShape(findPayload);
-        verify(findPayload.rows.length === 0, "aside_find({v:2}) without paired Chrome returned non-empty rows.");
+        verify(findPayload.rows.length === 0, "aside_find({v:3}) without paired Chrome returned non-empty rows.");
       }
-      verify(listDescendantProcesses(client.pid).filter(isBrowserProcess).length === 0, "aside_find({v:2}) offline launched a browser.");
+      verify(listDescendantProcesses(client.pid).filter(isBrowserProcess).length === 0, "aside_find({v:3}) offline launched a browser.");
 
       // Legacy v1/0.1.0 calls must be rejected with UPGRADE_REQUIRED and must not launch a browser.
       await client.callToolError("aside_find", {}, "UPGRADE_REQUIRED");
       await client.callToolError("aside_find", { v: 1 }, "UPGRADE_REQUIRED");
+      await client.callToolError("aside_find", { v: 2 }, "UPGRADE_REQUIRED");
+      await client.callToolError("aside_begin", { v: 2 }, "UPGRADE_REQUIRED");
+      await client.callToolError("aside_begin", {}, "UPGRADE_REQUIRED");
       await client.callToolError("aside_open", { url: `${fixture.baseUrl}/isolated`, mode: "isolated" }, "UPGRADE_REQUIRED");
       await client.callToolError("aside_open", { url: `${fixture.baseUrl}/isolated` }, "UPGRADE_REQUIRED");
       await client.callToolError("aside_finish", {}, "UPGRADE_REQUIRED");
@@ -1033,8 +1066,8 @@ async function runDefaultSuite(tracker, fixture) {
     const client = new McpClient(asideHome, tracker);
     try {
       await client.initialize();
-      const begun = await client.callToolOk("aside_begin", { mode: "isolated" });
-      verify(typeof begun.task === "string" && begun.task.length > 0, "aside_begin({mode:'isolated'}) did not return a task handle.");
+      const begun = await client.callToolOk("aside_begin", { v: 3, mode: "isolated" });
+      verify(typeof begun.task === "string" && begun.task.length > 0, "aside_begin({v:3,mode:'isolated'}) did not return a task handle.");
       const { task } = begun;
 
       const openAOp = nextOp("iso-open-a");
@@ -1048,6 +1081,7 @@ async function runDefaultSuite(tracker, fixture) {
 
       // Isolated tasks reject daily-Chrome-only operations.
       await client.callToolError("aside_open", { task, op: nextOp("iso-bad-disp"), url: `${fixture.baseUrl}/isolated`, disposition: "result" });
+      await client.callToolError("aside_show", { task, op: nextOp("iso-bad-show"), member: a.member }, "ISOLATED_ONLY");
       await client.callToolError("aside_keep", { task, op: nextOp("iso-bad-keep"), scope: "page", member: a.member });
       await client.callToolError("aside_group", { task, op: nextOp("iso-bad-group"), action: "update", name: "Disallowed", color: "green" });
 
@@ -1116,12 +1150,42 @@ async function runDefaultSuite(tracker, fixture) {
     }
   })) && passed;
 
+  passed = (await runCase("isolated-stop-during-follow", async () => {
+    const client = new McpClient(makeAsideHome(scratch, "follow-stop-home"), tracker);
+    const held = fixture.holdResponse("/click-redirect-target");
+    try {
+      await client.initialize();
+      const { task } = await client.callToolOk("aside_begin", { v: 3, mode: "isolated" });
+      const { page, member } = await client.callToolOk("aside_open", { task, op: nextOp(), url: fixture.baseUrl + "/redirect-target" });
+      const { snapshot, revision } = await client.callToolOk("browser_snapshot", { page });
+      const target = extractRef(snapshot, "link", "Click to Second Redirect Target");
+      const args = { page, revision, target, where: "new", op: nextOp() };
+      const pending = client.callToolRaw("browser_follow", args);
+      await waitUntil(held.pending, 10000, 25, "The isolated result did not start loading.");
+      const pids = listDescendantProcesses(client.pid).filter(isBrowserProcess).map(p => p.pid);
+      for (const pid of pids) tracker.trackPid(pid);
+      const stop = client.callToolOk("aside_stop", { task, member, op: nextOp() }, 10000);
+      void stop.catch(() => {});
+      await client.callToolError("browser_snapshot", { page }, "USER_STOPPED", 2500);
+      held.resume();
+      verify((await stop).stopped, "Stop did not confirm cancellation.");
+      verify((await pending).isError, "The interrupted isolated follow delivered a page.");
+      const error = await client.callToolError("browser_follow", args, "USER_STOPPED");
+      verify(pids.length && await waitForPidsExit(pids), "An isolated browser remained alive after source stop.");
+      await client.callToolOk("aside_finish", { task, op: nextOp() });
+      return "code=" + error.code + ", isolated browser pids=" + pids.join(",");
+    } finally {
+      held.resume();
+      await client.close();
+    }
+  })) && passed;
+
   passed = (await runCase("isolated-redirect-and-spa", async () => {
     const asideHome = makeAsideHome(scratch, "redirect-spa-home");
     const client = new McpClient(asideHome, tracker);
     try {
       await client.initialize();
-      const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+      const { task } = await client.callToolOk("aside_begin", { v: 3, mode: "isolated" });
       const opened = await client.callToolOk("aside_open", { task, op: nextOp("spa-open"), url: `${fixture.baseUrl}/spa` });
       for (const proc of listDescendantProcesses(client.pid).filter(isBrowserProcess)) tracker.trackPid(proc.pid);
 
@@ -1190,7 +1254,7 @@ async function runDefaultSuite(tracker, fixture) {
     const client = new McpClient(asideHome, tracker);
     try {
       await client.initialize();
-      const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+      const { task } = await client.callToolOk("aside_begin", { v: 3, mode: "isolated" });
       const opened = await client.callToolOk("aside_open", { task, op: nextOp("wait-role-open"), url: `${fixture.baseUrl}/wait-role` });
       const browserPids = listDescendantProcesses(client.pid).filter(isBrowserProcess).map((proc) => proc.pid);
       for (const pid of browserPids) tracker.trackPid(pid);
@@ -1235,7 +1299,7 @@ async function runDefaultSuite(tracker, fixture) {
       let browserPids = [];
       try {
         await client.initialize();
-        const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+        const { task } = await client.callToolOk("aside_begin", { v: 3, mode: "isolated" });
         const opened = await client.callToolOk("aside_open", {
           task,
           op: nextOp(force ? "kill-open" : "eof-open"),
@@ -1370,7 +1434,7 @@ async function getGroupInfo(sw, groupId) {
   }, groupId);
 }
 
-async function pairViaPopup(context, extId, expectedCode, client, deskTabId, sw) {
+async function pairViaPopup(context, extId, expectedCode, client, deskTabId, sw, v = 3, excludeProfile) {
   const popupPage = await context.newPage();
   try {
     const popupUrl = `chrome-extension://${extId}/popup.html`;
@@ -1391,18 +1455,18 @@ async function pairViaPopup(context, extId, expectedCode, client, deskTabId, sw)
 
     await pairButton.click();
 
-    // Keep popup open until the paired profile comes online in aside_find({v:2}).
+    // Keep popup open until the paired profile comes online in aside_find({v:3}).
     const ready = await waitUntil(async () => {
       if (client.closed) {
         throw new VerificationFailure(`MCP exited while waiting for paired profile (${client.exitInfo}). ${client.stderrSummary()}`);
       }
-      const raw = await client.callToolRaw("aside_find", { v: 2 });
+      const raw = await client.callToolRaw("aside_find", { v });
       if (raw.isError) return null;
       const data = JSON.parse(raw.content[0].text);
       if (!Array.isArray(data.rows)) return null;
-      const deskRow = data.rows.find((row) => row.tabId === deskTabId);
+      const deskRow = data.rows.find((row) => row.tabId === deskTabId && row.profile !== excludeProfile);
       return deskRow ? { data, deskRow } : null;
-    }, 15_000, 250, "Paired Chrome profile did not appear in aside_find({v:2}) after clicking 'Pair this Chrome profile'.");
+    }, 15_000, 250, "Paired Chrome profile did not appear in aside_find({v:3}) after clicking 'Pair this Chrome profile'.");
 
     return ready;
   } finally {
@@ -1413,18 +1477,9 @@ async function pairViaPopup(context, extId, expectedCode, client, deskTabId, sw)
   }
 }
 
-async function runAttachedSuite(tracker, fixture, { headed }) {
-  verify(isExecutable(chromiumExecutable), "ASIDE_CHROMIUM_EXECUTABLE must point to an executable Chromium binary for --attached.");
-  const pw = resolvePlaywright();
-  verify(pw !== null, "Playwright (playwright-core or playwright) is not installed in repository node_modules.");
-  verify(existsSync(extensionManifestPath), "Unpacked extension/manifest.json was not found.");
-
-  const scratch = makeTempRoot(tracker);
-  const asideHome = makeAsideHome(scratch, "aside-home");
-  const userDataDir = join(scratch, "chrome-profile");
+function setupProfile(userDataDir, asideHome, cli = cliPath) {
   mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
-
-  const setupRes = spawnSync(process.execPath, [cliPath, "setup", "--user-data-dir", userDataDir], {
+  const setupRes = spawnSync(process.execPath, [cli, "setup", "--user-data-dir", userDataDir], {
     cwd: repoRoot,
     env: { ...process.env, ASIDE_HOME: asideHome, ASIDE_CHROMIUM_EXECUTABLE: chromiumExecutable },
     encoding: "utf8",
@@ -1444,17 +1499,23 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
     "Native Messaging host manifest is missing path or allowed_origins.",
   );
 
+  return { pairingCode, hostManifest };
+}
+
+async function launchProfile(tracker, fixture, { userDataDir, asideHome, headed, extension = extensionDir }) {
+  const pw = resolvePlaywright();
   const chromeArgs = [
     "--use-mock-keychain",
     "--password-store=basic",
     "--no-first-run",
     "--no-default-browser-check",
     "--site-per-process",
-    `--disable-extensions-except=${extensionDir}`,
-    `--load-extension=${extensionDir}`,
+    `--disable-extensions-except=${extension}`,
+    `--load-extension=${extension}`,
   ];
   if (!headed) chromeArgs.unshift("--headless=new");
 
+  const previous = new Set(listDescendantProcesses(process.pid).map(p => p.pid));
   const context = await pw.chromium.launchPersistentContext(userDataDir, {
     executablePath: chromiumExecutable,
     headless: false,
@@ -1463,6 +1524,8 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
     env: { ...process.env, ASIDE_HOME: asideHome, ASIDE_CHROMIUM_EXECUTABLE: chromiumExecutable },
   });
   tracker.trackContext(context);
+  const browser = listDescendantProcesses(process.pid).find(p =>
+    p.ppid === process.pid && !previous.has(p.pid) && isBrowserProcess(p));
 
   const { sw, extId } = await getExtensionIdentity(context);
 
@@ -1475,11 +1538,27 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
   const deskTabId = deskInfo.id;
   const deskWindowId = deskInfo.windowId;
 
+  return { sw, extId, context, browser, deskTabId, deskWindowId };
+}
+
+async function runAttachedSuite(tracker, fixture, { headed, watch }) {
+  verify(isExecutable(chromiumExecutable), "ASIDE_CHROMIUM_EXECUTABLE must point to an executable Chromium binary for --attached.");
+  verify(resolvePlaywright() !== null, "Playwright (playwright-core or playwright) is not installed in repository node_modules.");
+  verify(existsSync(extensionManifestPath), "Unpacked extension/manifest.json was not found.");
+
+  const scratch = makeTempRoot(tracker);
+  const asideHome = makeAsideHome(scratch, "aside-home");
+  const userDataDir = join(scratch, "chrome-profile");
+  const { pairingCode, hostManifest } = setupProfile(userDataDir, asideHome);
+  const profile = await launchProfile(tracker, fixture, { userDataDir, asideHome, headed });
+  const { sw, extId, context, deskTabId, deskWindowId } = profile;
+  verify(hostManifest.allowed_origins.length === 1 && hostManifest.allowed_origins[0] === "chrome-extension://" + extId + "/",
+    "Host registration is not restricted to this extension.");
   const client = new McpClient(asideHome, tracker);
   await client.initialize();
 
   // Before one-time pairing, unpaired Chrome tabs must not be exposed.
-  const prePairRaw = await client.callToolRaw("aside_find", { v: 2 });
+  const prePairRaw = await client.callToolRaw("aside_find", { v: 3 });
   const prePairPayload = JSON.parse(prePairRaw.content[0].text);
   if (!prePairRaw.isError) {
     assertFindPageShape(prePairPayload);
@@ -1498,6 +1577,13 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
   const tabsAfterLegacy = await sw.evaluate(async () => (await chrome.tabs.query({})).length);
   verify(tabsAfterLegacy === tabsBeforeLegacy, "Rejected legacy aside_open opened a tab in attached Chrome.");
 
+  const scenarios = {
+    ...profile, headed, profileId, fixture, tracker, asideHome, scratch, watch,
+    launchProfile, setupProfile, pairViaPopup, McpClient,
+    runCase, verify, sleep, waitUntil, findAll, nextOp, extractRef, getTabInfo, getGroupInfo,
+    getWindowInfo, openTrackedTab, readPageState,
+  };
+  if (watch) return runScenarios(scenarios);
   let passed = true;
 
   passed = (await runCase("attached-complete-discovery", async () => {
@@ -1540,20 +1626,20 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       const discovery = await findAll(client, { limit: 2 });
       verify(
         discovery.pages.length >= 3,
-        `Expected paginated aside_find({v:2, limit: 2}) to span >= 3 pages, got ${discovery.pages.length}.`,
+        `Expected paginated aside_find({v:3, limit: 2}) to span >= 3 pages, got ${discovery.pages.length}.`,
       );
       verify(
         typeof discovery.first.next === "string" && discovery.first.next.length > 0,
-        "Expected first page of paginated aside_find({v:2, limit: 2}) to return a non-empty next cursor.",
+        "Expected first page of paginated aside_find({v:3, limit: 2}) to return a non-empty next cursor.",
       );
       verify(
         discovery.last.next === null,
-        "Expected final page of paginated aside_find({v:2, limit: 2}) to return next: null.",
+        "Expected final page of paginated aside_find({v:3, limit: 2}) to return next: null.",
       );
       for (let i = 0; i < discovery.pages.length; i += 1) {
         verify(
           discovery.pages[i].rows.length <= 2,
-          `Expected page ${i} of aside_find({v:2, limit: 2}) to contain <= 2 rows, got ${discovery.pages[i].rows.length}.`,
+          `Expected page ${i} of aside_find({v:3, limit: 2}) to contain <= 2 rows, got ${discovery.pages[i].rows.length}.`,
         );
         if (i < discovery.pages.length - 1) {
           verify(
@@ -1566,17 +1652,17 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       const seenIds = new Set();
       for (const row of discovery.rows) {
         if (Number.isInteger(row.tabId)) {
-          verify(!seenIds.has(row.tabId), `aside_find({v:2, limit: 2}) returned duplicate tabId ${row.tabId}.`);
+          verify(!seenIds.has(row.tabId), `aside_find({v:3, limit: 2}) returned duplicate tabId ${row.tabId}.`);
           seenIds.add(row.tabId);
         }
       }
 
       for (const expectedId of realTabIds) {
-        verify(seenIds.has(expectedId), `aside_find({v:2, limit: 2}) missed real Chrome tabId ${expectedId}.`);
+        verify(seenIds.has(expectedId), `aside_find({v:3, limit: 2}) missed real Chrome tabId ${expectedId}.`);
       }
       verify(
         seenIds.size === realTabIds.size,
-        `Paginated aside_find({v:2, limit: 2}) unique tabId count (${seenIds.size}) disagreed with real Chrome tab count (${realTabIds.size}).`,
+        `Paginated aside_find({v:3, limit: 2}) unique tabId count (${seenIds.size}) disagreed with real Chrome tab count (${realTabIds.size}).`,
       );
 
       const rowDupA = discovery.rows.find((row) => row.tabId === dupA.tabId);
@@ -1587,9 +1673,19 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       verify(rowGrouped && rowGrouped.groupId === userGroupId, `Grouped tab reported wrong groupId (${rowGrouped?.groupId} vs ${userGroupId}).`);
       verify(rowWin2 && rowWin2.windowId === win2Id, "Second window tab reported wrong windowId.");
 
-      // Always execute repeated-cursor consistency check across paginated results.
-      const repeat = await client.callToolOk("aside_find", { v: 2, limit: 2, cursor: discovery.first.next });
+      const restricted = discovery.rows.find(row => row.tabId === restrictedTabId);
+      const pin = discovery.rows.find(row => row.tabId === pinned.tabId);
+      verify(restricted?.control === "unavailable" && restricted.reason === "RESTRICTED_TARGET",
+        "Restricted chrome:// page advertised web control.");
+      verify(pin?.pinned && pin.layout === "unavailable", "Pinned tab advertised layout changes.");
+      verify(discovery.first.groups.some(g => g.id === userGroupId && g.collapsed && g.groupRef),
+        "Missing native collapsed group metadata.");
+      // Shift page boundaries to distinguish a frozen cursor from a new scan.
+      const added = await sw.evaluate(async windowId =>
+        (await chrome.tabs.create({ windowId, active: false, index: 1, url: "about:blank" })).id, deskWindowId);
+      const repeat = await client.callToolOk("aside_find", { v: 3, limit: 2, cursor: discovery.first.next });
       assertFindPageShape(repeat);
+      verify(repeat.scan === discovery.first.scan, "Repeated cursor changed scan identity.");
       const ids1 = discovery.pages[1].rows.map((row) => row.tabId);
       const ids2 = repeat.rows.map((row) => row.tabId);
       verify(JSON.stringify(ids1) === JSON.stringify(ids2), "Repeated aside_find cursor did not return identical page rows.");
@@ -1598,13 +1694,12 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
         "Repeated cursor on non-final page did not return a non-empty next cursor.",
       );
 
+      await sw.evaluate(id => chrome.tabs.remove(id), added);
       // Query filter narrows rows while counts keeps unfiltered totals.
       const filtered = await findAll(client, { query: "Shared Project Board" });
       verify(filtered.rows.length === 2, `Expected 2 rows for duplicate title query, got ${filtered.rows.length}.`);
       const totalCount = filtered.first.counts.total ?? filtered.first.counts.tabs ?? filtered.first.counts.unfiltered;
-      if (typeof totalCount === "number") {
-        verify(totalCount >= realTabIds.size, `Filtered counts total (${totalCount}) dropped below real tab count (${realTabIds.size}).`);
-      }
+      verify(totalCount === realTabIds.size, "Filter lost the unfiltered inventory count.");
       return `pages=${discovery.pages.length}, tabs=${realTabIds.size}`;
     } finally {
       if (typeof win2Id === "number") await sw.evaluate((id) => chrome.windows.remove(id), win2Id).catch(() => {});
@@ -1628,7 +1723,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
     let openedTabId = null;
     let promotedTabId = null;
     try {
-      const { task } = await client.callToolOk("aside_begin", {});
+      const { task } = await client.callToolOk("aside_begin", { v: 3 });
       const opened = await client.callToolOk("aside_open", {
         task,
         op: nextOp("open-portal"),
@@ -1735,6 +1830,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       verify(issueRow && docRow && pinnedRow, "Could not find fixture tabs for research group scenario.");
 
       const { task } = await client.callToolOk("aside_begin", {
+        v: 3,
         name: "Research",
         color: "green",
         profile: profileId,
@@ -1819,11 +1915,12 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       const invReadd = await findAll(client);
       const docFresh = invReadd.rows.find((row) => row.tabId === doc.tabId);
       verify(docFresh && docFresh.busy === false, "Removed pure-layout doc tab did not return to busy: false.");
-      await client.callToolOk("aside_group", { task, op: nextOp("grp-readd-doc"), action: "add", candidate: docFresh.candidate });
+      const readdedDoc = await client.callToolOk("aside_group", { task, op: nextOp("grp-readd-doc"), action: "add", candidate: docFresh.candidate });
       verify((await getTabInfo(sw, doc.tabId)).groupId === gid, "Re-added doc tab did not rejoin the task's native group.");
 
       // Whole-group delivery with includeBorrowed: true keeps all 4 tabs in the native group.
-      await client.callToolOk("aside_keep", { task, op: nextOp("grp-keep"), scope: "group", includeBorrowed: true });
+      await client.callToolOk("aside_keep", { task, op: nextOp("grp-keep"), scope: "group", includeBorrowed: true,
+        expected: [addedIssue.member, readdedDoc.member, note1.member, note2.member] });
       const finished = await client.callToolOk("aside_finish", { task, op: nextOp("grp-finish") });
       verify(Array.isArray(finished.pages), "aside_finish did not return pages array.");
 
@@ -1837,6 +1934,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       const workBorrowRow = invWork.rows.find((row) => row.tabId === workBorrow.tabId);
       verify(workBorrowRow, "Work-borrow tab missing from aside_find.");
       const { task: workTask } = await client.callToolOk("aside_begin", {
+        v: 3,
         name: "ScratchWork",
         color: "orange",
         profile: profileId,
@@ -1882,6 +1980,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       verify(layoutRow && mutexRow, "Could not locate mutex fixture tabs.");
 
       const { task: taskA } = await client.callToolOk("aside_begin", {
+        v: 3,
         name: "MutexA",
         color: "yellow",
         profile: profileId,
@@ -1912,6 +2011,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       verify(bLayout?.busy === true && bMutex?.busy === true, "Second connection did not observe busy: true on occupied tabs.");
 
       const { task: taskB } = await clientB.callToolOk("aside_begin", {
+        v: 3,
         name: "MutexB",
         color: "purple",
         profile: profileId,
@@ -1961,7 +2061,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
         return row && row.busy === false ? row : null;
       }, 8_000, 200, "Forced disconnect of Client B did not release its lease.");
 
-      const { task: taskA2 } = await client.callToolOk("aside_begin", {});
+      const { task: taskA2 } = await client.callToolOk("aside_begin", { v: 3 });
       const reclaim = await client.callToolOk("aside_claim", { task: taskA2, op: nextOp("a-reclaim"), candidate: invAfterKill.candidate });
       await client.callToolOk("aside_release", { task: taskA2, member: reclaim.member, op: nextOp("a-reclaim-rel") });
       await client.callToolOk("aside_finish", { task: taskA2, op: nextOp("a-reclaim-fin") });
@@ -1977,210 +2077,6 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
     }
   })) && passed;
 
-  passed = (await runCase("attached-user-yield", async () => {
-    const fgTab = await openTrackedTab(context, sw, `${fixture.baseUrl}/yield-fg`);
-    const tabTakeover = await openTrackedTab(context, sw, `${fixture.baseUrl}/yield-tab`, { activateDeskId: deskTabId });
-    const popupStop = await openTrackedTab(context, sw, `${fixture.baseUrl}/yield-popup`, { activateDeskId: deskTabId });
-    let popupPage = null;
-    try {
-      // 1. Active tab: try focusing ONLY the test browser window, then calibrate expectations
-      //    strictly against Chrome's independent chrome.tabs.get + chrome.windows.get ground truth.
-      await sw.evaluate(async ({ tabId, windowId }) => {
-        await chrome.tabs.update(tabId, { active: true });
-        await chrome.windows.update(windowId, { focused: true }).catch(() => {});
-      }, { tabId: fgTab.tabId, windowId: deskWindowId });
-
-      const truthTab = await waitUntil(async () => {
-        const info = await getTabInfo(sw, fgTab.tabId);
-        return info.exists && info.active === true ? info : null;
-      }, 6_000, 150, "Chrome did not activate fgTab.");
-
-      if (!headed) {
-        await waitUntil(async () => {
-          const win = await getWindowInfo(sw, truthTab.windowId);
-          return win.exists && win.focused === true ? win : null;
-        }, 6_000, 150, "Headless Chrome window did not report focused: true after windows.update({ focused: true }).");
-      } else {
-        const focusDeadline = Date.now() + 500;
-        while (Date.now() < focusDeadline) {
-          const win = await getWindowInfo(sw, truthTab.windowId);
-          if (!win.exists || win.focused) break;
-          await sleep(100);
-        }
-      }
-
-      const { fgRow, truthWin } = await waitUntil(async () => {
-        const winBefore = await getWindowInfo(sw, truthTab.windowId);
-        const res = await findAll(client);
-        const winAfter = await getWindowInfo(sw, truthTab.windowId);
-        if (!winBefore.exists || !winAfter.exists || winBefore.focused !== winAfter.focused) return null;
-        const row = res.rows.find((item) => item.tabId === fgTab.tabId);
-        if (!row || row.active !== true) return null;
-        if (typeof row.focused === "boolean" && row.focused !== winAfter.focused) return null;
-        return { fgRow: row, truthWin: winAfter };
-      }, 6_000, 150, "Active tab inventory did not converge with Chrome window focus ground truth.");
-
-      verify(
-        fgRow.focused === truthWin.focused,
-        `aside_find focused (${fgRow.focused}) disagreed with Chrome ground truth (${truthWin.focused}).`,
-      );
-      if (!headed) {
-        verify(truthWin.focused === true, "Default headless test must observe focused=true to verify USER_ACTIVE.");
-      }
-
-      const readRes = await client.callToolOk("aside_read", { candidate: fgRow.candidate });
-      verify(
-        readRes.page === undefined && JSON.stringify(readRes).includes("Foreground Yield Target"),
-        "aside_read on active tab did not return read-only page content.",
-      );
-
-      const { task: yieldTask } = await client.callToolOk("aside_begin", {});
-      let step1Note;
-      if (truthWin.focused) {
-        await client.callToolError("aside_claim", { task: yieldTask, op: nextOp("yield-fg-claim"), candidate: fgRow.candidate }, "USER_ACTIVE");
-
-        await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
-        const bgRow = await waitUntil(async () => {
-          const res = await findAll(client);
-          const row = res.rows.find((item) => item.tabId === fgTab.tabId);
-          return row && row.active === false && row.busy === false ? row : null;
-        }, 6_000, 150, "Tab did not transition to background claimable state.");
-        const bgClaim = await client.callToolOk("aside_claim", { task: yieldTask, op: nextOp("yield-bg-claim"), candidate: bgRow.candidate });
-        await client.callToolOk("aside_release", { task: yieldTask, member: bgClaim.member, op: nextOp("yield-bg-rel") });
-        step1Note = "chrome.windows.focused=true active=true -> USER_ACTIVE";
-      } else {
-        // Headed window could not be focused by OS even after windows.update({ focused: true }):
-        // verify unfocused-window active-tab in-place control without activating/altering the window, then clean release.
-        const beforeUnfocused = await readPageState(fgTab.page);
-        const tabBefore = await getTabInfo(sw, fgTab.tabId);
-        const fgClaim = await client.callToolOk("aside_claim", {
-          task: yieldTask,
-          op: nextOp("yield-unfocused-claim"),
-          candidate: fgRow.candidate,
-        });
-        verify(
-          typeof fgClaim.page === "string" && typeof fgClaim.member === "string",
-          "aside_claim on unfocused active tab did not return page and member.",
-        );
-
-        const winAfterClaim = await getWindowInfo(sw, truthWin.id);
-        verify(
-          winAfterClaim.exists && winAfterClaim.focused === false && winAfterClaim.state === truthWin.state,
-          `aside_claim on unfocused active tab disturbed window focus/state (focused=${winAfterClaim.focused}, state=${winAfterClaim.state}).`,
-        );
-
-        const fgSnap = await client.callToolOk("browser_snapshot", { page: fgClaim.page });
-        assertSnapshotShape(fgSnap);
-        const fgBtn = extractRef(fgSnap.snapshot, "button", "Record check");
-        await client.callToolOk("browser_click", {
-          page: fgClaim.page,
-          revision: fgSnap.revision,
-          target: fgBtn,
-          op: nextOp("yield-unfocused-click"),
-        });
-
-        const afterClick = await readPageState(fgTab.page);
-        verify(
-          afterClick.clickCount === 1 && afterClick.docToken === beforeUnfocused.docToken,
-          `In-place control on unfocused active tab did not apply cleanly (clickCount=${afterClick.clickCount}).`,
-        );
-        const winAfterClick = await getWindowInfo(sw, truthWin.id);
-        verify(
-          winAfterClick.exists && winAfterClick.focused === false && winAfterClick.state === truthWin.state,
-          `In-place browser_click on unfocused active tab activated or altered window (focused=${winAfterClick.focused}, state=${winAfterClick.state}).`,
-        );
-        const tabAfterClick = await getTabInfo(sw, fgTab.tabId);
-        verify(
-          tabAfterClick.exists &&
-            tabAfterClick.windowId === tabBefore.windowId &&
-            tabAfterClick.index === tabBefore.index &&
-            tabAfterClick.groupId === tabBefore.groupId &&
-            tabAfterClick.active === true,
-          "Unfocused active tab was moved or deactivated during in-place control.",
-        );
-
-        await client.callToolOk("aside_release", {
-          task: yieldTask,
-          member: fgClaim.member,
-          op: nextOp("yield-unfocused-rel"),
-        });
-        await waitUntil(async () => {
-          const row = (await findAll(client)).rows.find((item) => item.tabId === fgTab.tabId);
-          return row && row.busy === false;
-        }, 6_000, 150, "Unfocused active tab remained busy after aside_release.");
-
-        const winAfterRelease = await getWindowInfo(sw, truthWin.id);
-        verify(
-          winAfterRelease.exists && winAfterRelease.focused === false && winAfterRelease.state === truthWin.state,
-          `aside_release on unfocused active tab activated or altered window (focused=${winAfterRelease.focused}, state=${winAfterRelease.state}).`,
-        );
-        const afterRelease = await readPageState(fgTab.page);
-        verify(
-          afterRelease.docToken === beforeUnfocused.docToken && afterRelease.clickCount === 1,
-          "Unfocused active tab state changed unexpectedly during aside_release.",
-        );
-        verify(
-          Math.abs(afterRelease.scrollY - beforeUnfocused.scrollY) <= 5,
-          `Unfocused active tab scrollY was not restored (${beforeUnfocused.scrollY} -> ${afterRelease.scrollY}).`,
-        );
-
-        await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
-        step1Note = "headed unfocused active tab (chrome.windows.focused=false active=true) -> in-place control without activating window, released";
-      }
-
-      // 2. User activates a currently borrowed background tab -> immediate yield.
-      const beforeTakeover = await readPageState(tabTakeover.page);
-      const takeoverRow = (await findAll(client)).rows.find((item) => item.tabId === tabTakeover.tabId);
-      const takeoverClaim = await client.callToolOk("aside_claim", { task: yieldTask, op: nextOp("yield-tk-claim"), candidate: takeoverRow.candidate });
-      const tkSnap = await client.callToolOk("browser_snapshot", { page: takeoverClaim.page });
-      const tkBtn = extractRef(tkSnap.snapshot, "button", "Record check");
-
-      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), tabTakeover.tabId);
-      await sleep(300);
-
-      await client.callToolError("browser_click", { page: takeoverClaim.page, revision: tkSnap.revision, target: tkBtn, op: nextOp("yield-tk-click") });
-      const afterTakeover = await readPageState(tabTakeover.page);
-      verify(afterTakeover.clickCount === 0 && afterTakeover.docToken === beforeTakeover.docToken, "Borrowed tab was mutated or reloaded after user activation takeover.");
-      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
-
-      // 3. User clicks 'Stop page' or 'Stop task' in extension popup.html -> immediate yield.
-      const beforePopup = await readPageState(popupStop.page);
-      const popupRow = (await findAll(client)).rows.find((item) => item.tabId === popupStop.tabId);
-      const popupClaim = await client.callToolOk("aside_claim", { task: yieldTask, op: nextOp("yield-pop-claim"), candidate: popupRow.candidate });
-      const popSnap = await client.callToolOk("browser_snapshot", { page: popupClaim.page });
-      const popBtn = extractRef(popSnap.snapshot, "button", "Record check");
-
-      popupPage = await context.newPage();
-      await popupPage.goto(`chrome-extension://${extId}/popup.html`, { waitUntil: "domcontentloaded" });
-      const stopPageBtn = popupPage.getByRole("button", { name: /^Stop page$/i }).first();
-      const stopTaskBtn = popupPage.getByRole("button", { name: /^Stop task$/i }).first();
-      const chosenStop = await waitUntil(async () => {
-        if (await stopPageBtn.isVisible().catch(() => false)) return stopPageBtn;
-        if (await stopTaskBtn.isVisible().catch(() => false)) return stopTaskBtn;
-        return null;
-      }, 8_000, 200, "Extension popup.html did not show a 'Stop page' or 'Stop task' control.");
-      await chosenStop.click();
-
-      await waitUntil(async () => {
-        const row = (await findAll(client)).rows.find((item) => item.tabId === popupStop.tabId);
-        return row && row.busy === false;
-      }, 6_000, 150, "Stopped tab remained busy after popup stop.");
-
-      await client.callToolError("browser_click", { page: popupClaim.page, revision: popSnap.revision, target: popBtn, op: nextOp("yield-pop-click") });
-      const afterPopup = await readPageState(popupStop.page);
-      verify(afterPopup.clickCount === 0 && afterPopup.docToken === beforePopup.docToken, "Borrowed tab was mutated or reloaded after popup stop.");
-
-      await client.callToolOk("aside_finish", { task: yieldTask, op: nextOp("yield-finish") });
-      return step1Note;
-    } finally {
-      if (popupPage) await popupPage.close().catch(() => {});
-      await fgTab.page.close().catch(() => {});
-      await tabTakeover.page.close().catch(() => {});
-      await popupStop.page.close().catch(() => {});
-      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
-    }
-  })) && passed;
-
   passed = (await runCase("attached-redirect-spa-and-ref-guards", async () => {
     const dupA = await openTrackedTab(context, sw, `${fixture.baseUrl}/same`, { activateDeskId: deskTabId });
     const dupB = await openTrackedTab(context, sw, `${fixture.baseUrl}/same`, { activateDeskId: deskTabId });
@@ -2192,7 +2088,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       const rowSpa = inv.rows.find((row) => row.tabId === spa.tabId);
       verify(rowA && rowB && rowSpa, "Missing redirect/SPA/ref fixture tabs in aside_find.");
 
-      const { task } = await client.callToolOk("aside_begin", {});
+      const { task } = await client.callToolOk("aside_begin", { v: 3 });
       const claimA = await client.callToolOk("aside_claim", { task, op: nextOp("att-claim-a"), candidate: rowA.candidate });
       const claimB = await client.callToolOk("aside_claim", { task, op: nextOp("att-claim-b"), candidate: rowB.candidate });
       const claimSpa = await client.callToolOk("aside_claim", { task, op: nextOp("att-claim-spa"), candidate: rowSpa.candidate });
@@ -2385,26 +2281,58 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
       };
       guardTab.page.on("dialog", onDialog);
 
-      const { task } = await client.callToolOk("aside_begin", {});
+      const { task } = await client.callToolOk("aside_begin", { v: 3 });
       const claimed = await client.callToolOk("aside_claim", {
         task,
         op: nextOp("bu-claim"),
         candidate: guardRow.candidate,
       });
+      const sibling = await client.callToolOk("aside_open", {
+        task, op: nextOp("bu-sibling"), url: `${fixture.baseUrl}/temp-scratch`, disposition: "temporary",
+      });
       const snap = await client.callToolOk("browser_snapshot", { page: claimed.page });
       assertSnapshotShape(snap);
       verify(snap.snapshot.includes("Aside BeforeUnload Draft Guard"), "Snapshot did not capture beforeunload guard page.");
 
+      // Dispatch the real navigation, but keep its reply behind the user's decision.
+      const url = `${fixture.baseUrl}/redirect-target`;
+      await sw.evaluate(({ tabId, url }) => {
+        const update = chrome.tabs.update;
+        const gate = globalThis.__asideLeaveGate = { dispatched: 0, opened: false, closed: false };
+        const decision = new Promise(resolve => { gate.release = resolve; });
+        const observe = (source, method, params) => {
+          if (source.tabId !== tabId) return;
+          if (method === "Page.javascriptDialogOpening" && params.type === "beforeunload") gate.opened = true;
+          if (method === "Page.javascriptDialogClosed") gate.closed = true;
+        };
+        chrome.debugger.onEvent.addListener(observe);
+        chrome.tabs.update = (...args) => {
+          const reply = update.apply(chrome.tabs, args);
+          if (args[0] !== tabId || args[1]?.url !== url) return reply;
+          gate.dispatched++;
+          return reply.finally(() => decision);
+        };
+        gate.restore = () => {
+          gate.release();
+          chrome.tabs.update = update;
+          chrome.debugger.onEvent.removeListener(observe);
+          delete globalThis.__asideLeaveGate;
+        };
+      }, { tabId: guardTab.tabId, url });
+
+      const started = Date.now();
       await client.callToolError(
         "browser_navigate",
         {
           page: claimed.page,
           revision: snap.revision,
-          url: `${fixture.baseUrl}/redirect-target`,
+          url,
           op: nextOp("bu-nav"),
         },
         "DIALOG_PENDING",
+        5_000,
       );
+      const elapsed = Date.now() - started;
 
       const observedDialog = await Promise.race([
         dialogObserved,
@@ -2416,21 +2344,30 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
         `Expected real browser dialog type "beforeunload", got "${observedDialog.type()}".`,
       );
 
-      // Test code explicitly dismisses the dialog (Stay on page); Aside must not have accepted it.
+      const other = await client.callToolOk("browser_snapshot", { page: sibling.page }, 5_000);
+      verify(other.snapshot.includes("Temporary Scratch Page"), "Sibling page unavailable while the dialog was pending.");
+      verify(await sw.evaluate(() => {
+        const gate = globalThis.__asideLeaveGate;
+        return gate.dispatched === 1 && gate.opened && !gate.closed;
+      }), "Expected one real navigation with the dialog still awaiting the user's decision.");
+
+      // Only the independent observer chooses Stay on page.
       await observedDialog.dismiss();
       pendingDialog = null;
+      await sw.evaluate(() => globalThis.__asideLeaveGate.release());
 
-      await sleep(300);
+      await waitUntil(() => sw.evaluate(() => globalThis.__asideLeaveGate.closed),
+        3_000, 50, "Chrome did not report the observer's dismissal.");
       const afterDismiss = await guardTab.page.evaluate(() => ({
         docToken: window.__docToken ?? "",
         draft: document.getElementById("draft")?.value ?? "",
         href: window.location.href,
         beforeUnloadFired: window.__beforeUnloadFired ?? 0,
       }));
-      verify(afterDismiss.beforeUnloadFired >= 1, "beforeunload listener did not fire during browser_navigate.");
+      verify(afterDismiss.beforeUnloadFired === 1, "Expected exactly one beforeunload event during browser_navigate.");
       verify(afterDismiss.docToken === armed.docToken, "Page navigated or reloaded despite beforeunload protection.");
       verify(
-        afterDismiss.href.includes("/beforeunload-guard"),
+        afterDismiss.href === armed.href,
         `Page URL changed after dismissing beforeunload dialog: ${afterDismiss.href}`,
       );
       verify(
@@ -2440,25 +2377,30 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
 
       const finished = await client.callToolOk("aside_finish", { task, op: nextOp("bu-finish") });
       verify(Array.isArray(finished.pages), "aside_finish after beforeunload protection did not return pages array.");
+      verify(finished.pages.some(p => p.member === claimed.member && p.retained && p.detached),
+        "aside_finish did not return the original page with control released.");
+      verify(finished.pages.some(p => p.member === sibling.member && p.detached && !p.retained),
+        "aside_finish did not close the temporary sibling.");
 
       const afterFinishInfo = await getTabInfo(sw, guardTab.tabId);
       verify(afterFinishInfo.exists, "BeforeUnload guard tab was closed during aside_finish.");
-      const afterFinish = await guardTab.page.evaluate(() => ({
-        docToken: window.__docToken ?? "",
-        draft: document.getElementById("draft")?.value ?? "",
-      }));
+      const afterFinish = await readPageState(guardTab.page);
       verify(
-        afterFinish.docToken === armed.docToken && afterFinish.draft === "unsaved-beforeunload-draft",
+        afterFinish.href === armed.href && afterFinish.docToken === armed.docToken && afterFinish.draft === armed.draft,
         "BeforeUnload guard page or draft changed during aside_finish.",
       );
+      return `DIALOG_PENDING in ${elapsed}ms, sibling readable before Stay, original draft retained, both detached`;
     } finally {
       if (pendingDialog) {
+        const dispatched = await sw.evaluate(() => globalThis.__asideLeaveGate?.dispatched).catch(() => null);
+        console.log(`Pending at cleanup: dialog=${pendingDialog.type()}, real tabs.update calls=${dispatched}`);
         await pendingDialog.dismiss().catch(() => {});
         pendingDialog = null;
       }
       if (onDialog) {
         guardTab.page.off("dialog", onDialog);
       }
+      await sw.evaluate(() => globalThis.__asideLeaveGate?.restore()).catch(() => {});
       await guardTab.page.evaluate(() => window.__disarmGuard?.()).catch(() => {});
       await guardTab.page.close().catch(() => {});
       await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
@@ -2466,8 +2408,10 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
   })) && passed;
 
   passed = (await runCase("attached-explicit-isolation", async () => {
+    const signedIn = await openTrackedTab(context, sw, fixture.baseUrl + "/login", { activateDeskId: deskTabId });
+    await signedIn.page.close();
     const tabsBefore = await sw.evaluate(async () => (await chrome.tabs.query({})).length);
-    const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+    const { task } = await client.callToolOk("aside_begin", { v: 3, mode: "isolated" });
     const opened = await client.callToolOk("aside_open", { task, op: nextOp("att-iso-open"), url: `${fixture.baseUrl}/portal` });
     const browserPids = listDescendantProcesses(client.pid).filter(isBrowserProcess).map((proc) => proc.pid);
     for (const pid of browserPids) tracker.trackPid(pid);
@@ -2486,6 +2430,7 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
     verify((await getTabInfo(sw, deskTabId)).active === true, "Attached desk tab was disturbed by explicit isolated task.");
   })) && passed;
 
+  passed = (await runScenarios(scenarios)) && passed;
   await client.close();
   return passed;
 }
@@ -2498,6 +2443,8 @@ function runDoctor({ attached, all }) {
     ["cli-build", existsSync(cliPath), existsSync(cliPath) ? "dist/cli.js" : "missing dist/cli.js (run pnpm build)"],
     ["extension", existsSync(extensionManifestPath), existsSync(extensionManifestPath) ? "extension/manifest.json" : "missing extension/manifest.json"],
     ["playwright", pw !== null, pw ? pw.name : "not installed in repository node_modules"],
+    ["extension-runtime", ["clientSession.js", "ownedTab.js", "tabRegistry.js"].every(name =>
+      existsSync(join(extensionDir, "playwright", name))), "generated extension/playwright modules"],
     [
       "chromium-env",
       isExecutable(chromiumExecutable),
@@ -2509,7 +2456,7 @@ function runDoctor({ attached, all }) {
 
   let ok = true;
   for (const [label, ready, detail] of checks) {
-    const required = label === "node" || label === "cli-build" || (requireAttached && (label === "extension" || label === "playwright" || label === "chromium-env"));
+    const required = label === "node" || label === "cli-build" || (requireAttached && (label === "extension" || label === "extension-runtime" || label === "playwright" || label === "chromium-env"));
     const status = ready ? "ok" : (required ? "MISSING" : "optional");
     console.log(`${status} ${label}: ${detail}`);
     if (required && !ready) ok = false;
@@ -2520,14 +2467,17 @@ function runDoctor({ attached, all }) {
 async function main() {
   const args = new Set(process.argv.slice(2));
   const doctor = args.has("--doctor");
-  const attached = args.has("--attached");
+  const watch = args.has("--watch");
+  const rollout = args.has("--rollout");
+  const benchmark = args.has("--benchmark") || args.has("--benchmark-smoke");
+  const attached = args.has("--attached") || watch || selectedCase?.startsWith("attached-");
   const all = args.has("--all");
-  const headed = args.has("--headed");
-  const runDefault = all || !attached;
+  const headed = args.has("--headed") || watch;
+  const runDefault = all || (!attached && !rollout && !benchmark);
   const runAttached = all || attached;
 
   if (doctor) {
-    process.exit(runDoctor({ attached, all }) ? 0 : 1);
+    process.exit(runDoctor({ attached: attached || rollout || benchmark, all }) ? 0 : 1);
   }
 
   if (!existsSync(cliPath)) {
@@ -2536,6 +2486,7 @@ async function main() {
   }
 
   const tracker = new CleanupTracker();
+  process.env.TMPDIR = makeTempRoot(tracker);
   const onSignal = async (signal) => {
     await tracker.cleanup();
     process.exit(signal === "SIGINT" ? 130 : 143);
@@ -2547,16 +2498,36 @@ async function main() {
   try {
     const fixture = await startFixtureServer();
     tracker.trackServer(fixture);
-    console.log(`fixture loopback port=${fixture.port}`);
+    console.log(`fixture pid=${process.pid} loopback port=${fixture.port}`);
 
+    if (benchmark) {
+      const perf = await import("./rollout.mjs");
+      ok = await runCase("benchmark-three-pages", () => perf.benchmark({
+        fixture, tracker, scratch: makeTempRoot(tracker), cliPath, extensionDir, McpClient, verify,
+        setupProfile, launchProfile, pairViaPopup, openTrackedTab,
+      }, args.has("--benchmark-smoke")));
+    }
+    if (rollout) {
+      const { runRollout } = await import("./rollout.mjs");
+      const scratch = makeTempRoot(tracker);
+      const asideHome = makeAsideHome(scratch, "home");
+      ok = await runCase("generation-upgrade-worker-restart-and-rollback", () => runRollout({
+        fixture, tracker, scratch, asideHome, cliPath, extensionDir, McpClient,
+        setupProfile, launchProfile, pairViaPopup, openTrackedTab, readPageState, getTabInfo,
+        getGroupInfo, nextOp, verify, waitUntil, extractRef, headed,
+      })) && ok;
+    }
     if (runDefault) {
       ok = (await runDefaultSuite(tracker, fixture)) && ok;
     }
     if (runAttached) {
-      ok = (await runAttachedSuite(tracker, fixture, { headed })) && ok;
+      ok = (await runAttachedSuite(tracker, fixture, { headed, watch: watch && !all })) && ok;
+    }
+    if (watch && all) {
+      ok = (await runAttachedSuite(tracker, fixture, { headed, watch })) && ok;
     }
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+    const detail = String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
     console.error(`FAIL setup: ${detail}`);
     ok = false;
   } finally {
@@ -2565,10 +2536,14 @@ async function main() {
       console.error(`FAIL cleanup: lingering PIDs ${lingeringPids.join(", ")}`);
       ok = false;
     } else {
-      console.log(`cleanup ok (tracked_pids=${trackedPidCount}, lingering=0)`);
+      console.log(`cleanup ok (tracked_pids=${trackedPidCount}, lingering=0) pids=${[...tracker.pids].join(",")}`);
     }
   }
 
+  if (!matched) {
+    console.error("FAIL no matching scenario was executed");
+    ok = false;
+  }
   process.exit(ok ? 0 : 1);
 }
 

@@ -13,8 +13,8 @@ async function update(action, id) {
   const data = await chrome.runtime.sendMessage({ action, id, code: field('code').textContent })
   if (!data || JSON.stringify(data) === last) return
   last = JSON.stringify(data)
-  const { connected, paused, invite, pendingRevoke, tasks } = data
-  field('status').textContent = pendingRevoke
+  const { connected, paused, invite, pendingRevoke, tasks, upgradeRequired } = data
+  field('status').textContent = upgradeRequired ? 'Update the native host and reload Aside' : pendingRevoke
     ? 'Revocation pending'
     : connected
       ? paused

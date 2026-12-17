@@ -41,3 +41,4 @@ id_ed25519
 
 # Built from the public extension key and package version
 /extension/manifest.json
+/extension/playwright/

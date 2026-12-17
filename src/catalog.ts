@@ -12,7 +12,7 @@ export class Catalog {
   private install = registry().install
   constructor(
     private event: (e: Event) => void,
-    private disconnected: (bridge: Bridge) => void,
+    private disconnected: (bridge: Bridge, reason: string) => void,
   ) {}
   private reset() {
     this.candidates.clear()
@@ -29,12 +29,13 @@ export class Catalog {
   connection(profile: string) {
     let connection = this.connections.get(profile)
     if (!connection) {
-      connection = connectBridge(profile, this.event, () => {
+      connection = connectBridge(profile, this.event, reason => {
         if (this.connections.get(profile) === connection) this.connections.delete(profile)
         this.reset()
-        void connection!.then(this.disconnected)
-      }).catch(() => {
+        void connection!.then(bridge => this.disconnected(bridge, reason))
+      }).catch((e) => {
         this.connections.delete(profile)
+        if (e instanceof Error && e.message === 'UPGRADE_REQUIRED') throw e
         return fail('PROFILE_OFFLINE')
       })
       this.connections.set(profile, connection)
@@ -55,16 +56,16 @@ export class Catalog {
   async status() {
     const { install, profiles, preferred } = this.state()
     return {
-      protocol: 2,
+      protocol: 3,
       install,
       preferred,
       profiles: await Promise.all(
         profiles.map(async (profile) => ({
           profile,
-          online: await this.connection(profile).then(
-            () => true,
-            () => false,
-          ),
+          ...(await this.connection(profile).then(
+            () => ({ online: true }),
+            (e) => ({ online: false, reason: e.message }),
+          )),
         })),
       ),
     }
@@ -117,13 +118,16 @@ export class Catalog {
             if (row.candidate) this.candidates.set(row.candidate, { profile, expires: Date.now() + 120000 })
           }
           windows.push(...data.windows.map(tagged))
-          groups.push(...data.groups.map(tagged))
+          for (const g of data.groups) {
+            if (g.groupRef) this.candidates.set(g.groupRef, { profile, expires: Date.now() + 120000 })
+            groups.push(tagged(g))
+          }
           return { profile, online: true, incognito: data.incognito, unstable: data.unstable }
         } catch (e) {
           return {
             profile,
             online: false,
-            reason: e instanceof Error && e.message === 'PAUSED' ? 'PAUSED' : 'PROFILE_OFFLINE',
+            reason: e instanceof Error && ['PAUSED','UPGRADE_REQUIRED'].includes(e.message) ? e.message : 'PROFILE_OFFLINE',
           }
         }
       }),

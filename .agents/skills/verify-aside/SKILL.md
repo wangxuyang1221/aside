@@ -1,72 +1,64 @@
 ---
 name: verify-aside
-description: Verify Aside v2's 18-tool stdio MCP server, explicit isolated headless mode, legacy protocol rejection, one-time Chrome profile pairing, full inventory discovery, background result pages, mixed native tab groups, cross-connection mutual exclusion, user yielding, redirect/SPA/click-navigation ref guards, and beforeunload draft protection. Run after changes to CLI setup, MCP tools, Playwright bridging, Native Messaging host, or extension ownership and layout.
+description: Verify Aside v3 through real stdio MCP and temporary Chrome profiles. Covers shared foreground control, non-activating background actions, explicit presentation and stop, native group delivery and continuation, isolated mode, cross-site navigation, draft safety, pairing, version migration and process cleanup.
 ---
 
 # Verify Aside
 
-## Launch
+在仓库根目录运行。脚本使用独立的 `ASIDE_HOME`、临时 Chrome 用户目录和本机回环页面。附着测试需要支持加载未打包扩展的 Chrome for Testing 或 Chromium。仅凭已经安装的日用 Chrome 无法完成这些测试。
 
-先在仓库根目录构建产物：
+## Launch
 
 ```sh
 pnpm build
+export ASIDE_CHROMIUM_EXECUTABLE="/absolute/path/to/chrome"
+node .agents/skills/verify-aside/verify.mjs --doctor --all
+node .agents/skills/verify-aside/verify.mjs --all
 ```
 
-默认运行轻量验证（覆盖 18 工具清单与懒启动、旧协议 `UPGRADE_REQUIRED` 拒绝、显式隔离模式读写与归还、重定向/SPA 与错引用/旧引用防护及断连/强停（`SIGKILL`）进程清理）：
+| Mode | Coverage |
+| --- | --- |
+| 无参数 | 真实 stdio、21 个工具、协议拒绝、显式隔离、引用与进程回收 |
+| `--attached` | 一次配对、发现、原页协作、原生组、停止与在途写、跨站导航、草稿和双 Profile |
+| `--all` | 上述两套常规测试 |
+| `--attached --headed` | 桌面真实聚焦、共同输入、展示、编组及其余附着场景 |
+| `--watch` | 单独启动有头窗口，播放本地视频并保持至少 905 秒无 MCP 调用 |
+| `--rollout` | 同一临时 Profile 的 0.2.0 升级、worker 重载、撤销、回退和缺少历史登记时的重新配对 |
+| `--benchmark` | v2 与 v3 各两批，每批 30 轮、三页并发，输出首快照 P95 与相对空闲的 RSS 增量 |
+| `--benchmark-smoke` | 每版一轮，只检查基准测试能否执行 |
+| `--case=attached-existing-group-and-continuation` | 按日志中的场景全名单独重跑，名称未匹配时失败 |
 
-```sh
-node .agents/skills/verify-aside/verify.mjs
-```
-
-运行真实隔离 Chrome 与未打包扩展的附着模式验证（覆盖安装注册与 `popup.html` 一次性配对核对码、无分享完整发现、沿用登录态后台新开结果页、混合原生分组与纯布局占用、跨连接互斥与归还、前台/激活/面板用户让权、重定向/SPA/普通链接点击跳转与错引用、`beforeunload` 草稿保护以及显式隔离独立性）：
-
-```sh
-ASIDE_CHROMIUM_EXECUTABLE=/path/to/chromium node .agents/skills/verify-aside/verify.mjs --attached
-```
-
-同时运行全部模式：
-
-```sh
-ASIDE_CHROMIUM_EXECUTABLE=/path/to/chromium node .agents/skills/verify-aside/verify.mjs --all
-```
-
-需要观察真实窗口排查问题时，可附带 `--headed`。所有测试状态与临时浏览器配置都创建在 `/tmp` 下，并使用 `--use-mock-keychain` 与 `--password-store=basic`，不触碰日用 Chrome 配置或真实钥匙串。
-
-## Doctor
-
-运行环境与产物自检：
-
-```sh
-node .agents/skills/verify-aside/verify.mjs --doctor
-```
-
-附带 `--attached` 或 `--all` 时会同时核对 Playwright 运行时、未打包扩展清单与 `ASIDE_CHROMIUM_EXECUTABLE` 指向的测试浏览器可执行文件。输出显示所有必需项为 `ok` 且退出状态为 `0`，即表示可运行验证。
+`--doctor` 检查构建产物。搭配附着模式时还会检查浏览器、扩展清单和派生模块。切换和性能测试需要本地拥有基线提交 `f9ceaa20` 及已安装的项目依赖，也可用 `ASIDE_V2_ROOT` 指向独立构建好的 0.2.0 根目录。
 
 ## Drive
 
-按[功能索引](features/README.md)核对覆盖场景：
+查看[功能索引](features/README.md)选择场景。每条任务路径都由 `node dist/cli.js mcp` 的 stdio JSON-RPC 驱动。浏览器侧独立读取标签、窗口、原生组、文档、输入、滚动、点击计数及视频进度。使用扩展面板核对一次性配对码、暂停、恢复和撤销。仅在临时浏览器的 Chrome API 边界记录调用，并为指定故障场景延迟真实异步回包。
 
-- 默认模式直接通过 stdio JSON-RPC 驱动 `node dist/cli.js mcp`，仅访问脚本在 `127.0.0.1` 启动的本机回环合成页面，不依赖已打开的 Chrome。
-- `--attached` 模式先运行 `node dist/cli.js setup --user-data-dir <临时用户数据目录>` 注册临时 `NativeMessagingHosts` 并解析一次性配对核对码，再以 Playwright `launchPersistentContext` 启动隔离 Chromium 加载仓库根目录的 `extension/`。测试打开扩展的 `popup.html` 核对一致的配对码并点击 `Pair this Chrome profile` 完成一次性配对，之后不再执行逐页分享动作；用户让权通过切换标签或点击 `popup.html` 中的 `Stop page` / `Stop task` 触发，不依赖任何扩展私有接口。
+有头场景会请求把本次启动的 Chrome for Testing 窗口置于前台。macOS 上额外核对系统前台进程 PID。若无法真正聚焦，前台场景失败。运行长测时应保持电脑唤醒，允许用户切走。每分钟记录一次桌面、窗口与网页状态，不借助 MCP 心跳维持租约。
 
 ## Evidence
-
-需要留存验证记录时，在仓库根目录执行以下命令。退出状态为 `0` 且每个场景均为 `ok` 才算通过。输出仅记录回环端口、场景名、耗时、临时进程清理确认及脱敏后的断言错误，不输出配对码、令牌或本机用户目录。
 
 ```sh
 (
   set -o pipefail
-  proof=$(mktemp /tmp/aside-verify-proof.XXXXXX) || exit 1
-  printf 'Evidence: %s\n' "$proof"
-  ASIDE_CHROMIUM_EXECUTABLE=/path/to/chromium node .agents/skills/verify-aside/verify.mjs --all 2>&1 | tee "$proof"
+  proof=$(mktemp -d /tmp/aside-proof.XXXXXX) || exit 1
+  printf 'Evidence directory %s\n' "$proof"
+  suite=.agents/skills/verify-aside/verify.mjs
+  node "$suite" --all 2>&1 | tee "$proof/all.log" || exit 1
+  node "$suite" --attached --headed 2>&1 | tee "$proof/headed.log" || exit 1
+  node "$suite" --rollout 2>&1 | tee "$proof/rollout.log" || exit 1
+  node "$suite" --watch 2>&1 | tee "$proof/watch.log"
 )
 ```
 
+每个执行的场景必须为 `ok`，进程退出码为零，日志确认回环端口已释放且 `lingering=0`。常规验证不自动包含长测、代际切换及性能对照。复测性能时单独运行 `--benchmark`，避免其他浏览器测试影响采样。
+
 ## Cleanup
 
-正常结束、断言失败或收到中断信号时，脚本都会关闭临时浏览器上下文、终止本次启动的 MCP、Native Messaging Host 与隔离浏览器子进程、关闭本机回环 HTTP 服务并核对端口释放，最后删除 `/tmp` 下的临时 `ASIDE_HOME` 与 Chrome 用户数据目录。保存在 `/tmp/aside-verify-proof.*` 的日志独立保留。
+临时状态均位于 `/tmp`。浏览器使用独立用户目录、模拟钥匙串与基本密码存储。测试结束、断言失败或接到中断信号后，脚本关闭上下文与回环服务，核对端口释放，回收本次 MCP、Native Host、浏览器及其子进程并删除临时状态。上述证据目录单独保留。
 
 ## Helpers
 
-- [`verify.mjs`](verify.mjs) 执行默认轻量、附着扩展（`--attached`）、全量（`--all`）、有头观察（`--headed`）与环境检查（`--doctor`）。
+- [verify.mjs](verify.mjs) 管理 stdio、回环夹具、配对、常规回归和清理。
+- [attached.mjs](attached.mjs) 验证 v3 原页、原生组、停止、播放和多端行为。
+- [rollout.mjs](rollout.mjs) 执行真实代际切换与性能复测。
