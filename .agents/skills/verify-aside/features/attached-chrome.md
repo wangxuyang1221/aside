@@ -2,10 +2,12 @@
 
 ## Setup and inventory
 
-执行 `node .agents/skills/verify-aside/verify.mjs --attached`。脚本在临时用户数据目录注册 `NativeMessagingHosts`，核对清单只允许待测扩展 ID，加载未打包扩展。通过 `popup.html` 比对安装器和面板中的一次性核对码并点击 **Pair this Chrome profile**。配对前目录不得暴露页面。配对后新 CLI 直接接续，同一 Profile 不需要逐页确认。
+执行 `node .agents/skills/verify-aside/verify.mjs --attached`。脚本在临时用户数据目录注册 `NativeMessagingHosts`，核对清单只允许待测扩展 ID，加载未打包扩展。通过 `popup.html` 比对安装器和面板中的一次性核对码。
+
+v3 配对面板首次打开时，无需展开或滚动即可看到本机 Agent 可用已登录的账号操作页面，页面内容可能发送给 Agent 服务商。勾选面板与终端的码一致后才能点击 **Pair this Chrome profile**，选择码不匹配后需重新确认。仅勾选时，`aside_find` 仍不得列出该 Profile 的页面。点击配对后应显示进度，成功后新 CLI 直接接续，同一 Profile 不需要逐页确认。设置 `ASIDE_PANEL_EVIDENCE` 可留存勾选前的 `pairing-review.png` 和勾选后的 `pairing.png`。
 
 - `attached-complete-discovery` 在真实 Chrome 中建立多窗口、重复标题和地址、固定页、折叠组及 `chrome://version`。使用 `aside_find({v:3,limit:2})` 遍历至少三页，按 `tabId` 与 Chrome 对账，验证窗口、分组、能力和重复页的独立候选。插入新页改变分页边界后，旧游标仍返回原扫描结果。查询过滤应保留未过滤总数。
-- `attached-two-profiles-and-revoke` 在两个独立临时浏览器中配对同一安装。分别检查两个私有 socket 的权限、跨 Profile 候选拒绝及同地址原页的独立点击计数。点击 **Revoke all profiles** 后两个旧句柄均不得写入。
+- `attached-two-profiles-and-revoke` 在两个独立临时浏览器中配对同一安装。分别检查两个私有 socket 的权限、跨 Profile 候选拒绝及同地址原页的独立点击计数。通过 Profile 页的 **Make default** 设置默认 Profile，重开面板并实际发起未指定 Profile 的任务以核对路由。撤销前必须勾选确认，返回后重新进入需重新勾选。撤销后显示未连接，两个旧句柄均不得写入。
 - `attached-explicit-isolation` 给附着 Profile 写入合成登录 Cookie，再使用 `mode:"isolated"`，检查独立页面仍未登录，附着浏览器标签数、工作页选择和进程状态保持正确。
 
 ## Shared foreground and presentation
@@ -38,7 +40,7 @@ ScreenCaptureKit 按测试 PID 采集独立窗口。每隔 4 个逻辑像素采�
 - `attached-stop-during-attach` 在借页时延迟调试附着回包并停止任务，核对原页留存且调试连接已释放。
 - `attached-stop-during-getAll`、`attached-stop-during-create`、`attached-stop-during-follow-ready` 和 `attached-stop-during-follow-attach` 在 `browser_follow({where:"new"})` 期间分别延迟窗口查询、建页、新页主文档核验和新页调试附着的真实回包。停止源页，观察到源页调试器解绑后才放行回包。检查停止后没有新的建页、编组、附着或写入，已派发的附着完成后须解绑。已经创建的结果页保留且不再占用，错误、同一操作重试和 `aside_receipt` 都须指明它的真实 `tabId`，不得交付可用句柄。
 - `attached-stop-after-follow-delivery` 在新页已成功交付后停止源页。原句柄失效，已交付的独立成员仍可点击，页面计数应为一次。
-- `attached-panel-page-task-and-pause` 分别点击面板的 **Stop page**、**Stop task**、**Pause this profile** 和 **Resume this profile**，验证生效范围、旧写入失效及保留现场。
+- `attached-panel-page-task-and-pause` 在 Activity 页分别停止单页与整项任务，以原页和兄弟页的点击核实生效范围。活动任务暂停前，可取消并继续操作原页，也可确认并阻止后续写入。新任务的暂停确认应清除先前的停止提示。恢复后任务列表为空，原句柄失效。空闲 Profile 可直接暂停及恢复。检查 Chrome 能解码工具栏图标的 16 和 32 像素资源。
 - `attached-concurrent-same-page` 同时从两条独立连接争用同一页。仅一方成功，另一方看到持有者并收到 `BUSY`。原持有者释放后能重新借用。`attached-cross-connection-mutex-and-return` 另测纯布局和控制互斥、同窗独立组、索引及滚动归还、客户端 `SIGKILL` 后重新借用。
 - `attached-closed-and-stale-candidate` 在同一 URL 重载后拒绝旧候选。真实关页返回 `TARGET_CLOSED`，不得创建替代页或写入邻页。
 - `attached-redirect-spa-and-ref-guards` 覆盖同标题错页引用、SPA、普通链接点击、HTTP 302 和真实跨站子帧。通过子帧状态、回环请求计数和父页状态三方核验。

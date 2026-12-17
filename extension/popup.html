@@ -1,42 +1,125 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Aside</title>
-<style>
-  :root { color-scheme: light dark; font: 14px/1.5 system-ui; color: light-dark(#17243c,#e1eaf7); background:light-dark(#fafbfe,#151d2a) }
-  body { width:328px; margin:0; padding:20px }
-  header, .row { display:flex; align-items:center; justify-content:space-between; gap:8px }
-  h1 { margin:0; letter-spacing:-1px; font-size:24px }
-  #status { font-weight:600; color: light-dark(#12624f,#86ddbf) }
-  p { margin:12px 0 }
-  code { display:block; font-size:26px; font-weight:bold; letter-spacing:.15em; text-align:center; margin:18px }
-  button { font:inherit; font-weight:550; border:1px solid #8293b855; padding:6px 11px; border-radius:8px; background:none; cursor:pointer; color:inherit }
-  button:hover { background:#7b96da22 }
-  button:focus-visible { outline:2px solid #789bea }
-  #pair { width:100%; background:#285bc4; color:white; padding:10px }
-  #revoke { color:light-dark(#a03729,#ffada1) }
-  section { margin:12px 0; border-top:1px solid #8293b844; padding-top:12px }
-  .row { margin:6px 0; overflow-wrap:anywhere }
-  .row button { flex-shrink:0 }
-  small { opacity:.75 }
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aside</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
 </head>
 <body>
-<header><h1>Aside</h1><span id="status" role="status">Connecting…</span></header>
-<main id="setup" hidden>
-  <p>Trusted local agents can see tab titles and URLs, organize groups, and act in foreground and background tabs using your signed-in accounts. You can use the same page and stop the agent at any time. Page details may be sent to the agent provider.</p>
-  <p id="instructions">Run aside setup, then compare the code below with your terminal.</p>
-  <code id="code"></code>
-  <button id="pair" hidden>Pair this Chrome profile</button>
-</main>
-<main id="controls" hidden>
-  <p id="summary"></p>
-  <div id="tasks"></div>
-  <section><div class="row"><button id="pause">Pause this profile</button><button id="default">Make default</button></div></section>
-  <button id="revoke">Revoke all profiles</button>
-</main>
-<script src="popup.js"></script>
+  <header>
+    <img src="icons/aside-128.png" width="36" height="36" alt="">
+    <div class="identity">
+      <h1>Aside</h1>
+      <div id="status" role="status">Connecting…</div>
+    </div>
+    <button id="access" role="switch" aria-checked="false" aria-label="Agent access for this profile" hidden>
+      <span class="track"></span>
+    </button>
+  </header>
+
+  <p class="surface message" id="notice" hidden></p>
+
+  <section id="setup" aria-label="Pair this profile" hidden>
+    <ol>
+      <li id="runSetup">
+        <strong>Run <code>aside setup</code></strong>
+        <p id="setupHint"></p>
+      </li>
+      <li id="compare">
+        <strong>Compare the codes</strong>
+        <div id="code" role="group"></div>
+        <label><input type="checkbox" id="match">My terminal shows the same code</label>
+        <button id="mismatch">Codes don’t match?</button>
+        <p class="warning" id="retry" hidden>Don’t pair. Run <code>aside setup</code> again and compare the new code.</p>
+      </li>
+      <li id="confirmPair">
+        <strong>Pair this profile</strong>
+        <p id="permissions">Trusted local agents can see tab titles and URLs, read pages, organize groups, and use your signed-in accounts in foreground and background tabs. Page details may be sent to the agent provider. You can stop a page or task at any time.</p>
+        <button class="primary" id="pair" aria-describedby="permissions" disabled>Pair this Chrome profile</button>
+      </li>
+    </ol>
+  </section>
+
+  <main id="controls" hidden>
+    <section id="confirmPause" role="alertdialog" aria-labelledby="pauseTitle" aria-describedby="pauseHint" hidden>
+      <strong id="pauseTitle"></strong>
+      <p id="pauseHint">Resuming access won’t restart stopped tasks.</p>
+      <div class="actions">
+        <button id="cancelPause">Keep running</button>
+        <button id="pause">Pause</button>
+      </div>
+    </section>
+
+    <nav role="tablist" aria-label="Aside">
+      <button role="tab" id="activityTab" aria-controls="activity" aria-selected="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M3.5 9h17"/></svg>
+        Activity <span id="count" hidden></span>
+      </button>
+      <button role="tab" id="profileTab" aria-controls="profile" aria-selected="false" tabindex="-1">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8c-2 1.6-5 2.8-8 3.2v5c0 5.3 3.3 8.3 8 10.3 4.7-2 8-5 8-10.3V6c-3-.4-6-1.6-8-3.2Z"/><path d="m9 11.7 2 2.1 4.2-4.1"/></svg>
+        Profile
+      </button>
+    </nav>
+    <section id="activity" role="tabpanel" aria-labelledby="activityTab">
+      <div class="empty" id="empty">
+        <img src="activity.svg" width="100" height="75" alt="">
+        <h2 id="summary"></h2>
+        <p id="description"></p>
+      </div>
+      <div id="tasks"></div>
+    </section>
+    <section id="profile" role="tabpanel" aria-labelledby="profileTab" hidden>
+      <h2>This profile</h2>
+      <div class="surface">
+        <div class="setting">
+          <div><strong>Default profile</strong><p id="defaultHint"></p></div>
+          <button id="default">Make default</button>
+          <span id="selected" hidden>Default</span>
+        </div>
+        <div class="setting">
+          <div><strong>Agent access</strong><p id="accessHint"></p></div>
+        </div>
+      </div>
+      <h2>All profiles</h2>
+      <button id="review" class="setting surface">
+        <span><strong>Revoke all profiles</strong><small>Pair each profile again to reconnect</small></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
+      </button>
+    </section>
+  </main>
+
+  <section id="confirmation" hidden>
+    <h2>
+      <button id="back" aria-label="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button>
+      Revoke all profiles
+    </h2>
+    <ul>
+      <li>Every Chrome profile paired with this installation loses access, including offline profiles.</li>
+      <li>All running tasks end.</li>
+      <li>Run <code>aside setup</code> again for each profile.</li>
+    </ul>
+    <label><input type="checkbox" id="ack">I understand all profiles will need to pair again</label>
+    <button id="revoke" class="primary" disabled>Revoke all profiles</button>
+  </section>
+
+  <div id="feedback" role="status" hidden></div>
+  <template id="task">
+    <article class="surface">
+      <div class="task-heading">
+        <strong></strong><code></code>
+        <button>Stop task</button>
+      </div>
+      <div class="pages"></div>
+      <p hidden>No tabs attached. The task is still running.</p>
+    </article>
+  </template>
+  <template id="page">
+    <div class="page">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 13.5v-8a2 2 0 0 1 2-2h3l1.5 2h4.5a2 2 0 0 1 2 2v6M.5 13.5h15"/></svg>
+      <span></span><small></small><button>Stop</button>
+    </div>
+  </template>
 </body>
 </html>

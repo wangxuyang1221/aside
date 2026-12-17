@@ -57,6 +57,8 @@ node .agents/skills/verify-aside/verify.mjs --parity
 )
 ```
 
+设置 `ASIDE_PANEL_EVIDENCE` 为已有的临时目录后，分别运行 `--case=attached-panel-page-task-and-pause` 和 `--case=attached-two-profiles-and-revoke`，可留存真实扩展页面的深色 2× 截图。用同一环境变量运行 `--rollout` 可留存升级提示界面。
+
 每个执行的场景必须为 `ok`，进程退出码为零，日志确认回环端口已释放且 `lingering=0`。常规验证不自动包含 Playwright 对照测试、长测、代际切换及性能对照。复测性能时单独运行 `--benchmark`，避免其他浏览器测试影响采样。
 
 ## Cleanup

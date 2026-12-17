@@ -13,7 +13,7 @@ node dist/cli.js setup
 ```
 
 1. 打开 `chrome://extensions`，启用开发者模式，加载安装目录中的 `extension/`。如果已经加载过，重新加载扩展并检查新增权限。
-2. 打开 Aside 扩展面板，核对面板与终端中的六位数字。确认相同后点击 **Pair this Chrome profile**。核对码仅可使用一次，15 分钟后失效。每接入一个新 Profile，重新运行 `setup` 并核对一次。
+2. 点击 Chrome 工具栏里的月蚀图标，核对面板与终端中的六位数字。数字一致时，勾选 **My terminal shows the same code** 并点击 **Pair this Chrome profile**。数字不一致时，点击 **Codes don’t match?** 并重新运行 `setup`。核对码仅可使用一次，15 分钟后失效。每接入一个新 Profile，重新运行 `setup` 并核对一次。
 3. 在需要使用 Aside 的本机 MCP 客户端注册服务。Codex CLI 可在安装目录运行以下命令。
 
 ```sh
@@ -54,7 +54,7 @@ await browser_close({})
 
 ## Task lifecycle
 
-日用任务默认使用普通窗口和指定的 Profile。未指定时使用保存的默认值或唯一配对项。多端时可点面板的 **Make default**，也可运行 `node dist/cli.js default <profile>`。目标离线、需要选择 Profile 或没有普通窗口时会给出错误，调用方应告知用户。最小化窗口中建页可能导致窗口还原，Aside 优先选择可用的非最小化窗口，指定的目标窗已最小化时返回 `WINDOW_MINIMIZED`。
+日用任务默认使用普通窗口和指定的 Profile。未指定时使用保存的默认值或唯一配对项。多端时可在扩展面板的 **Profile** 页点击 **Make default**，也可运行 `node dist/cli.js default <profile>`。目标离线、需要选择 Profile 或没有普通窗口时会给出错误，调用方应告知用户。最小化窗口中建页可能导致窗口还原，Aside 优先选择可用的非最小化窗口，指定的目标窗已最小化时返回 `WINDOW_MINIMIZED`。
 
 | Step | Tools | Behavior |
 | --- | --- | --- |
@@ -88,7 +88,8 @@ try {
 
 - **结果页** 默认保留。仅供临时检索的日用页在创建时传 `disposition:"temporary"`，正常结束且仍有明确归属时才会关闭。可用 `aside_keep({task,op,scope:"page",member})` 提升为结果页。整组交付传 `expected` 成员清单，显式传 `includeBorrowed:true` 会留下借入页的新布局。`aside_finish` 回读交付结果和无关组员。已有组的名称、颜色以及无关成员均保留。
 - **借入页** 在任务结束或归还时保留，并按原组和相邻页尽量归位，用户手动调整后的布局和已观看页的滚动位置优先保留。默认按原窗编组，显式跨窗添加使用 `moveWindow:true`。销毁单成员源组或清空源窗须明确传 `permanent:true`。固定、分屏、折叠组等布局可能保持原位，检查 `placement` 与 `reason`。归还无法撤销实际编辑、跳转、提交或下载。
-- **共同操作与叫停。** 看页面、点击、输入、拖动标签、切窗口或长时间观看都可继续。CLI 和扩展面板可停止一页或整个任务。Chrome 原生调试提示里的“取消”可能同时解绑该扩展正在控制的多张页。已经派发的操作按回执核实。面板可用 **Stop page**、**Stop task**、**Pause this profile** 或 **Revoke all profiles**。异常失联时优先保留现场，可能留下临时页或工作组。也可运行 `node dist/cli.js revoke` 使本安装的所有配对失效，离线端重新接入时需重新配对。
+- **共同操作与叫停。** 看页面、点击、输入、拖动标签、切窗口或长时间观看都可继续。在扩展面板的 **Activity** 页点击标签旁的 **Stop** 可停止单页，点击 **Stop task** 可结束整个任务。Chrome 原生调试提示里的“取消”可能同时解绑该扩展正在控制的多张页。已经派发的操作按回执核实。异常失联时优先保留现场，可能留下临时页或工作组。
+- **暂停与撤销。** 关闭面板右上角的开关可暂停当前 Profile。若有任务正在运行，点击 **Pause** 确认后这些任务会结束，重新打开开关只允许启动新任务。在 **Profile** 页选择 **Revoke all profiles**、勾选并确认，或运行 `node dist/cli.js revoke`，会使本安装的所有配对失效，离线端重新接入时也需重新配对。
 - **浏览器限制** 会反映在目录中。占用、休眠、受限和内部页仍列出可得信息。Chrome 未提供的窗口或未配对的 Profile 无法统计。允许扩展在隐身模式运行后才能看到隐身页，可按需读取，布局需指定 `sessionKind:"incognito"`，不提供隐身页调试控制或新建。跨源框架可能出现读取缺口。Chrome 的调试提示、站点验证及权限限制仍然生效。
 - **焦点与弹窗** 需要分别核实。现有页在原位操作，新开的结果页默认在后台。需要展示时调用 `aside_show`。Playwright 的网页焦点模拟可能触发已读等副作用。`browser_click` 采用官方 Playwright 点击语义。点击或跟随快照中的链接时会复核其身份、顺序和地址。网站脚本可能自行激活弹出页，请核对返回的标签编号和目录。v3 调用可通过目录单独借入弹出页。v3 返回 `DIALOG_PENDING` 时保留原页，等待用户处理。标准调用触发的提示框可用 `browser_handle_dialog` 回应。
 - **错误处理** `BUSY` 表示另一任务持有该页，`USER_STOPPED` 表示明确叫停。`TARGET_CLOSED` 表示页已关闭。遇 `STALE_CANDIDATE` 或 `STALE_GROUP` 重新发现，遇 `STALE_REF` 重新取快照。每个操作号仅用于同一请求，参数冲突返回 `OP_CONFLICT`。出现 `OUTCOME_UNKNOWN` 时先核对现场，切勿重放。
