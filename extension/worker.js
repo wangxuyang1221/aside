@@ -1,376 +1,321 @@
-// Only the extension can grant a document or assign a Chrome tab to a session.
-const shares = new Map(),
-  tickets = new Map(),
-  leases = new Map()
-const uuid = () => crypto.randomUUID()
-const lookup = (id) => chrome.tabs.get(id).catch(() => undefined)
-const fail = (code) => {
-  throw new Error(code)
-}
-let port
-function send(m) {
-  try {
-    port?.postMessage(m)
-  } catch {}
-}
-function badge(tabId, text, title) {
-  void chrome.action.setBadgeText({ tabId, text }).catch(() => {})
-  void chrome.action.setTitle({ tabId, title }).catch(() => {})
-}
-function forget(id) {
-  shares.delete(id)
-  for (const [key, c] of tickets) if (c.share.id === id) tickets.delete(key)
-  badge(id, '', 'Share this page with Aside once')
-}
-async function documentId(tab) {
-  if (!tab || tab.incognito || tab.discarded || tab.pendingUrl || tab.status !== 'complete') return
-  const frames = await chrome.webNavigation.getAllFrames({ tabId: tab.id }).catch(() => null)
-  if (frames?.length === 1 && frames[0].url === tab.url) return frames[0].documentId
-}
-async function toggleShare(tab) {
-  const id = tab.id
-  if (shares.has(id) || leases.has(id)) return revoke(id)
-  const url = new URL(tab.url)
-  if (
-    !tab.active ||
-    !['https:', 'http:'].includes(url.protocol) ||
-    url.username ||
-    url.password ||
-    ['chromewebstore.google.com', 'chrome.google.com'].includes(url.hostname) ||
-    (await chrome.windows.get(tab.windowId)).type !== 'normal'
-  )
-    return badge(id, 'N/A', 'This page cannot be shared')
-  const doc = await documentId(tab)
-  if (!doc) return badge(id, 'N/A', 'Wait for a single-frame page to finish loading')
-  connectHost()
-  shares.set(id, { id, url: tab.url, doc, window: tab.windowId })
-  badge(id, 'ON', 'Shared for one borrow. Click to revoke.')
-}
-chrome.action.onClicked.addListener((tab) =>
-  toggleShare(tab).catch(() => badge(tab.id, '!', 'Could not share page')),
-)
+import {
+  leases,
+  tasks,
+  tickets,
+  epoch,
+  prune,
+  check,
+  lookup,
+  mine,
+  ordinary,
+  inventory,
+  read,
+  ready,
+  uuid,
+  fail,
+} from './state.js'
+import {
+  begin,
+  taskFor,
+  group,
+  acquire,
+  keep,
+  release,
+  end,
+  lose,
+  observeLayout,
+  describe,
+} from './layout.js'
+import { route, generation, recoverAttachments } from './cdp.js'
 
-async function find(sid, query = '') {
-  const tabs = []
-  for (const [key, c] of tickets) if (c.expires <= Date.now()) tickets.delete(key)
-  for (const share of shares.values()) {
-    const t = await lookup(share.id)
-    if (
-      t?.url !== share.url ||
-      t.windowId !== share.window ||
-      !t.title.toLowerCase().includes(query.toLowerCase())
-    )
-      continue
-    if ((await documentId(t)) !== share.doc || shares.get(t.id) !== share) continue
-    const candidate = uuid()
-    tickets.set(candidate, { sid, share, expires: Date.now() + 60000 })
-    tabs.push({
-      candidate,
-      title: t.title.slice(0, 120),
-      origin: new URL(t.url).origin,
-      windowId: t.windowId,
-      index: t.index,
-      active: t.active,
-      busy: leases.has(t.id),
-    })
-  }
-  return { tabs: tabs.sort((a, b) => a.windowId - b.windowId || a.index - b.index) }
-}
-function check(x) {
-  if (x.done || leases.get(x.id) !== x || shares.get(x.id) !== x.share) fail('STALE')
-}
-function mine(sid, page) {
-  const x = [...leases.values()].find((x) => x.sid === sid && x.page === page)
-  if (!x) fail('STALE')
-  check(x)
-  return x
-}
-async function current(x) {
-  const t = await lookup(x.id)
-  if (t?.url !== x.share.url || t.windowId !== x.share.window || (await documentId(t)) !== x.share.doc)
-    fail('STALE')
-  if (t.active) fail('USER_ACTIVE')
-  check(x)
-  return t
-}
-let layout = Promise.resolve()
-function serialize(fn) {
-  const work = layout.then(fn)
-  layout = work.catch(() => {})
-  return work
-}
-async function claim(sid, candidate) {
-  const c = tickets.get(candidate)
-  if (!c || c.sid !== sid || c.expires <= Date.now()) fail('STALE')
-  tickets.delete(candidate)
-  const { share } = c
-  if (shares.get(share.id) !== share) fail('STALE')
-  if (leases.has(share.id)) fail('BUSY')
-  const x = { share, id: share.id, sid, page: uuid(), root: uuid() }
-  leases.set(x.id, x)
-  try {
-    await serialize(async () => {
-      const row = await chrome.tabs.query({ windowId: share.window })
-      const t = await current(x)
-      x.originalGroup = t.groupId
-      if (t.pinned || t.groupId !== -1) return
-      x.before = { index: t.index, left: row[t.index - 1]?.id, right: row[t.index + 1]?.id }
-      const other = [...leases.values()].find(
-        (y) => !y.done && y.sid === sid && y.share.window === share.window && y.group !== undefined,
-      )
-      const options = other ? { groupId: other.group } : { createProperties: { windowId: share.window } }
-      x.group = await chrome.tabs.group({ tabIds: [t.id], ...options })
-      if (!other) await chrome.tabGroups.update(x.group, { title: 'Aside · ' + sid.slice(0, 6) })
-      if ((await current(x)).groupId !== x.group) fail('STALE')
-    })
-    check(x)
-    x.ready = true
-    return { page: x.page, grouped: x.group !== undefined }
-  } catch (e) {
-    // The user may still be switching away from the page they just shared.
-    if (e.message === 'USER_ACTIVE' && x.group === undefined && !x.done) leases.delete(x.id)
-    else await release(x)
-    throw e
-  }
-}
+let port,
+  profile,
+  invite,
+  connected = false,
+  paused = false,
+  retry = 0,
+  pendingRevoke = false
+const cleanError = (e) => (/^[A-Z_]+$/.test(e?.message) ? e.message : 'BRIDGE_ERROR')
 
-async function restore(x) {
-  if (x.group === undefined) return 'in-place'
-  const t = await lookup(x.id)
-  if (t?.groupId !== x.group || t.windowId !== x.share.window || t.pinned) return 'handed-back'
-  await chrome.tabs.ungroup(x.id)
-  if (x.touched || t.active) return 'handed-back'
-  const row = await chrome.tabs.query({ windowId: t.windowId })
-  const page = row.find((v) => v.id === t.id)
-  if (!page || page.active || page.groupId !== -1 || page.pinned) return 'handed-back'
-  const remaining = row.filter((v) => v.id !== x.id)
-  const right = remaining.findIndex((v) => v.id === x.before.right)
-  const left = remaining.findIndex((v) => v.id === x.before.left)
-  const index = right >= 0 ? right : left >= 0 ? left + 1 : Math.min(x.before.index, remaining.length)
-  if (page.index !== index) await chrome.tabs.move(x.id, { index })
-  const after = await lookup(x.id)
-  return after?.groupId === -1 && after.index === index ? 'restored' : 'partial'
-}
-const debug = (x, method, params = {}) => chrome.debugger.sendCommand({ tabId: x.id }, method, params)
-async function detach(x) {
-  await x.attaching?.catch(() => {})
-  if (!x.attached) return
-  if (!x.touched && x.scroll) {
-    const t = await lookup(x.id)
-    if (!t?.active && (await documentId(t)) === x.share.doc && !x.touched) {
-      await debug(x, 'Runtime.callFunctionOn', {
-        executionContextId: x.world,
-        functionDeclaration:
-          'function(left,top){ if(scrollX!==left||scrollY!==top)scrollTo({left,top,behavior:"instant"}) }',
-        arguments: x.scroll.map((value) => ({ value })),
-      }).catch(() => {
-        x.partial = true
-      })
-    }
-  }
-  x.attached = false
-  await debug(x, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {})
-  await chrome.debugger.detach({ tabId: x.id }).catch(() => {
-    x.partial = true
-  })
-}
-function release(x) {
-  if (x.done) return x.done
-  forget(x.id)
-  send({ sid: x.sid, event: 'lost', page: x.page })
-  x.done = (async () => {
-    await detach(x)
-    const disposition = await serialize(() => restore(x)).catch(() => 'partial')
-    leases.delete(x.id)
-    return { page: x.page, disposition: x.partial ? 'partial' : disposition }
-  })()
-  return x.done
-}
-function revoke(id) {
-  const x = leases.get(id)
-  if (x) {
-    x.touched = true
-    return release(x)
-  }
-  if (shares.has(id)) forget(id)
+function send(connection, m) {
+  if (connection !== port) return
+  const json = JSON.stringify(m)
+  if (json.length < 64000) return connection.postMessage(m)
+  const chunkId = uuid()
+  for (let i = 0; i < json.length; i += 64000)
+    connection.postMessage({ chunkId, i, part: json.slice(i, i + 64000), last: i + 64000 >= json.length })
 }
 function drop(sid) {
-  for (const [key, c] of tickets) if (c.sid === sid) tickets.delete(key)
-  for (const x of leases.values()) if (x.sid === sid) void release(x)
+  for (const [key, c] of tickets) if (!sid || c.sid === sid) tickets.delete(key)
+  for (const x of leases.values()) if (x.reading && (!sid || x.task.sid === sid)) x.task.stopping = true
+  for (const task of tasks.values()) if (!sid || task.sid === sid) void end(task, true)
 }
-chrome.tabs.onActivated.addListener(({ tabId }) => {
-  if (leases.has(tabId)) revoke(tabId)
-})
-chrome.tabs.onRemoved.addListener((id) => revoke(id))
-chrome.tabs.onDetached.addListener((id) => revoke(id))
-chrome.tabs.onMoved.addListener((id) => {
-  const x = leases.get(id)
-  if (x?.ready && !x.done) revoke(id)
-})
-chrome.tabs.onReplaced.addListener((_, old) => revoke(old))
-chrome.tabs.onUpdated.addListener((id, change) => {
-  const x = leases.get(id)
-  if (!x || x.done) return
-  if (
-    change.pinned !== undefined ||
-    (x.ready && change.groupId !== undefined && change.groupId !== (x.group ?? x.originalGroup))
-  )
-    revoke(id)
-})
-for (const event of [
-  chrome.webNavigation.onBeforeNavigate,
-  chrome.webNavigation.onCommitted,
-  chrome.webNavigation.onHistoryStateUpdated,
-  chrome.webNavigation.onReferenceFragmentUpdated,
-]) {
-  event.addListener(({ tabId }) => revoke(tabId))
-}
-chrome.debugger.onDetach.addListener(({ tabId }) => {
-  const x = leases.get(tabId)
-  if (x?.attached) {
-    x.attached = false
-    revoke(tabId)
-  }
-})
-
-function event(x, body) {
-  send({ sid: x.sid, page: x.page, event: 'cdp', body })
-}
-chrome.debugger.onEvent.addListener((source, method, params) => {
-  const x = leases.get(source.tabId)
-  if (!x?.attached || x.done || source.sessionId) return
-  if (method === 'Page.frameAttached') return void revoke(x.id)
-  event(x, { method, params, sessionId: x.root })
-})
-async function attach(x) {
-  await current(x)
-  await chrome.debugger.attach({ tabId: x.id }, '1.3')
-  x.attached = true
-  await current(x)
-  const { targetInfo } = await debug(x, 'Target.getTargetInfo')
-  if (targetInfo.type !== 'page' || !targetInfo.browserContextId || targetInfo.url !== x.share.url)
-    fail('TARGET_MISMATCH')
-  const { frameTree } = await debug(x, 'Page.getFrameTree')
-  const { executionContextId } = await debug(x, 'Page.createIsolatedWorld', { frameId: frameTree.frame.id })
-  x.world = executionContextId
-  const { result } = await debug(x, 'Runtime.evaluate', {
-    contextId: x.world,
-    expression: '[scrollX,scrollY]',
-    returnByValue: true,
-  })
-  x.scroll = result.value
-  await current(x)
-  event(x, {
-    method: 'Target.attachedToTarget',
-    params: {
-      sessionId: x.root,
-      targetInfo: { ...targetInfo, tabId: x.id, attached: true },
-      waitingForDebugger: false,
-    },
-  })
+async function inspect(x) {
+  const location = await ready(x)
+  return { location, generation: generation(x), popups: [...x.popups] }
 }
 
-const allowed = new Set(
-  (
-    'Page.enable Page.getFrameTree Page.setLifecycleEventsEnabled Page.addScriptToEvaluateOnNewDocument Page.createIsolatedWorld Page.getLayoutMetrics ' +
-    'Runtime.enable Runtime.evaluate Runtime.callFunctionOn Runtime.releaseObject Runtime.releaseObjectGroup Runtime.getProperties Runtime.runIfWaitingForDebugger ' +
-    'Inspector.enable Log.enable Network.enable Emulation.setFocusEmulationEnabled DOM.describeNode DOM.resolveNode DOM.getContentQuads DOM.getBoxModel DOM.scrollIntoViewIfNeeded ' +
-    'Input.dispatchKeyEvent Input.insertText Input.dispatchMouseEvent Input.dispatchTouchEvent Page.setInterceptFileChooserDialog'
-  ).split(' '),
-)
-async function command(x, { method, params, sessionId }) {
-  check(x)
-  if (!sessionId) {
-    if (method === 'Browser.getVersion')
-      return {
-        product: navigator.userAgent.match(/Chrome\/[0-9.]+/)[0],
-        protocolVersion: '1.3',
-        userAgent: navigator.userAgent,
+async function execute(sid, op, a, respond) {
+  switch (op) {
+    case 'find':
+      return inventory(sid)
+    case 'read':
+      return read(sid, a.candidate)
+    case 'begin':
+      return begin(sid, a, respond, badge)
+    case 'check':
+      return inspect(mine(sid, a.page))
+    case 'action': {
+      const x = mine(sid, a.page)
+      const before = await inspect(x)
+      if (x.task.sealed || x.action || x.uncertain) fail('DENIED')
+      if (a.generation !== before.generation || a.documentId !== before.location.documentId)
+        fail('STALE_REF')
+      if (a.url && !ordinary(a.url)) fail('DENIED')
+      x.action = { key: a.key, op: a.op, generation: before.generation }
+      x.popups.clear()
+      if (a.url) {
+        try {
+          await chrome.tabs.update(x.id, { url: a.url })
+        } catch {
+          x.action = undefined
+          x.uncertain = true
+          fail(x.dialog ? 'DIALOG_PENDING' : 'OUTCOME_UNKNOWN')
+        }
       }
-    if (method === 'Target.getTargetInfo') return {}
-    if (method !== 'Target.setAutoAttach' || x.attaching) fail('DENIED')
-    x.attaching = attach(x)
-    await x.attaching
-    return {}
-  }
-  if (!x.attached || sessionId !== x.root) fail('STALE')
-  // The bridge exposes one root page and cannot activate or create other targets.
-  if (method === 'Page.bringToFront' || method === 'Target.setAutoAttach') return {}
-  if (!allowed.has(method)) fail('DENIED')
-  return debug(x, method, params)
-}
-async function dispatch(m) {
-  const { op, sid, id, page, body, args } = m
-  if (op === 'drop') return drop(sid)
-  if (op === 'cdp') {
-    try {
-      const x = mine(sid, page)
-      const result = await command(x, body)
-      check(x)
-      event(x, { id: body.id, sessionId: body.sessionId, result: result ?? {} })
-    } catch {
-      send({
-        sid,
-        event: 'cdp',
-        page,
-        body: { id: body.id, sessionId: body.sessionId, error: { message: 'Command failed' } },
-      })
+      return before
     }
-    return
+    case 'complete': {
+      const x = mine(sid, a.page)
+      if (x.action?.key !== a.key || x.action.op !== a.op || x.task.id !== a.task) fail('STALE')
+      x.action = undefined
+      if (a.uncertain) x.uncertain = true
+      const result = await inspect(x)
+      for (const id of result.popups) {
+        if ((await lookup(id))?.active) {
+          // Site scripts can activate their own popup before Chrome notifies us.
+          // Leave both tabs alone once that happens.
+          x.touched = x.uncertain = true
+          return { ...result, activePopup: id }
+        }
+      }
+      return result
+    }
   }
-  try {
-    let value
-    if (op === 'find') value = await find(sid, args.query)
-    else if (op === 'finish') {
-      drop(sid)
-      value = true
-    } else if (op === 'claim') value = await claim(sid, args.candidate)
-    else if (op === 'release') value = await release(mine(sid, args.page))
-    else if (op === 'check') {
-      await current(mine(sid, args.page))
-      value = true
-    } else fail('DENIED')
-    send({ sid, id, value })
-  } catch (e) {
-    send({
-      sid,
-      id,
-      error: ['STALE', 'BUSY', 'USER_ACTIVE', 'DENIED'].includes(e.message) ? e.message : 'BRIDGE_ERROR',
-    })
+  const task = taskFor(sid, a.task)
+  if (task.sealed && !['finish', 'release', 'abort', 'status'].includes(op)) fail('SEALED')
+  switch (op) {
+    case 'status':
+      return { members: [...task.members.values()].map(describe), sealed: !!task.sealed }
+    case 'open':
+    case 'claim':
+      return acquire(task, a, op)
+    case 'group':
+      return group(task, a)
+    case 'keep':
+      return keep(task, a)
+    case 'finish':
+      return end(task, false)
+    case 'release':
+    case 'abort': {
+      const x = task.members.get(a.member)
+      check(x)
+      return release(x, op === 'abort' && x.source !== 'borrowed')
+    }
+    default:
+      fail('DENIED')
   }
 }
 
-function connectHost() {
-  if (port) return
+// Receipts survive worker replacement, never authorize a new action or store page contents.
+function receiptKey(a) {
+  return 'op/' + a.task + '/' + a.op
+}
+async function receipt(a) {
+  const key = receiptKey(a)
+  return (await chrome.storage.session.get(key))[key]
+}
+async function record(a, state, extra = {}) {
+  const key = receiptKey(a)
+  await chrome.storage.session.set({ [key]: { state, epoch, time: Date.now(), ...extra } })
+}
+async function dispatch(m, connection) {
+  const { sid, id, op, args: a } = m
+  const respond = (value) => send(connection, value)
+  if (op === 'drop') return drop(sid)
+  if (!connected || paused || pendingRevoke) return respond({ sid, id, error: 'PAUSED' })
+  if (op === 'cdp') return route(m, respond)
+  const mutation = a.op && !['receipt', 'complete'].includes(op)
+  let dispatched = false
+  try {
+    if (op === 'receipt') {
+      const value = await receipt(a)
+      if (!value) fail('OUTCOME_UNKNOWN')
+      return respond({ sid, id, value })
+    }
+    if (mutation || op === 'complete') {
+      taskFor(sid, a.task)
+      const previous = await receipt(a)
+      if (op === 'complete') {
+        if (previous?.operation !== 'action' || previous.state !== 'dispatching') fail('STALE')
+      } else {
+        if (previous) fail('OUTCOME_UNKNOWN')
+        await record(a, 'dispatching', { operation: op })
+      }
+      dispatched = true
+    }
+    if (port !== connection || !connected || paused || pendingRevoke) fail('STALE')
+    const value = await execute(sid, op, a, respond)
+    if (port !== connection || !connected || paused || pendingRevoke) fail('STALE')
+    if ((mutation && op !== 'action') || op === 'complete')
+      await record(a, a.uncertain ? 'unknown' : 'observed', {
+        tabId: value.tabId,
+        source: value.source,
+        disposition: value.disposition,
+      })
+    respond({ sid, id, value })
+  } catch (e) {
+    const error = cleanError(e)
+    if (dispatched && port === connection && connected && !pendingRevoke)
+      await record(a, error, { tabId: e.retained?.tabId, disposition: e.retained?.disposition }).catch(
+        () => {},
+      )
+    respond({ sid, id, error, retained: e.retained })
+  }
+}
+
+function badge() {
+  const text = paused ? 'II' : connected ? (leases.size ? String(leases.size) : '') : invite ? '?' : '!'
+  void chrome.action.setBadgeText({ text })
+}
+async function control(m) {
+  if (m.control === 'invite' || m.control === 'revoked') {
+    drop()
+    invite = m.code
+    connected = false
+    pendingRevoke = false
+    await chrome.storage.local.remove(['grant', 'pendingRevoke'])
+    const keys = Object.keys(await chrome.storage.session.get(null))
+    await chrome.storage.session.remove(keys.filter((key) => key.startsWith('op/')))
+  }
+  if (m.control === 'ready') {
+    await chrome.storage.local.set({ grant: m.grant })
+    connected = true
+    invite = undefined
+    retry = 0
+    if (pendingRevoke) port?.postMessage({ control: 'revoke' })
+  }
+  badge()
+}
+
+function connect() {
+  if (port || !profile) return
   const connection = (port = chrome.runtime.connectNative('dev.aside.bridge'))
   let chunk
+  function offline() {
+    if (port !== connection) return
+    port = undefined
+    connected = false
+    invite = undefined
+    drop()
+    badge()
+    setTimeout(connect, Math.min(15000, 500 * 2 ** retry++))
+  }
+  connection.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError
+    offline()
+  })
   connection.onMessage.addListener((m) => {
+    if (port !== connection) return
     if (m.chunkId) {
-      if (!chunk) chunk = { id: m.chunkId, data: '' }
-      if (chunk.id !== m.chunkId || m.i !== chunk.data.length || m.i + m.part.length > 16 * 1024 * 1024) {
+      chunk ??= { id: m.chunkId, data: '' }
+      if (
+        m.chunkId !== chunk.id ||
+        m.i !== chunk.data.length ||
+        chunk.data.length + m.part.length > 16 * 1024 * 1024
+      ) {
         connection.disconnect()
-        offline()
-        return
+        return offline()
       }
       chunk.data += m.part
       if (!m.last) return
       m = JSON.parse(chunk.data)
       chunk = undefined
     }
-    void dispatch(m)
+    if (m.control) void control(m)
+    else
+      void dispatch(m, connection).finally(() => {
+        if (m.op !== 'cdp') badge()
+      })
   })
-  function offline() {
-    if (connection !== port) return
-    port = undefined
-    for (const id of shares.keys()) {
-      revoke(id)
-      badge(id, '!', 'Native host offline. Check setup and share again.')
-    }
-  }
-  connection.onDisconnect.addListener(() => {
-    void chrome.runtime.lastError
-    offline()
+  void chrome.storage.local.get('grant').then(({ grant }) => {
+    if (port === connection) connection.postMessage({ control: 'hello', version: 2, profile, grant })
   })
 }
-chrome.runtime.onInstalled.addListener(connectHost)
-chrome.runtime.onStartup.addListener(connectHost)
+
+async function panel(m) {
+  if (m.action === 'pair' && invite && invite === m.code)
+    port?.postMessage({ control: 'pair', code: invite })
+  if (m.action === 'default' && connected) port.postMessage({ control: 'default' })
+  if (m.action === 'stopPage') lose(m.id)
+  if (m.action === 'stopTask' && tasks.has(m.id)) await end(tasks.get(m.id), true)
+  if (m.action === 'pause' || m.action === 'resume') {
+    paused = m.action === 'pause'
+    if (paused) {
+      drop()
+      port?.postMessage({ control: 'pause' })
+    }
+    await chrome.storage.local.set({ paused })
+  }
+  if (m.action === 'revoke') {
+    pendingRevoke = true
+    drop()
+    await chrome.storage.local.set({ pendingRevoke: true })
+    port?.postMessage({ control: 'revoke' })
+  }
+  badge()
+  return {
+    profile,
+    connected,
+    paused,
+    invite,
+    pendingRevoke,
+    tasks: [...tasks.values()].map((t) => ({
+      id: t.id,
+      name: t.name || 'Untitled task',
+      source: t.sid.slice(0, 6),
+      pages: [...t.members.values()].map((x) => ({ id: x.id, mode: x.page ? 'Control' : 'Layout' })),
+    })),
+  }
+}
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  if (sender.url !== chrome.runtime.getURL('popup.html')) return
+  void panel(m).then(reply)
+  return true
+})
+observeLayout()
+chrome.runtime.onStartup.addListener(connect)
+chrome.runtime.onInstalled.addListener(connect)
+chrome.alarms.onAlarm.addListener(async ({ name }) => {
+  if (name !== 'housekeeping') return
+  connect()
+  prune()
+  for (const t of tasks.values()) if (Date.now() - t.active > 15 * 60 * 1000) void end(t, true)
+  const data = await chrome.storage.session.get(null)
+  const expired = Object.keys(data).filter(
+    (k) => k.startsWith('op/') && !tasks.has(k.split('/')[1]) && Date.now() - data[k].time > 900000,
+  )
+  if (expired.length) await chrome.storage.session.remove(expired)
+})
+async function start() {
+  await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
+  await recoverAttachments()
+  const saved = await chrome.storage.local.get(['profile', 'paused', 'pendingRevoke'])
+  profile = saved.profile || uuid().replaceAll('-', '')
+  paused = !!saved.paused
+  pendingRevoke = !!saved.pendingRevoke
+  if (!saved.profile) await chrome.storage.local.set({ profile })
+  await chrome.alarms.create('housekeeping', { periodInMinutes: 1 })
+  connect()
+}
+void start()

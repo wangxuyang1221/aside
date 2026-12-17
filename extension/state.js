@@ -1,0 +1,237 @@
+// Only this worker can reserve a real tab. Chrome IDs never leave their profile.
+export const leases = new Map()
+export const tasks = new Map()
+export const tickets = new Map()
+export const creating = new Set()
+export const uuid = () => crypto.randomUUID()
+export const lookup = (id) => chrome.tabs.get(id).catch(() => undefined)
+export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+export const fail = (code) => {
+  throw new Error(code)
+}
+export const epoch = uuid()
+export const versions = new Map()
+export let changes = 0
+export function changed(id) {
+  ++changes
+  if (id !== undefined) versions.set(id, changes)
+}
+export function check(x) {
+  if (!x || x.done || x.task.stopping || leases.get(x.id) !== x) fail('STALE')
+}
+export function mine(sid, page) {
+  const x = [...leases.values()].find((x) => x.task.sid === sid && page && x.page === page)
+  check(x)
+  x.task.active = Date.now()
+  return x
+}
+export function ordinary(url) {
+  if (!URL.canParse(url)) return false
+  const u = new URL(url)
+  return ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password
+}
+export function displayUrl(url) {
+  if (!url || !URL.canParse(url)) return url
+  const u = new URL(url)
+  if (!u.username && !u.password) return url
+  u.username = u.password = ''
+  return u.href
+}
+export function split(t) {
+  return t.splitViewId !== undefined && t.splitViewId !== -1
+}
+export async function documentFor(id) {
+  return chrome.webNavigation.getFrame({ tabId: id, frameId: 0 }).catch(() => null)
+}
+export async function current(x) {
+  check(x)
+  const t = await lookup(x.id)
+  if (!t || t.windowId !== x.window || t.incognito !== x.task.private) fail('STALE')
+  if (t.active || split(t)) {
+    const w = await chrome.windows.get(t.windowId)
+    if (
+      w.focused &&
+      (t.active ||
+        (await chrome.tabs.query({ windowId: t.windowId, active: true }))[0]?.splitViewId === t.splitViewId)
+    )
+      fail('USER_ACTIVE')
+  }
+  check(x)
+  return t
+}
+export async function ready(x) {
+  const until = Date.now() + 12000
+  do {
+    if (x.dialog) fail('DIALOG_PENDING')
+    const t = await current(x)
+    if (t.discarded || t.frozen) fail('TAB_SUSPENDED')
+    if ((!t.pendingUrl && t.status === 'complete') || x.dialog) {
+      if (x.dialog) fail('DIALOG_PENDING')
+      if (!ordinary(t.url)) fail('RESTRICTED_TARGET')
+      const frame = await documentFor(t.id)
+      if (
+        frame?.documentId &&
+        frame.url === t.url &&
+        (!frame.documentLifecycle || frame.documentLifecycle === 'active')
+      ) {
+        check(x)
+        return {
+          url: t.url,
+          title: t.title,
+          documentId: frame.documentId,
+          tabId: t.id,
+          windowId: t.windowId,
+          groupId: t.groupId,
+          version: versions.get(t.id) || 0,
+        }
+      }
+    }
+    await delay(60)
+  } while (Date.now() < until)
+  fail('NOT_READY')
+}
+export function candidate(sid, key) {
+  const c = tickets.get(key)
+  if (!c || c.sid !== sid || c.expires < Date.now() || versions.get(c.id) !== c.version) fail('STALE')
+  return c
+}
+export async function verifyCandidate(c) {
+  const t = await lookup(c.id)
+  if (
+    !t ||
+    t.windowId !== c.window ||
+    t.url !== c.url ||
+    t.incognito !== c.private ||
+    versions.get(c.id) !== c.version
+  )
+    fail('STALE')
+  return t
+}
+export function prune() {
+  for (const [key, c] of tickets) if (c.expires < Date.now()) tickets.delete(key)
+}
+export async function inventory(sid) {
+  prune()
+  let windows, groups, tabs, unstable
+  const windowTypes = ['normal', 'popup', 'panel', 'app', 'devtools']
+  for (let i = 0; i < 2; i++) {
+    const before = changes
+    ;[windows, groups, tabs] = await Promise.all([
+      chrome.windows.getAll({ windowTypes }),
+      chrome.tabGroups.query({}),
+      chrome.tabs.query({}),
+    ])
+    unstable =
+      before !== changes ||
+      tabs.some(
+        (t) =>
+          !windows.some((w) => w.id === t.windowId) ||
+          (t.groupId !== -1 && !groups.some((g) => g.id === t.groupId)),
+      )
+    if (!unstable) break
+  }
+  const rows = tabs.map((t) => {
+    const id = t.id
+    const x = leases.get(id)
+    const w = windows.find((w) => w.id === t.windowId)
+    const key = id >= 0 ? uuid() : undefined
+    if (key)
+      tickets.set(key, {
+        sid,
+        id,
+        window: t.windowId,
+        private: t.incognito,
+        url: t.url,
+        version: versions.get(id),
+        expires: Date.now() + 120000,
+      })
+    const active =
+      w?.focused &&
+      (t.active ||
+        (split(t) &&
+          tabs.some((v) => v.windowId === t.windowId && v.active && t.splitViewId === v.splitViewId)))
+    const reason = x
+      ? 'BUSY'
+      : !key || !ordinary(t.url)
+        ? 'RESTRICTED_TARGET'
+        : t.discarded || t.frozen
+          ? 'TAB_SUSPENDED'
+          : t.status !== 'complete'
+            ? 'NOT_READY'
+            : t.incognito
+              ? 'PRIVATE_READ_ONLY'
+              : active
+                ? 'USER_ACTIVE'
+                : undefined
+    return {
+      tabId: id,
+      windowId: t.windowId,
+      index: t.index,
+      title: t.title,
+      url: displayUrl(t.url),
+      pendingUrl: displayUrl(t.pendingUrl),
+      groupId: t.groupId,
+      openerTabId: t.openerTabId,
+      pinned: t.pinned,
+      active: t.active,
+      incognito: t.incognito,
+      splitViewId: t.splitViewId,
+      status: t.status,
+      discarded: t.discarded,
+      frozen: t.frozen,
+      focused: w?.focused,
+      windowState: w?.state,
+      busy: !!x,
+      owner: x && {
+        name: x.task.name,
+        ownConnection: x.task.sid === sid,
+        access: x.page ? 'control' : 'layout',
+      },
+      candidate: key,
+      read:
+        !reason || reason === 'USER_ACTIVE' || reason === 'PRIVATE_READ_ONLY' ? 'on-demand' : 'unavailable',
+      control: !reason ? 'on-demand' : 'unavailable',
+      reason,
+    }
+  })
+  return {
+    rows,
+    groups,
+    windows: windows.map(({ id, type, state, focused, incognito }) => ({
+      id,
+      type,
+      state,
+      focused,
+      incognito,
+    })),
+    unstable,
+    incognito: await chrome.extension.isAllowedIncognitoAccess(),
+    epoch,
+  }
+}
+export async function read(sid, key) {
+  const c = candidate(sid, key)
+  if (leases.has(c.id) || creating.size) fail('BUSY')
+  const x = { id: c.id, task: { sid }, reading: true }
+  leases.set(c.id, x)
+  try {
+    const t = await verifyCandidate(c)
+    if (!ordinary(t.url) || t.discarded || t.frozen) fail('RESTRICTED_TARGET')
+    const frame = await documentFor(t.id)
+    if (!frame?.documentId || frame.url !== t.url) fail('STALE')
+    check(x)
+    const [result] = await chrome.scripting
+      .executeScript({
+        target: { tabId: t.id, documentIds: [frame.documentId] },
+        world: 'ISOLATED',
+        func: () => document.body?.innerText || '',
+      })
+      .catch(() => [])
+    if (!result || result.documentId !== frame.documentId) fail('RESTRICTED_TARGET')
+    await verifyCandidate(c)
+    check(x)
+    return { text: result.result, documentId: frame.documentId, gaps: ['SUBFRAMES_NOT_INCLUDED'] }
+  } finally {
+    if (leases.get(c.id) === x) leases.delete(c.id)
+  }
+}

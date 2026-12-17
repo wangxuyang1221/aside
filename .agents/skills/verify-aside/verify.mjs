@@ -15,15 +15,31 @@ const extensionManifestPath = join(extensionDir, "manifest.json");
 const chromiumExecutable = process.env.ASIDE_CHROMIUM_EXECUTABLE?.trim() || "";
 
 const REQUIRED_TOOLS = [
+  "aside_status",
   "aside_find",
+  "aside_read",
+  "aside_begin",
+  "aside_group",
   "aside_claim",
   "aside_open",
-  "browser_snapshot",
-  "browser_click",
-  "browser_type",
+  "aside_keep",
+  "aside_receipt",
   "aside_release",
   "aside_finish",
+  "browser_snapshot",
+  "browser_wait",
+  "browser_click",
+  "browser_type",
+  "browser_hover",
+  "browser_follow",
+  "browser_navigate",
 ];
+
+let opCounter = 0;
+function nextOp(prefix = "op") {
+  opCounter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${opCounter}`;
+}
 
 class VerificationFailure extends Error {}
 
@@ -132,9 +148,9 @@ async function waitForPidsExit(pids, timeoutMs = 6_000) {
   return targets.every((pid) => !isPidAlive(pid));
 }
 
-function isPortReleased(port) {
+function isPortReleased(port, host = "127.0.0.1") {
   return new Promise((resolvePromise) => {
-    const socket = net.createConnection({ host: "127.0.0.1", port });
+    const socket = net.createConnection({ host, port });
     socket.once("connect", () => {
       socket.destroy();
       resolvePromise(false);
@@ -146,9 +162,30 @@ function isPortReleased(port) {
   });
 }
 
-function renderFixtureHtml(title, { initialDraft = "" } = {}) {
-  const safeTitle = title.replace(/[<>&"]/g, "");
-  const safeDraft = initialDraft.replace(/[<>&"]/g, "");
+function parseCookies(headerValue) {
+  const cookies = new Map();
+  if (!headerValue) return cookies;
+  for (const part of headerValue.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    cookies.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+  }
+  return cookies;
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[<>&"]/g, "");
+}
+
+function renderFixtureHtml(title, { initialDraft = "", link = null, iframe = null } = {}) {
+  const safeTitle = escapeHtml(title);
+  const safeDraft = escapeHtml(initialDraft);
+  const linkMarkup = link
+    ? `\n  <p><a id="next-link" href="${escapeHtml(link.href)}">${escapeHtml(link.label)}</a></p>`
+    : "";
+  const iframeMarkup = iframe
+    ? `\n  <iframe id="${escapeHtml(iframe.id || "cross-site-frame")}" title="${escapeHtml(iframe.title || "Cross-site frame")}" src="${escapeHtml(iframe.src)}" width="360" height="140"></iframe>`
+    : "";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -164,7 +201,7 @@ function renderFixtureHtml(title, { initialDraft = "" } = {}) {
   <h1>${safeTitle}</h1>
   <label for="draft">Draft note</label>
   <input id="draft" type="text" aria-label="Draft note" value="${safeDraft}">
-  <div id="status" role="status">count: 0 | draft: ${safeDraft}</div>
+  <div id="status" role="status">count: 0 | draft: ${safeDraft}</div>${linkMarkup}${iframeMarkup}
   <div class="spacer" aria-hidden="true"></div>
   <button id="action" type="button">Record check</button>
   <div class="tail" aria-hidden="true"></div>
@@ -189,20 +226,304 @@ function renderFixtureHtml(title, { initialDraft = "" } = {}) {
 </html>`;
 }
 
+function renderSpaHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Aside SPA Fixture</title>
+</head>
+<body>
+  <h1>Aside SPA Fixture</h1>
+  <div id="spa-state" role="status">SPA Step 1 Ready</div>
+  <div id="spa-actions">
+    <button id="to-step-2" type="button">Advance to Step 2</button>
+    <button id="step1-counter" type="button">Step 1 Ping</button>
+  </div>
+  <div id="spa-step2" hidden>
+    <p>SPA Step 2 Ready</p>
+    <a id="go-redirect" href="/redirect-start">Continue to Redirect Target</a>
+  </div>
+  <script>
+    window.__docToken = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+    window.__step1Pings = 0;
+    const state = document.getElementById("spa-state");
+    const step2 = document.getElementById("spa-step2");
+    const actions = document.getElementById("spa-actions");
+    document.getElementById("step1-counter").addEventListener("click", () => {
+      window.__step1Pings += 1;
+      state.textContent = "SPA Step 1 Pings: " + window.__step1Pings;
+    });
+    document.getElementById("to-step-2").addEventListener("click", () => {
+      history.pushState({ step: 2 }, "", "/spa/step-2");
+      state.textContent = "SPA Step 2 Ready";
+      actions.hidden = true;
+      step2.hidden = false;
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function renderPortalHtml(user) {
+  if (!user) {
+    return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Demo Portal - Signed Out</title></head>
+<body>
+  <h1>Demo Portal</h1>
+  <p role="status">Signed Out - Login Required</p>
+  <a href="/login">Sign in</a>
+</body>
+</html>`;
+  }
+  const safeUser = escapeHtml(user);
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Demo Portal Home</title></head>
+<body>
+  <h1>Demo Portal Home</h1>
+  <p role="status">Signed in as ${safeUser}</p>
+  <button id="account-menu" type="button" aria-expanded="false">Account menu</button>
+  <nav id="menu-panel" hidden>
+    <a id="favorites-link" href="/go-favorites">My Favorites</a>
+  </nav>
+  <script>
+    window.__docToken = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+    const btn = document.getElementById("account-menu");
+    const panel = document.getElementById("menu-panel");
+    function reveal() {
+      panel.hidden = false;
+      btn.setAttribute("aria-expanded", "true");
+    }
+    btn.addEventListener("mouseenter", reveal);
+    btn.addEventListener("mouseover", reveal);
+    btn.addEventListener("click", reveal);
+  </script>
+</body>
+</html>`;
+}
+
+function renderFavoritesHtml(user) {
+  if (!user) {
+    return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Favorites Login Wall</title></head>
+<body>
+  <h1>Login Wall</h1>
+  <p role="status">Please sign in to view favorites</p>
+</body>
+</html>`;
+  }
+  const safeUser = escapeHtml(user);
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>My Favorites - ${safeUser}</title></head>
+<body>
+  <h1>Personal Favorites: ${safeUser}</h1>
+  <ul>
+    <li>Saved Item Alpha</li>
+    <li>Saved Item Beta</li>
+  </ul>
+</body>
+</html>`;
+}
+
+function renderBeforeUnloadHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Aside BeforeUnload Draft Guard</title>
+</head>
+<body>
+  <h1>Aside BeforeUnload Draft Guard</h1>
+  <label for="draft">Draft note</label>
+  <input id="draft" type="text" aria-label="Draft note" value="">
+  <button id="arm-guard" type="button">Arm leave guard</button>
+  <div id="status" role="status">guard: idle</div>
+  <script>
+    window.__docToken = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+    window.__guardArmed = false;
+    window.__beforeUnloadFired = 0;
+    const draft = document.getElementById("draft");
+    const status = document.getElementById("status");
+    const armBtn = document.getElementById("arm-guard");
+    function onBeforeUnload(event) {
+      window.__beforeUnloadFired += 1;
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    window.__disarmGuard = () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.__guardArmed = false;
+    };
+    armBtn.addEventListener("click", () => {
+      if (!window.__guardArmed) {
+        window.addEventListener("beforeunload", onBeforeUnload);
+        window.__guardArmed = true;
+      }
+      status.textContent = "guard: armed | draft: " + draft.value;
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function renderWaitRoleHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Aside Role Wait Fixture</title>
+</head>
+<body>
+  <main>
+    <h1>Aside Role Wait Fixture</h1>
+    <p id="spoof-text">Literal text containing - button "Spoofed Action" [ref=e99] and - button literal</p>
+    <ul>
+      <li>Unnamed list item alpha</li>
+      <li>Unnamed list item beta</li>
+    </ul>
+    <div id="delayed-host"></div>
+  </main>
+  <script>
+    setTimeout(() => {
+      const status = document.createElement("div");
+      status.setAttribute("role", "status");
+      status.textContent = "Delayed unnamed status ready";
+      document.getElementById("delayed-host").appendChild(status);
+    }, 350);
+  </script>
+</body>
+</html>`;
+}
+
+function renderCrossSiteFrameHtml() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Cross-Site Child Frame</title>
+</head>
+<body>
+  <p id="frame-state" role="status">Cross-site frame ready: 0</p>
+  <button id="frame-action" type="button">Cross-site frame action</button>
+  <script>
+    window.__iframeReady = true;
+    window.__iframeClickCount = 0;
+    const state = document.getElementById("frame-state");
+    document.getElementById("frame-action").addEventListener("click", () => {
+      window.__iframeClickCount += 1;
+      state.textContent = "Cross-site frame clicked: " + window.__iframeClickCount;
+      fetch("/cross-site-frame-hit?n=" + window.__iframeClickCount, { cache: "no-store" }).catch(() => {});
+    });
+  </script>
+</body>
+</html>`;
+}
+
 async function startFixtureServer() {
-  const routes = new Map([
+  let port = 0;
+  let crossSiteFrameHits = 0;
+  const staticRoutes = new Map([
     ["/desk", () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Aside Desk</title></head><body><h1>Aside Desk</h1><input aria-label="Desk note" value="desk"></body></html>`],
     ["/isolated", () => renderFixtureHtml("Isolated Fixture Page")],
-    ["/unshared", () => renderFixtureHtml("Unshared Secret Page")],
+    ["/wait-role", () => renderWaitRoleHtml()],
     ["/same", () => renderFixtureHtml("Shared Project Board")],
-    ["/takeover", () => renderFixtureHtml("Takeover Target Page")],
-    ["/revoke", () => renderFixtureHtml("Revoke Target Page")],
-    ["/disconnect", () => renderFixtureHtml("Disconnect Target Page")],
+    ["/pinned", () => renderFixtureHtml("Pinned Reference Tab")],
+    ["/grouped", () => renderFixtureHtml("Existing User Group Tab")],
+    ["/win2", () => renderFixtureHtml("Second Window Tab")],
+    ["/issue", () => renderFixtureHtml("Issue #108 Tracking")],
+    ["/doc", () => renderFixtureHtml("Design Spec Notes")],
+    ["/research-1", () => renderFixtureHtml("Research Note One")],
+    ["/research-2", () => renderFixtureHtml("Research Note Two")],
+    ["/work-borrow", () => renderFixtureHtml("Work Borrow Target")],
+    ["/work-result", () => renderFixtureHtml("Work Result Page")],
+    ["/temp-scratch", () => renderFixtureHtml("Temporary Scratch Page")],
+    ["/temp-promoted", () => renderFixtureHtml("Promoted Result Page")],
+    ["/layout-target", () => renderFixtureHtml("Layout Mutex Target")],
+    ["/mutex-target", () => renderFixtureHtml("Control Mutex Target")],
+    ["/peer-page", () => renderFixtureHtml("Peer Connection Page")],
+    ["/yield-fg", () => renderFixtureHtml("Foreground Yield Target")],
+    ["/yield-tab", () => renderFixtureHtml("Tab Takeover Target")],
+    ["/yield-popup", () => renderFixtureHtml("Popup Stop Target")],
+    ["/spa", () => renderSpaHtml()],
+    ["/redirect-target", () => renderFixtureHtml("Redirect Target Ready", { link: { href: "/click-redirect-start", label: "Click to Second Redirect Target" } })],
+    [
+      "/click-redirect-target",
+      () => renderFixtureHtml("Click Redirect Target Ready", {
+        iframe: {
+          id: "cross-site-frame",
+          title: "Cross-site widget",
+          src: `http://localhost:${port}/cross-site-frame`,
+        },
+      }),
+    ],
+    ["/cross-site-frame", () => renderCrossSiteFrameHtml()],
+    ["/beforeunload-guard", () => renderBeforeUnloadHtml()],
   ]);
 
-  const server = http.createServer((req, res) => {
-    const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
-    const builder = routes.get(pathname);
+  const handleRequest = (req, res) => {
+    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const pathname = parsedUrl.pathname;
+    const cookies = parseCookies(req.headers.cookie);
+    const sessionUser = cookies.get("aside_session") || "";
+
+    if (pathname === "/cross-site-frame-hit") {
+      crossSiteFrameHits += 1;
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+      res.end(String(crossSiteFrameHits));
+      return;
+    }
+
+    if (pathname === "/login") {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "set-cookie": "aside_session=user-42; Path=/; HttpOnly; SameSite=Lax",
+      });
+      res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Logged In</title></head><body><h1>Session Ready</h1><p>user-42</p></body></html>`);
+      return;
+    }
+
+    if (pathname === "/portal") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(renderPortalHtml(sessionUser));
+      return;
+    }
+
+    if (pathname === "/go-favorites") {
+      res.writeHead(302, { location: "/favorites", "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+
+    if (pathname === "/favorites") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(renderFavoritesHtml(sessionUser));
+      return;
+    }
+
+    if (pathname === "/redirect-start") {
+      res.writeHead(302, { location: "/redirect-target", "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+
+    if (pathname === "/click-redirect-start") {
+      res.writeHead(302, { location: "/click-redirect-target", "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+
+    const builder = staticRoutes.get(pathname);
     if (!builder) {
       res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
       res.end("Not found");
@@ -210,21 +531,55 @@ async function startFixtureServer() {
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     res.end(builder());
-  });
+  };
 
-  await new Promise((resolvePromise, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolvePromise());
-  });
-  const address = server.address();
-  verify(address && typeof address === "object", "Fixture server failed to bind a loopback port.");
-  const port = address.port;
+  let server = null;
+  let server6 = null;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidate = http.createServer(handleRequest);
+    await new Promise((resolvePromise, reject) => {
+      candidate.once("error", reject);
+      candidate.listen(0, "127.0.0.1", () => resolvePromise());
+    });
+    const address = candidate.address();
+    verify(address && typeof address === "object", "Fixture server failed to bind a loopback port.");
+    const candidatePort = address.port;
+
+    const candidate6 = http.createServer(handleRequest);
+    try {
+      await new Promise((resolvePromise, reject) => {
+        candidate6.once("error", reject);
+        candidate6.listen(candidatePort, "::1", () => resolvePromise());
+      });
+      server = candidate;
+      server6 = candidate6;
+      port = candidatePort;
+      break;
+    } catch (error) {
+      if (error?.code === "EADDRINUSE" && attempt < 4) {
+        await new Promise((resolvePromise) => candidate.close(() => resolvePromise()));
+        continue;
+      }
+      server = candidate;
+      server6 = null;
+      port = candidatePort;
+      break;
+    }
+  }
+  verify(server !== null && port > 0, "Fixture server failed to bind a loopback port.");
   return {
     port,
     baseUrl: `http://127.0.0.1:${port}`,
+    crossSiteBaseUrl: `http://localhost:${port}`,
+    getCrossSiteFrameHits: () => crossSiteFrameHits,
     close: async () => {
-      await new Promise((resolvePromise) => server.close(() => resolvePromise()));
-      await waitUntil(() => isPortReleased(port), 3_000, 50, `Loopback port ${port} was not released.`);
+      const closers = [new Promise((resolvePromise) => server.close(() => resolvePromise()))];
+      if (server6) closers.push(new Promise((resolvePromise) => server6.close(() => resolvePromise())));
+      await Promise.all(closers);
+      await waitUntil(() => isPortReleased(port, "127.0.0.1"), 3_000, 50, `Loopback IPv4 port ${port} was not released.`);
+      if (server6) {
+        await waitUntil(() => isPortReleased(port, "::1"), 3_000, 50, `Loopback IPv6 port ${port} was not released.`);
+      }
     },
   };
 }
@@ -305,9 +660,10 @@ class McpClient {
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
     return new Promise((resolvePromise, reject) => {
+      const label = method === "tools/call" && typeof params?.name === "string" ? `${method}(${params.name})` : method;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new VerificationFailure(`MCP request ${method} timed out after ${timeoutMs}ms. ${this.stderrSummary()}`));
+        reject(new VerificationFailure(`MCP request ${label} timed out after ${timeoutMs}ms. ${this.stderrSummary()}`));
       }, timeoutMs);
       this.pending.set(id, { resolve: resolvePromise, reject, timer });
       this.child.stdin.write(payload);
@@ -323,7 +679,7 @@ class McpClient {
     const res = await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "aside-verifier", version: "1.0.0" },
+      clientInfo: { name: "aside-verifier", version: "2.0.0" },
     });
     verify(!res.error, `MCP initialize returned JSON-RPC error: ${JSON.stringify(res.error)}`);
     this.notify("notifications/initialized", {});
@@ -359,12 +715,22 @@ class McpClient {
     return parsed;
   }
 
-  async callToolError(name, args = {}, timeoutMs = 30_000) {
+  async callToolError(name, args = {}, expectedCode = null, timeoutMs = 30_000) {
     const result = await this.callToolRaw(name, args, timeoutMs);
-    verify(result.isError === true, `Expected ${name} to fail with isError: true, but it succeeded.`);
-    const text = result.content[0].text.trim();
-    verify(text.length > 0, `Expected ${name} error text to contain an error code.`);
-    return text;
+    verify(result.isError === true, `Expected ${name} to fail with isError: true, but it succeeded: ${result.content[0].text.slice(0, 200)}`);
+    let parsed;
+    try {
+      parsed = JSON.parse(result.content[0].text);
+    } catch {
+      throw new VerificationFailure(`${name} error content[0].text is not valid JSON: ${result.content[0].text.slice(0, 200)}`);
+    }
+    verify(parsed && typeof parsed === "object", `${name} error JSON payload is not an object.`);
+    verify(typeof parsed.code === "string" && parsed.code.length > 0, `${name} error JSON is missing non-empty string code.`);
+    if (expectedCode) {
+      const allowed = Array.isArray(expectedCode) ? expectedCode : [expectedCode];
+      verify(allowed.includes(parsed.code), `Expected ${name} error code in [${allowed.join(", ")}], got "${parsed.code}".`);
+    }
+    return parsed;
   }
 
   async close({ force = false } = {}) {
@@ -438,6 +804,11 @@ class CleanupTracker {
     this.clients.clear();
 
     for (const context of [...this.contexts]) {
+      const browserPid = context.browser?.()?.process?.()?.pid;
+      if (browserPid) {
+        this.trackPid(browserPid);
+        for (const proc of listDescendantProcesses(browserPid)) this.trackPid(proc.pid);
+      }
       await Promise.race([context.close().catch(() => {}), sleep(5_000)]);
     }
     this.contexts.clear();
@@ -490,18 +861,98 @@ function extractRef(snapshot, role, label) {
   throw new VerificationFailure(`Could not find ${role} "${label}" ref in snapshot.`);
 }
 
-function assertSnapshotShape(data) {
-  verify(typeof data.revision === "string" && data.revision.length > 0, "browser_snapshot did not return a non-empty revision.");
-  verify(typeof data.snapshot === "string" && data.snapshot.length > 0, "browser_snapshot did not return a non-empty snapshot.");
+function getLocationUrl(location) {
+  if (typeof location === "string") return location;
+  if (location && typeof location === "object" && typeof location.url === "string") return location.url;
+  return "";
 }
 
-function assertFindTabShape(tab) {
-  verify(typeof tab.title === "string", "aside_find tab is missing string title.");
-  verify(typeof tab.candidate === "string" && tab.candidate.length > 0, "aside_find tab is missing candidate handle.");
-  verify(Number.isInteger(tab.index), "aside_find tab is missing integer index.");
-  verify(Number.isInteger(tab.windowId), "aside_find tab is missing integer windowId.");
-  verify(typeof tab.busy === "boolean", "aside_find tab is missing boolean busy flag.");
-  verify(typeof tab.active === "boolean", "aside_find tab is missing boolean active flag.");
+function assertSnapshotShape(data) {
+  verify(typeof data.snapshot === "string" && data.snapshot.length > 0, "browser_snapshot did not return a non-empty snapshot string.");
+  verify(/\[ref=[^\]\s]+\]/.test(data.snapshot), "browser_snapshot text is missing [ref=...] annotations.");
+  verify(data.tree !== undefined && data.tree !== null, "browser_snapshot did not return tree.");
+  verify(typeof data.revision === "string" && data.revision.length > 0, "browser_snapshot did not return a non-empty revision.");
+  verify(data.location !== undefined && data.location !== null, "browser_snapshot did not return location.");
+  verify(Array.isArray(data.gaps), "browser_snapshot did not return gaps array.");
+}
+
+function assertFindPageShape(page) {
+  verify(Array.isArray(page.rows), "aside_find({v:2}) did not return rows array.");
+  verify(page.windows !== undefined && page.windows !== null, "aside_find({v:2}) is missing windows.");
+  verify(page.groups !== undefined && page.groups !== null, "aside_find({v:2}) is missing groups.");
+  verify(page.counts && typeof page.counts === "object", "aside_find({v:2}) is missing counts object.");
+  verify(page.coverage && typeof page.coverage === "object", "aside_find({v:2}) is missing coverage object.");
+  verify(page.scan !== undefined && page.scan !== null, "aside_find({v:2}) is missing scan.");
+  verify(page.next === null || typeof page.next === "string", "aside_find({v:2}) next must be null or string cursor.");
+}
+
+function assertTabRowShape(row) {
+  verify(Number.isInteger(row.tabId) || row.tabId === null, "TabRow is missing integer/null tabId.");
+  verify(Number.isInteger(row.windowId) || row.windowId === null, "TabRow is missing integer/null windowId.");
+  verify(Number.isInteger(row.index) || row.index === null, "TabRow is missing integer/null index.");
+  verify(typeof row.title === "string", "TabRow is missing string title.");
+  verify(typeof row.url === "string", "TabRow is missing string url.");
+  verify(typeof row.active === "boolean", "TabRow is missing boolean active.");
+  verify(Number.isInteger(row.groupId) || row.groupId === null, "TabRow is missing integer/null groupId.");
+  verify(typeof row.busy === "boolean", "TabRow is missing boolean busy.");
+  verify(
+    row.candidate === null || row.candidate === undefined || (typeof row.candidate === "string" && row.candidate.length > 0),
+    "TabRow has invalid candidate field.",
+  );
+  verify(typeof row.profile === "string" && row.profile.length > 0, "TabRow is missing profile.");
+}
+
+async function findAll(client, extraArgs = {}) {
+  const pages = [];
+  const rows = [];
+  let cursor = undefined;
+  for (let i = 0; i < 50; i += 1) {
+    const args = cursor === undefined ? { v: 2, ...extraArgs } : { v: 2, ...extraArgs, cursor };
+    const page = await client.callToolOk("aside_find", args);
+    assertFindPageShape(page);
+    for (const row of page.rows) assertTabRowShape(row);
+    pages.push(page);
+    rows.push(...page.rows);
+    if (page.next === null) break;
+    cursor = page.next;
+    verify(i < 49, "aside_find({v:2}) exceeded 50 pages without terminating.");
+  }
+  return { rows, pages, first: pages[0], last: pages[pages.length - 1] };
+}
+
+function extractPairingCode(stdout, stderr) {
+  const combined = `${stdout || ""}\n${stderr || ""}`.trim();
+  verify(combined.length > 0, "aside setup produced no output; expected a one-time pairing verification code.");
+
+  for (const rawLine of [combined, ...combined.split("\n")]) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(line);
+      for (const candidate of [
+        parsed?.pairingCode,
+        parsed?.verificationCode,
+        parsed?.pairCode,
+        parsed?.code,
+        parsed?.pairing?.code,
+      ]) {
+        if (typeof candidate === "string" && candidate.trim().length >= 4) {
+          return candidate.trim();
+        }
+      }
+    } catch {
+      // Not a JSON line.
+    }
+  }
+
+  for (const rawLine of combined.split("\n")) {
+    const match = /(?:pairing|verification|pair|check|confirm)[^\n:=]*code(?:\s*\([^)\n]*\))?\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9-]{3,})/i.exec(rawLine)
+      || /(?:核对码|配对码)(?:\s*[（(][^）)\n]*[）)])?\s*[:：=]\s*([A-Za-z0-9][A-Za-z0-9-]{3,})/.exec(rawLine)
+      || /^\s*code\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9-]{3,})\s*$/i.exec(rawLine);
+    if (match) return match[1].replace(/[.,;)\]]+$/, "").trim();
+  }
+
+  throw new VerificationFailure("Could not find a one-time pairing verification code in aside setup output.");
 }
 
 function makeTempRoot(tracker) {
@@ -519,9 +970,9 @@ function makeAsideHome(root, name) {
 async function runCase(name, fn) {
   const startedAt = Date.now();
   try {
-    await fn();
+    const detail = await fn();
     const elapsed = Date.now() - startedAt;
-    console.log(`ok ${name} (${elapsed}ms)`);
+    console.log(typeof detail === "string" && detail.length > 0 ? `ok ${name} (${elapsed}ms) [${detail}]` : `ok ${name} (${elapsed}ms)`);
     return true;
   } catch (error) {
     const elapsed = Date.now() - startedAt;
@@ -535,7 +986,7 @@ async function runDefaultSuite(tracker, fixture) {
   const scratch = makeTempRoot(tracker);
   let passed = true;
 
-  passed = (await runCase("stdio-tools-list-lazy", async () => {
+  passed = (await runCase("stdio-tools-and-legacy-reject", async () => {
     const asideHome = makeAsideHome(scratch, "lazy-home");
     const client = new McpClient(asideHome, tracker);
     try {
@@ -543,77 +994,69 @@ async function runDefaultSuite(tracker, fixture) {
       const tools = await client.listTools();
       const names = new Set(tools.map((tool) => tool.name));
       for (const required of REQUIRED_TOOLS) {
-        verify(names.has(required), `tools/list is missing required tool "${required}".`);
+        verify(names.has(required), `tools/list is missing required v2 tool "${required}".`);
       }
+
       const browsersAfterList = listDescendantProcesses(client.pid).filter(isBrowserProcess);
       verify(browsersAfterList.length === 0, `tools/list unexpectedly launched ${browsersAfterList.length} browser process(es).`);
 
-      const findRaw = await client.callToolRaw("aside_find", {});
-      if (findRaw.isError) {
-        verify(findRaw.content[0].text.trim().length > 0, "aside_find offline error had empty error code.");
-      } else {
-        const parsed = JSON.parse(findRaw.content[0].text);
-        verify(Array.isArray(parsed.tabs) && parsed.tabs.length === 0, "aside_find without paired Chrome returned non-empty tabs.");
-      }
-      const browsersAfterFind = listDescendantProcesses(client.pid).filter(isBrowserProcess);
-      verify(browsersAfterFind.length === 0, "aside_find without Chrome unexpectedly launched a browser process.");
+      const status = await client.callToolOk("aside_status", {});
+      verify(status && typeof status === "object", "aside_status({}) did not return a JSON object.");
 
-      await client.callToolOk("aside_finish", {});
+      // v2 find offline must not launch any browser.
+      const findRaw = await client.callToolRaw("aside_find", { v: 2 });
+      const findPayload = JSON.parse(findRaw.content[0].text);
+      if (findRaw.isError) {
+        verify(typeof findPayload.code === "string" && findPayload.code.length > 0, "Offline aside_find({v:2}) error missing code.");
+      } else {
+        assertFindPageShape(findPayload);
+        verify(findPayload.rows.length === 0, "aside_find({v:2}) without paired Chrome returned non-empty rows.");
+      }
+      verify(listDescendantProcesses(client.pid).filter(isBrowserProcess).length === 0, "aside_find({v:2}) offline launched a browser.");
+
+      // Legacy v1/0.1.0 calls must be rejected with UPGRADE_REQUIRED and must not launch a browser.
+      await client.callToolError("aside_find", {}, "UPGRADE_REQUIRED");
+      await client.callToolError("aside_find", { v: 1 }, "UPGRADE_REQUIRED");
+      await client.callToolError("aside_open", { url: `${fixture.baseUrl}/isolated`, mode: "isolated" }, "UPGRADE_REQUIRED");
+      await client.callToolError("aside_open", { url: `${fixture.baseUrl}/isolated` }, "UPGRADE_REQUIRED");
+      await client.callToolError("aside_finish", {}, "UPGRADE_REQUIRED");
+      await client.callToolError("aside_release", { page: "legacy-page" });
+
+      verify(listDescendantProcesses(client.pid).filter(isBrowserProcess).length === 0, "Rejected legacy aside_open unexpectedly launched a browser.");
     } finally {
       await client.close();
     }
   })) && passed;
 
-  passed = (await runCase("isolated-lifecycle", async () => {
+  passed = (await runCase("isolated-lifecycle-and-ref-guards", async () => {
     const asideHome = makeAsideHome(scratch, "isolated-home");
     const client = new McpClient(asideHome, tracker);
     try {
       await client.initialize();
-      const opened = await client.callToolOk("aside_open", { url: `${fixture.baseUrl}/isolated`, mode: "isolated" });
-      verify(typeof opened.page === "string" && opened.page.length > 0, "aside_open did not return a page handle.");
-      const { page } = opened;
+      const begun = await client.callToolOk("aside_begin", { mode: "isolated" });
+      verify(typeof begun.task === "string" && begun.task.length > 0, "aside_begin({mode:'isolated'}) did not return a task handle.");
+      const { task } = begun;
+
+      const openAOp = nextOp("iso-open-a");
+      const a = await client.callToolOk("aside_open", { task, op: openAOp, url: `${fixture.baseUrl}/same` });
+      const b = await client.callToolOk("aside_open", { task, op: nextOp("iso-open-b"), url: `${fixture.baseUrl}/same` });
+      verify(typeof a.page === "string" && a.page.length > 0 && typeof a.member === "string" && a.member.length > 0, "aside_open did not return page and member.");
+      verify(typeof b.page === "string" && b.page.length > 0 && a.page !== b.page && a.member !== b.member, "Two isolated pages did not receive distinct handles.");
 
       const browserPids = listDescendantProcesses(client.pid).filter(isBrowserProcess).map((proc) => proc.pid);
       for (const pid of browserPids) tracker.trackPid(pid);
 
-      const snap1 = await client.callToolOk("browser_snapshot", { page });
-      assertSnapshotShape(snap1);
-      const draftRef = extractRef(snap1.snapshot, "textbox", "Draft note");
-      await client.callToolOk("browser_type", { page, revision: snap1.revision, target: draftRef, text: "typed-in-isolated" });
+      // Isolated tasks reject daily-Chrome-only operations.
+      await client.callToolError("aside_open", { task, op: nextOp("iso-bad-disp"), url: `${fixture.baseUrl}/isolated`, disposition: "result" });
+      await client.callToolError("aside_keep", { task, op: nextOp("iso-bad-keep"), scope: "page", member: a.member });
+      await client.callToolError("aside_group", { task, op: nextOp("iso-bad-group"), action: "update", name: "Disallowed", color: "green" });
 
-      const snap2 = await client.callToolOk("browser_snapshot", { page });
-      assertSnapshotShape(snap2);
-      verify(snap2.revision !== snap1.revision, "browser_snapshot revision did not advance after browser_type.");
-      const buttonRef = extractRef(snap2.snapshot, "button", "Record check");
-      await client.callToolOk("browser_click", { page, revision: snap2.revision, target: buttonRef });
+      const taskStatus = await client.callToolOk("aside_status", { task });
+      verify(taskStatus && typeof taskStatus === "object", "aside_status({task}) did not return a JSON object.");
 
-      const snap3 = await client.callToolOk("browser_snapshot", { page });
-      assertSnapshotShape(snap3);
-      verify(snap3.snapshot.includes("count: 1"), "Isolated click did not update count to 1.");
-      verify(snap3.snapshot.includes("typed-in-isolated"), "Isolated draft text was not preserved in snapshot.");
-
-      await client.callToolOk("aside_release", { page });
-      await client.callToolError("browser_snapshot", { page });
-      await client.callToolOk("aside_finish", {});
-
-      if (browserPids.length > 0) {
-        verify(await waitForPidsExit(browserPids, 6_000), "Isolated Chromium process did not exit after aside_finish.");
-      }
-    } finally {
-      await client.close();
-    }
-  })) && passed;
-
-  passed = (await runCase("isolated-ref-guards", async () => {
-    const asideHome = makeAsideHome(scratch, "ref-guards-home");
-    const client = new McpClient(asideHome, tracker);
-    try {
-      await client.initialize();
-      const a = await client.callToolOk("aside_open", { url: `${fixture.baseUrl}/same`, mode: "isolated" });
-      const b = await client.callToolOk("aside_open", { url: `${fixture.baseUrl}/same`, mode: "isolated" });
-      verify(a.page && b.page && a.page !== b.page, "Two isolated pages did not receive distinct page handles.");
-
-      for (const proc of listDescendantProcesses(client.pid).filter(isBrowserProcess)) tracker.trackPid(proc.pid);
+      // Receipt query returns recorded op without re-executing.
+      const receipt = await client.callToolOk("aside_receipt", { task, op: openAOp });
+      verify(receipt && typeof receipt === "object", "aside_receipt did not return a JSON object.");
 
       const snapA = await client.callToolOk("browser_snapshot", { page: a.page });
       const snapB = await client.callToolOk("browser_snapshot", { page: b.page });
@@ -623,58 +1066,212 @@ async function runDefaultSuite(tracker, fixture) {
 
       const btnB = extractRef(snapB.snapshot, "button", "Record check");
 
-      // Reject cross-page revision and cross-page target.
-      await client.callToolError("browser_click", { page: a.page, revision: snapB.revision, target: btnB });
-      await client.callToolError("browser_click", { page: a.page, revision: snapA.revision, target: btnB });
+      // Cross-page revision, cross-page ref, and fabricated selector must fail with zero clicks.
+      await client.callToolError("browser_click", { page: a.page, revision: snapB.revision, target: btnB, op: nextOp("xpage-rev") });
+      await client.callToolError("browser_click", { page: a.page, revision: snapA.revision, target: btnB, op: nextOp("xpage-ref") });
+      await client.callToolError("browser_click", { page: a.page, revision: snapA.revision, target: "#action", op: nextOp("fake-ref") });
 
       const snapACheck = await client.callToolOk("browser_snapshot", { page: a.page });
       const snapBCheck = await client.callToolOk("browser_snapshot", { page: b.page });
       verify(snapACheck.snapshot.includes("count: 0"), "Rejected cross-page click mutated page A.");
       verify(snapBCheck.snapshot.includes("count: 0"), "Rejected cross-page click mutated page B.");
 
-      const btnA = extractRef(snapACheck.snapshot, "button", "Record check");
-      await client.callToolOk("browser_click", { page: a.page, revision: snapACheck.revision, target: btnA });
+      // Type and click on page A using browser_* with no task argument.
+      const draftA = extractRef(snapACheck.snapshot, "textbox", "Draft note");
+      await client.callToolOk("browser_type", {
+        page: a.page,
+        revision: snapACheck.revision,
+        target: draftA,
+        text: "typed-in-isolated",
+        op: nextOp("iso-type"),
+      });
 
-      // Reusing a consumed revision must fail without triggering a second click.
-      await client.callToolError("browser_click", { page: a.page, revision: snapACheck.revision, target: btnA });
+      const snapA2 = await client.callToolOk("browser_snapshot", { page: a.page });
+      assertSnapshotShape(snapA2);
+      verify(snapA2.revision !== snapACheck.revision, "browser_snapshot revision did not advance after browser_type.");
+      const btnA = extractRef(snapA2.snapshot, "button", "Record check");
+      await client.callToolOk("browser_click", { page: a.page, revision: snapA2.revision, target: btnA, op: nextOp("iso-click") });
+
+      // Reusing a consumed revision with a fresh op must fail with STALE_REF and not click twice.
+      await client.callToolError("browser_click", { page: a.page, revision: snapA2.revision, target: btnA, op: nextOp("iso-stale") }, "STALE_REF");
 
       const snapAFinal = await client.callToolOk("browser_snapshot", { page: a.page });
       const snapBFinal = await client.callToolOk("browser_snapshot", { page: b.page });
       verify(snapAFinal.snapshot.includes("count: 1"), "Page A did not record exactly one click.");
-      verify(snapBFinal.snapshot.includes("count: 0"), "Page B was affected by clicking page A.");
+      verify(snapAFinal.snapshot.includes("typed-in-isolated"), "Page A draft text was not preserved.");
+      verify(snapBFinal.snapshot.includes("count: 0"), "Page B was affected by page A actions.");
 
-      await client.callToolOk("aside_finish", {});
+      await client.callToolOk("aside_release", { task, member: a.member, op: nextOp("iso-rel-a") });
       await client.callToolError("browser_snapshot", { page: a.page });
+
+      const finished = await client.callToolOk("aside_finish", { task, op: nextOp("iso-finish") });
+      verify(Array.isArray(finished.pages), "aside_finish did not return {pages: [...]}.");
       await client.callToolError("browser_snapshot", { page: b.page });
+
+      if (browserPids.length > 0) {
+        verify(await waitForPidsExit(browserPids, 6_000), "Isolated Chromium process did not exit after aside_finish.");
+      }
+    } finally {
+      await client.close();
+    }
+  })) && passed;
+
+  passed = (await runCase("isolated-redirect-and-spa", async () => {
+    const asideHome = makeAsideHome(scratch, "redirect-spa-home");
+    const client = new McpClient(asideHome, tracker);
+    try {
+      await client.initialize();
+      const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+      const opened = await client.callToolOk("aside_open", { task, op: nextOp("spa-open"), url: `${fixture.baseUrl}/spa` });
+      for (const proc of listDescendantProcesses(client.pid).filter(isBrowserProcess)) tracker.trackPid(proc.pid);
+
+      const snap1 = await client.callToolOk("browser_snapshot", { page: opened.page });
+      assertSnapshotShape(snap1);
+      const step2Btn = extractRef(snap1.snapshot, "button", "Advance to Step 2");
+      const pingBtn = extractRef(snap1.snapshot, "button", "Step 1 Ping");
+
+      await client.callToolOk("browser_click", { page: opened.page, revision: snap1.revision, target: step2Btn, op: nextOp("spa-step2") });
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { text: "SPA Step 2 Ready" }, timeout: 5_000 });
+
+      // Pre-SPA revision/ref must be invalidated with STALE_REF.
+      await client.callToolError("browser_click", { page: opened.page, revision: snap1.revision, target: pingBtn, op: nextOp("spa-stale") }, "STALE_REF");
+
+      const snap2 = await client.callToolOk("browser_snapshot", { page: opened.page });
+      assertSnapshotShape(snap2);
+      verify(getLocationUrl(snap2.location).includes("/spa/step-2"), `SPA snapshot location did not update to /spa/step-2: ${JSON.stringify(snap2.location)}`);
+
+      // Follow link through 302 redirect (/redirect-start -> /redirect-target).
+      const redirectLink = extractRef(snap2.snapshot, "link", "Continue to Redirect Target");
+      await client.callToolOk("browser_follow", {
+        page: opened.page,
+        revision: snap2.revision,
+        target: redirectLink,
+        where: "current",
+        op: nextOp("spa-follow"),
+      });
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { text: "Redirect Target Ready" }, timeout: 5_000 });
+
+      // Old pre-redirect revision must be rejected.
+      await client.callToolError("browser_follow", {
+        page: opened.page,
+        revision: snap2.revision,
+        target: redirectLink,
+        where: "current",
+        op: nextOp("redir-stale"),
+      }, "STALE_REF");
+
+      const snap3 = await client.callToolOk("browser_snapshot", { page: opened.page });
+      assertSnapshotShape(snap3);
+      verify(getLocationUrl(snap3.location).includes("/redirect-target"), `Post-redirect location missing /redirect-target: ${JSON.stringify(snap3.location)}`);
+      const targetBtn = extractRef(snap3.snapshot, "button", "Record check");
+      await client.callToolOk("browser_click", { page: opened.page, revision: snap3.revision, target: targetBtn, op: nextOp("redir-click") });
+
+      const snap4 = await client.callToolOk("browser_snapshot", { page: opened.page });
+      verify(snap4.snapshot.includes("count: 1"), "Click after redirect did not update count to 1.");
+
+      // Also verify browser_navigate across a redirect.
+      await client.callToolOk("browser_navigate", {
+        page: opened.page,
+        revision: snap4.revision,
+        url: `${fixture.baseUrl}/redirect-start`,
+        op: nextOp("nav-redir"),
+      });
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { text: "Redirect Target Ready" }, timeout: 5_000 });
+
+      const finished = await client.callToolOk("aside_finish", { task, op: nextOp("spa-finish") });
+      verify(Array.isArray(finished.pages), "aside_finish did not return pages array.");
+    } finally {
+      await client.close();
+    }
+  })) && passed;
+
+  passed = (await runCase("isolated-wait-structured-role", async () => {
+    const asideHome = makeAsideHome(scratch, "wait-role-home");
+    const client = new McpClient(asideHome, tracker);
+    try {
+      await client.initialize();
+      const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+      const opened = await client.callToolOk("aside_open", { task, op: nextOp("wait-role-open"), url: `${fixture.baseUrl}/wait-role` });
+      const browserPids = listDescendantProcesses(client.pid).filter(isBrowserProcess).map((proc) => proc.pid);
+      for (const pid of browserPids) tracker.trackPid(pid);
+
+      // Unnamed structured nodes (delayed status, plus main and list) must match browser_wait({ expect: { role } }).
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { role: "status" }, timeout: 3_000 });
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { role: "main" }, timeout: 2_000 });
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { role: "list" }, timeout: 2_000 });
+
+      const snap = await client.callToolOk("browser_snapshot", { page: opened.page });
+      assertSnapshotShape(snap);
+      verify(snap.snapshot.includes("- button "), "Role wait fixture snapshot did not include literal '- button ' text.");
+      verify(snap.snapshot.includes("Delayed unnamed status ready"), "Role wait fixture snapshot did not capture delayed unnamed status node.");
+
+      // Literal '- button ' text without a real button node must NOT satisfy expect.role = "button".
+      await client.callToolError(
+        "browser_wait",
+        { page: opened.page, expect: { role: "button" }, timeout: 500 },
+        "WAIT_TIMEOUT",
+      );
+
+      const finished = await client.callToolOk("aside_finish", { task, op: nextOp("wait-role-finish") });
+      verify(Array.isArray(finished.pages), "aside_finish did not return pages array.");
+      if (browserPids.length > 0) {
+        verify(await waitForPidsExit(browserPids, 6_000), "Isolated Chromium process did not exit after wait-role aside_finish.");
+      }
     } finally {
       await client.close();
     }
   })) && passed;
 
   passed = (await runCase("isolated-disconnect-cleanup", async () => {
-    const asideHome = makeAsideHome(scratch, "disconnect-iso-home");
-    const client = new McpClient(asideHome, tracker);
-    let browserPids = [];
-    try {
-      await client.initialize();
-      const opened = await client.callToolOk("aside_open", { url: `${fixture.baseUrl}/isolated`, mode: "isolated" });
-      await client.callToolOk("browser_snapshot", { page: opened.page });
-      browserPids = listDescendantProcesses(client.pid).filter(isBrowserProcess).map((proc) => proc.pid);
-      for (const pid of browserPids) tracker.trackPid(pid);
-    } finally {
-      await client.close();
-    }
-    if (browserPids.length > 0) {
-      verify(await waitForPidsExit(browserPids, 6_000), "Isolated Chromium process lingered after MCP disconnect.");
+    const scenarios = [
+      { label: "stdin EOF", homeName: "disconnect-iso-eof-home", force: false },
+      { label: "SIGKILL", homeName: "disconnect-iso-sigkill-home", force: true },
+    ];
+
+    for (const { label, homeName, force } of scenarios) {
+      const asideHome = makeAsideHome(scratch, homeName);
+      const client = new McpClient(asideHome, tracker);
+      let descendantPids = [];
+      let browserPids = [];
+      try {
+        await client.initialize();
+        const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+        const opened = await client.callToolOk("aside_open", {
+          task,
+          op: nextOp(force ? "kill-open" : "eof-open"),
+          url: `${fixture.baseUrl}/isolated`,
+        });
+        await client.callToolOk("browser_snapshot", { page: opened.page });
+
+        const descendants = listDescendantProcesses(client.pid);
+        descendantPids = descendants.map((proc) => proc.pid);
+        browserPids = descendants.filter(isBrowserProcess).map((proc) => proc.pid);
+        for (const pid of descendantPids) tracker.trackPid(pid);
+
+        verify(browserPids.length > 0, `No isolated Chromium process was observed under MCP before ${label}.`);
+        verify(browserPids.some(isPidAlive), `Isolated Chromium process was not alive before MCP ${label}.`);
+      } finally {
+        for (const proc of listDescendantProcesses(client.pid)) tracker.trackPid(proc.pid);
+        await client.close({ force });
+      }
+
+      verify(!isPidAlive(client.pid), `MCP process did not exit after ${label}.`);
+      if (!(await waitForPidsExit(descendantPids, 8_000))) {
+        const lingeringBrowsers = browserPids.filter(isPidAlive);
+        const lingeringOthers = descendantPids.filter((pid) => !browserPids.includes(pid) && isPidAlive(pid));
+        throw new VerificationFailure(
+          `Isolated process(es) lingered after MCP ${label} (chromium=[${lingeringBrowsers.join(", ")}], other=[${lingeringOthers.join(", ")}]).`,
+        );
+      }
     }
   })) && passed;
 
   return passed;
 }
 
-async function getExtensionWorker(context) {
+async function getExtensionIdentity(context) {
   const existing = context.serviceWorkers().find((worker) => worker.url().startsWith("chrome-extension://"));
-  const worker = existing ?? await waitUntil(async () => {
+  const sw = existing ?? await waitUntil(async () => {
     const found = context.serviceWorkers().find((item) => item.url().startsWith("chrome-extension://"));
     if (found) return found;
     try {
@@ -685,12 +1282,12 @@ async function getExtensionWorker(context) {
     }
   }, 15_000, 200, "Extension service worker did not start.");
 
-  const hasToggleShare = await worker.evaluate(() => typeof toggleShare === "function");
-  verify(hasToggleShare, "Extension service worker does not expose top-level toggleShare(tab).");
-  return worker;
+  const extId = new URL(sw.url()).hostname;
+  verify(extId.length > 0, "Could not resolve extension ID from service worker URL.");
+  return { sw, extId };
 }
 
-async function openTrackedTab(context, sw, url) {
+async function openTrackedTab(context, sw, url, { activateDeskId = null } = {}) {
   const beforeIds = await sw.evaluate(async (targetUrl) => {
     const tabs = await chrome.tabs.query({ url: targetUrl });
     return tabs.map((tab) => tab.id);
@@ -708,41 +1305,112 @@ async function openTrackedTab(context, sw, url) {
     return tabs.find((id) => !beforeSet.has(id)) ?? null;
   }, 8_000, 100, `Could not resolve Chrome tabId for ${url}.`);
 
+  if (typeof activateDeskId === "number") {
+    await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), activateDeskId);
+  }
   return { page, tabId };
-}
-
-async function shareTabAsUser(sw, tabId, deskTabId) {
-  await sw.evaluate(async ({ targetId, returnId }) => {
-    await chrome.tabs.update(targetId, { active: true });
-    const tab = await chrome.tabs.get(targetId);
-    await toggleShare(tab);
-    if (typeof returnId === "number") {
-      await chrome.tabs.update(returnId, { active: true });
-    }
-  }, { targetId: tabId, returnId: deskTabId });
-}
-
-async function toggleShareDirect(sw, tabId) {
-  await sw.evaluate(async (targetId) => {
-    const tab = await chrome.tabs.get(targetId);
-    await toggleShare(tab);
-  }, tabId);
 }
 
 async function readPageState(page) {
   return page.evaluate(() => ({
-    docToken: window.__docToken,
-    clickCount: window.__clickCount,
+    docToken: window.__docToken ?? "",
+    clickCount: window.__clickCount ?? 0,
     draft: document.getElementById("draft")?.value ?? "",
     scrollY: window.scrollY,
+    href: window.location.href,
   }));
 }
 
 async function getTabInfo(sw, tabId) {
   return sw.evaluate(async (targetId) => {
-    const tab = await chrome.tabs.get(targetId);
-    return { id: tab.id, index: tab.index, windowId: tab.windowId, active: tab.active, groupId: tab.groupId };
+    try {
+      const tab = await chrome.tabs.get(targetId);
+      return {
+        exists: true,
+        id: tab.id,
+        index: tab.index,
+        windowId: tab.windowId,
+        active: tab.active,
+        pinned: tab.pinned,
+        groupId: tab.groupId,
+        url: tab.url ?? "",
+        title: tab.title ?? "",
+      };
+    } catch {
+      return { exists: false, id: targetId };
+    }
   }, tabId);
+}
+
+async function getWindowInfo(sw, windowId) {
+  return sw.evaluate(async (wid) => {
+    try {
+      const win = await chrome.windows.get(wid);
+      return {
+        exists: true,
+        id: win.id,
+        focused: Boolean(win.focused),
+        state: win.state ?? "",
+        type: win.type ?? "",
+      };
+    } catch {
+      return { exists: false, id: wid, focused: false, state: "", type: "" };
+    }
+  }, windowId);
+}
+
+async function getGroupInfo(sw, groupId) {
+  return sw.evaluate(async (gid) => {
+    try {
+      const group = await chrome.tabGroups.get(gid);
+      return { exists: true, id: group.id, title: group.title, color: group.color, collapsed: group.collapsed, windowId: group.windowId };
+    } catch {
+      return { exists: false, id: gid };
+    }
+  }, groupId);
+}
+
+async function pairViaPopup(context, extId, expectedCode, client, deskTabId, sw) {
+  const popupPage = await context.newPage();
+  try {
+    const popupUrl = `chrome-extension://${extId}/popup.html`;
+    await popupPage.goto(popupUrl, { waitUntil: "domcontentloaded" });
+    const pairButton = popupPage.getByRole("button", { name: "Pair this Chrome profile" });
+
+    let attempts = 0;
+    await waitUntil(async () => {
+      attempts += 1;
+      const visible = await pairButton.isVisible().catch(() => false);
+      const text = await popupPage.locator("body").innerText().catch(() => "");
+      if (visible && text.includes(expectedCode)) return true;
+      if (attempts % 5 === 0) {
+        await popupPage.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+      }
+      return false;
+    }, 15_000, 300, "Extension popup.html did not show 'Pair this Chrome profile' with the matching pairing verification code from aside setup.");
+
+    await pairButton.click();
+
+    // Keep popup open until the paired profile comes online in aside_find({v:2}).
+    const ready = await waitUntil(async () => {
+      if (client.closed) {
+        throw new VerificationFailure(`MCP exited while waiting for paired profile (${client.exitInfo}). ${client.stderrSummary()}`);
+      }
+      const raw = await client.callToolRaw("aside_find", { v: 2 });
+      if (raw.isError) return null;
+      const data = JSON.parse(raw.content[0].text);
+      if (!Array.isArray(data.rows)) return null;
+      const deskRow = data.rows.find((row) => row.tabId === deskTabId);
+      return deskRow ? { data, deskRow } : null;
+    }, 15_000, 250, "Paired Chrome profile did not appear in aside_find({v:2}) after clicking 'Pair this Chrome profile'.");
+
+    return ready;
+  } finally {
+    await popupPage.close().catch(() => {});
+    if (typeof deskTabId === "number") {
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
+    }
+  }
 }
 
 async function runAttachedSuite(tracker, fixture, { headed }) {
@@ -764,18 +1432,24 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
   });
   verify(setupRes.status === 0, `aside setup failed (exit ${setupRes.status}): ${(setupRes.stderr || setupRes.stdout).trim().slice(-300)}`);
 
+  const pairingCode = extractPairingCode(setupRes.stdout, setupRes.stderr);
+
   const hostsDir = join(userDataDir, "NativeMessagingHosts");
   verify(existsSync(hostsDir), "aside setup did not create NativeMessagingHosts under the temporary user-data-dir.");
   const manifests = readdirSync(hostsDir).filter((file) => file.endsWith(".json"));
   verify(manifests.length > 0, "aside setup did not write a Native Messaging host manifest JSON.");
   const hostManifest = JSON.parse(readFileSync(join(hostsDir, manifests[0]), "utf8"));
-  verify(typeof hostManifest.path === "string" && Array.isArray(hostManifest.allowed_origins) && hostManifest.allowed_origins.length > 0, "Native Messaging host manifest is missing path or allowed_origins.");
+  verify(
+    typeof hostManifest.path === "string" && Array.isArray(hostManifest.allowed_origins) && hostManifest.allowed_origins.length > 0,
+    "Native Messaging host manifest is missing path or allowed_origins.",
+  );
 
   const chromeArgs = [
     "--use-mock-keychain",
     "--password-store=basic",
     "--no-first-run",
     "--no-default-browser-check",
+    "--site-per-process",
     `--disable-extensions-except=${extensionDir}`,
     `--load-extension=${extensionDir}`,
   ];
@@ -790,289 +1464,1026 @@ async function runAttachedSuite(tracker, fixture, { headed }) {
   });
   tracker.trackContext(context);
 
-  const sw = await getExtensionWorker(context);
+  const { sw, extId } = await getExtensionIdentity(context);
 
-  // Use the initial page as the user's foreground desk tab.
   const deskPage = context.pages()[0] ?? await context.newPage();
   await deskPage.goto(`${fixture.baseUrl}/desk`, { waitUntil: "domcontentloaded" });
-  const deskTabId = await waitUntil(async () => {
+  const deskInfo = await waitUntil(async () => {
     const tabs = await sw.evaluate(async (url) => chrome.tabs.query({ url }), `${fixture.baseUrl}/desk`);
-    return tabs[0]?.id ?? null;
+    return tabs[0] ? { id: tabs[0].id, windowId: tabs[0].windowId } : null;
   }, 8_000, 100, "Could not resolve foreground desk tab.");
+  const deskTabId = deskInfo.id;
+  const deskWindowId = deskInfo.windowId;
 
   const client = new McpClient(asideHome, tracker);
   await client.initialize();
 
-  // Wait until Chrome's Native Messaging host accepts MCP connections.
-  await waitUntil(async () => {
-    if (client.closed) {
-      throw new VerificationFailure(`MCP process exited while waiting for Native Messaging (${client.exitInfo}). ${client.stderrSummary()}`);
-    }
-    const raw = await client.callToolRaw("aside_find", {});
-    if (raw.isError) return false;
-    const data = JSON.parse(raw.content[0].text);
-    return Array.isArray(data.tabs);
-  }, 15_000, 250, "Attached Chrome Native Messaging bridge did not become ready.");
+  // Before one-time pairing, unpaired Chrome tabs must not be exposed.
+  const prePairRaw = await client.callToolRaw("aside_find", { v: 2 });
+  const prePairPayload = JSON.parse(prePairRaw.content[0].text);
+  if (!prePairRaw.isError) {
+    assertFindPageShape(prePairPayload);
+    verify(!prePairPayload.rows.some((row) => row.tabId === deskTabId), "Unpaired Chrome profile leaked tabs before pairing confirmation.");
+  }
+
+  // One-time pairing via popup.html, comparing verification code and clicking 'Pair this Chrome profile'.
+  const initialReady = await pairViaPopup(context, extId, pairingCode, client, deskTabId, sw);
+
+  const profileId = initialReady.deskRow.profile;
+  verify(typeof profileId === "string" && profileId.length > 0, "Paired profile row did not report a profile ID.");
+
+  // Legacy taskless open must be rejected with UPGRADE_REQUIRED and never touch attached Chrome.
+  const tabsBeforeLegacy = await sw.evaluate(async () => (await chrome.tabs.query({})).length);
+  await client.callToolError("aside_open", { url: `${fixture.baseUrl}/isolated` }, "UPGRADE_REQUIRED");
+  const tabsAfterLegacy = await sw.evaluate(async () => (await chrome.tabs.query({})).length);
+  verify(tabsAfterLegacy === tabsBeforeLegacy, "Rejected legacy aside_open opened a tab in attached Chrome.");
 
   let passed = true;
 
-  passed = (await runCase("attached-unshared-invisible", async () => {
-    const { page, tabId } = await openTrackedTab(context, sw, `${fixture.baseUrl}/unshared`);
+  passed = (await runCase("attached-complete-discovery", async () => {
+    const dupA = await openTrackedTab(context, sw, `${fixture.baseUrl}/same`, { activateDeskId: deskTabId });
+    const dupB = await openTrackedTab(context, sw, `${fixture.baseUrl}/same`, { activateDeskId: deskTabId });
+    const pinned = await openTrackedTab(context, sw, `${fixture.baseUrl}/pinned`, { activateDeskId: deskTabId });
+    const grouped = await openTrackedTab(context, sw, `${fixture.baseUrl}/grouped`, { activateDeskId: deskTabId });
+    let restrictedTabId = null;
+    let win2Id = null;
+    let win2TabId = null;
     try {
+      await sw.evaluate((id) => chrome.tabs.update(id, { pinned: true }), pinned.tabId);
+      const userGroupId = await sw.evaluate(async ({ tabId, windowId }) => {
+        const gid = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } });
+        await chrome.tabGroups.update(gid, { title: "User Group", color: "grey", collapsed: true });
+        return gid;
+      }, { tabId: grouped.tabId, windowId: deskWindowId });
+
+      restrictedTabId = await sw.evaluate(async (windowId) => {
+        const tab = await chrome.tabs.create({ windowId, url: "chrome://version", active: false });
+        return tab.id;
+      }, deskWindowId);
+
+      const win2 = await sw.evaluate(async (url) => {
+        const w = await chrome.windows.create({ url, focused: false });
+        return { windowId: w.id, tabId: w.tabs?.[0]?.id ?? null };
+      }, `${fixture.baseUrl}/win2`);
+      win2Id = win2.windowId;
+      win2TabId = win2.tabId;
+
+      await waitUntil(async () => {
+        const info = await getTabInfo(sw, win2TabId);
+        return info.exists && info.url.includes("/win2");
+      }, 8_000, 150, "Second window tab did not finish navigating.");
       await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
 
-      const initialFind = await client.callToolOk("aside_find", {});
-      verify(Array.isArray(initialFind.tabs), "aside_find did not return tabs array.");
-      verify(!initialFind.tabs.some((tab) => tab.title.includes("Unshared Secret Page")), "Unshared tab was visible in aside_find.");
+      const realTabs = await sw.evaluate(async () => chrome.tabs.query({}));
+      const realTabIds = new Set(realTabs.map((tab) => tab.id));
 
-      await shareTabAsUser(sw, tabId, deskTabId);
-      const sharedFind = await waitUntil(async () => {
-        const res = await client.callToolOk("aside_find", { query: "Unshared Secret Page" });
-        return res.tabs.length === 1 ? res : null;
-      }, 6_000, 150, "Shared tab did not appear in aside_find.");
+      const discovery = await findAll(client, { limit: 2 });
+      verify(
+        discovery.pages.length >= 3,
+        `Expected paginated aside_find({v:2, limit: 2}) to span >= 3 pages, got ${discovery.pages.length}.`,
+      );
+      verify(
+        typeof discovery.first.next === "string" && discovery.first.next.length > 0,
+        "Expected first page of paginated aside_find({v:2, limit: 2}) to return a non-empty next cursor.",
+      );
+      verify(
+        discovery.last.next === null,
+        "Expected final page of paginated aside_find({v:2, limit: 2}) to return next: null.",
+      );
+      for (let i = 0; i < discovery.pages.length; i += 1) {
+        verify(
+          discovery.pages[i].rows.length <= 2,
+          `Expected page ${i} of aside_find({v:2, limit: 2}) to contain <= 2 rows, got ${discovery.pages[i].rows.length}.`,
+        );
+        if (i < discovery.pages.length - 1) {
+          verify(
+            typeof discovery.pages[i].next === "string" && discovery.pages[i].next.length > 0,
+            `Expected non-final page ${i} of paginated aside_find to have a non-empty next cursor.`,
+          );
+        }
+      }
 
-      const found = sharedFind.tabs[0];
-      assertFindTabShape(found);
-      verify(found.busy === false && found.active === false, "Shared background tab reported unexpected busy/active flags.");
+      const seenIds = new Set();
+      for (const row of discovery.rows) {
+        if (Number.isInteger(row.tabId)) {
+          verify(!seenIds.has(row.tabId), `aside_find({v:2, limit: 2}) returned duplicate tabId ${row.tabId}.`);
+          seenIds.add(row.tabId);
+        }
+      }
 
-      // Toggle share off and verify visibility and candidate invalidation.
-      await shareTabAsUser(sw, tabId, deskTabId);
-      await waitUntil(async () => {
-        const res = await client.callToolOk("aside_find", { query: "Unshared Secret Page" });
-        return res.tabs.length === 0;
-      }, 6_000, 150, "Unshared tab remained visible after toggling share off.");
+      for (const expectedId of realTabIds) {
+        verify(seenIds.has(expectedId), `aside_find({v:2, limit: 2}) missed real Chrome tabId ${expectedId}.`);
+      }
+      verify(
+        seenIds.size === realTabIds.size,
+        `Paginated aside_find({v:2, limit: 2}) unique tabId count (${seenIds.size}) disagreed with real Chrome tab count (${realTabIds.size}).`,
+      );
 
-      await client.callToolError("aside_claim", { candidate: found.candidate });
+      const rowDupA = discovery.rows.find((row) => row.tabId === dupA.tabId);
+      const rowDupB = discovery.rows.find((row) => row.tabId === dupB.tabId);
+      const rowGrouped = discovery.rows.find((row) => row.tabId === grouped.tabId);
+      const rowWin2 = discovery.rows.find((row) => row.tabId === win2TabId);
+      verify(rowDupA && rowDupB && typeof rowDupA.candidate === "string" && typeof rowDupB.candidate === "string" && rowDupA.candidate !== rowDupB.candidate, "Duplicate tabs did not receive distinct candidates.");
+      verify(rowGrouped && rowGrouped.groupId === userGroupId, `Grouped tab reported wrong groupId (${rowGrouped?.groupId} vs ${userGroupId}).`);
+      verify(rowWin2 && rowWin2.windowId === win2Id, "Second window tab reported wrong windowId.");
+
+      // Always execute repeated-cursor consistency check across paginated results.
+      const repeat = await client.callToolOk("aside_find", { v: 2, limit: 2, cursor: discovery.first.next });
+      assertFindPageShape(repeat);
+      const ids1 = discovery.pages[1].rows.map((row) => row.tabId);
+      const ids2 = repeat.rows.map((row) => row.tabId);
+      verify(JSON.stringify(ids1) === JSON.stringify(ids2), "Repeated aside_find cursor did not return identical page rows.");
+      verify(
+        typeof repeat.next === "string" && repeat.next.length > 0,
+        "Repeated cursor on non-final page did not return a non-empty next cursor.",
+      );
+
+      // Query filter narrows rows while counts keeps unfiltered totals.
+      const filtered = await findAll(client, { query: "Shared Project Board" });
+      verify(filtered.rows.length === 2, `Expected 2 rows for duplicate title query, got ${filtered.rows.length}.`);
+      const totalCount = filtered.first.counts.total ?? filtered.first.counts.tabs ?? filtered.first.counts.unfiltered;
+      if (typeof totalCount === "number") {
+        verify(totalCount >= realTabIds.size, `Filtered counts total (${totalCount}) dropped below real tab count (${realTabIds.size}).`);
+      }
+      return `pages=${discovery.pages.length}, tabs=${realTabIds.size}`;
     } finally {
-      await page.close().catch(() => {});
+      if (typeof win2Id === "number") await sw.evaluate((id) => chrome.windows.remove(id), win2Id).catch(() => {});
+      if (typeof restrictedTabId === "number") await sw.evaluate((id) => chrome.tabs.remove(id), restrictedTabId).catch(() => {});
+      await dupA.page.close().catch(() => {});
+      await dupB.page.close().catch(() => {});
+      await pinned.page.close().catch(() => {});
+      await grouped.page.close().catch(() => {});
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
     }
   })) && passed;
 
-  passed = (await runCase("attached-duplicate-and-restore", async () => {
-    const sameUrl = `${fixture.baseUrl}/same`;
-    const tabA = await openTrackedTab(context, sw, sameUrl);
-    const tabB = await openTrackedTab(context, sw, sameUrl);
+  passed = (await runCase("attached-open-logged-in-result", async () => {
+    // Seed profile login cookie and keep two existing portal tabs open (never shared).
+    const loginTab = await openTrackedTab(context, sw, `${fixture.baseUrl}/login`, { activateDeskId: deskTabId });
+    await loginTab.page.close().catch(() => {});
+    const existingPortal1 = await openTrackedTab(context, sw, `${fixture.baseUrl}/portal`, { activateDeskId: deskTabId });
+    const existingPortal2 = await openTrackedTab(context, sw, `${fixture.baseUrl}/portal`, { activateDeskId: deskTabId });
+    const before1 = await readPageState(existingPortal1.page);
+    const before2 = await readPageState(existingPortal2.page);
+    let openedTabId = null;
+    let promotedTabId = null;
     try {
-      await tabA.page.locator("#draft").fill("unsaved-draft-A");
-      await tabA.page.evaluate(() => window.scrollTo(0, 420));
-      await tabB.page.locator("#draft").fill("");
-      await tabB.page.evaluate(() => window.scrollTo(0, 360));
+      const { task } = await client.callToolOk("aside_begin", {});
+      const opened = await client.callToolOk("aside_open", {
+        task,
+        op: nextOp("open-portal"),
+        url: `${fixture.baseUrl}/portal`,
+      });
+      verify(typeof opened.page === "string" && typeof opened.member === "string", "aside_open did not return page and member.");
 
-      const beforeA = await readPageState(tabA.page);
-      const beforeB = await readPageState(tabB.page);
-      verify(beforeA.docToken !== beforeB.docToken, "Duplicate fixture pages did not get distinct document tokens.");
-      verify(beforeA.scrollY >= 300 && beforeB.scrollY >= 300, "Pre-borrow scroll position was not applied.");
+      // Also open a temporary tab and a temporary tab later promoted with aside_keep.
+      const tempDrop = await client.callToolOk("aside_open", {
+        task,
+        op: nextOp("open-temp-drop"),
+        url: `${fixture.baseUrl}/temp-scratch`,
+        disposition: "temporary",
+      });
+      const tempKeep = await client.callToolOk("aside_open", {
+        task,
+        op: nextOp("open-temp-keep"),
+        url: `${fixture.baseUrl}/temp-promoted`,
+        disposition: "temporary",
+      });
+      await client.callToolOk("aside_keep", { task, op: nextOp("keep-promoted"), scope: "page", member: tempKeep.member });
 
-      const infoABefore = await getTabInfo(sw, tabA.tabId);
-      const infoBBefore = await getTabInfo(sw, tabB.tabId);
-      verify(infoABefore.index !== infoBBefore.index, "Duplicate tabs did not have distinct indices.");
+      const deskMid = await getTabInfo(sw, deskTabId);
+      verify(deskMid.active === true, "aside_open stole foreground focus from desk tab.");
 
-      await shareTabAsUser(sw, tabA.tabId, deskTabId);
-      await shareTabAsUser(sw, tabB.tabId);
+      const snap1 = await client.callToolOk("browser_snapshot", { page: opened.page });
+      assertSnapshotShape(snap1);
+      verify(snap1.snapshot.includes("Signed in as user-42"), "Attached aside_open did not reuse Chrome profile login session.");
 
-      // Claiming while the newly shared tab is still in the foreground must fail with USER_ACTIVE without consuming the share.
-      const fgTabB = await waitUntil(async () => {
-        const res = await client.callToolOk("aside_find", { query: "Shared Project Board" });
-        const b = res.tabs.find((tab) => tab.index === infoBBefore.index);
-        return res.tabs.length === 2 && b?.active === true ? b : null;
-      }, 6_000, 150, "Foreground shared tab B did not appear active in aside_find.");
-      assertFindTabShape(fgTabB);
-      verify(fgTabB.busy === false, "Foreground shared tab B reported busy before claim.");
-      const fgErr = await client.callToolError("aside_claim", { candidate: fgTabB.candidate });
-      verify(/\bUSER_ACTIVE\b/.test(fgErr), `Expected USER_ACTIVE when claiming foreground tab, got: ${fgErr}`);
+      const menuBtn = extractRef(snap1.snapshot, "button", "Account menu");
+      await client.callToolOk("browser_hover", { page: opened.page, revision: snap1.revision, target: menuBtn, op: nextOp("hover-menu") });
 
-      // Switching away without clicking the icon again must keep tab B shared, not busy, and claimable with a fresh candidate.
+      const snap2 = await client.callToolOk("browser_snapshot", { page: opened.page });
+      assertSnapshotShape(snap2);
+      const favLink = extractRef(snap2.snapshot, "link", "My Favorites");
+      await client.callToolOk("browser_follow", {
+        page: opened.page,
+        revision: snap2.revision,
+        target: favLink,
+        where: "current",
+        op: nextOp("follow-fav"),
+      });
+
+      await client.callToolOk("browser_wait", { page: opened.page, expect: { text: "Personal Favorites: user-42" }, timeout: 5_000 });
+      const snap3 = await client.callToolOk("browser_snapshot", { page: opened.page });
+      assertSnapshotShape(snap3);
+      verify(getLocationUrl(snap3.location).includes("/favorites"), `Favorites final location mismatch: ${JSON.stringify(snap3.location)}`);
+
+      // Locate Chrome tabIds for verification after finish.
+      const duringTabs = await sw.evaluate(async () => chrome.tabs.query({}));
+      const favTab = duringTabs.find((tab) => (tab.url || "").includes("/favorites"));
+      const tempDropTab = duringTabs.find((tab) => (tab.url || "").includes("/temp-scratch"));
+      const tempKeepTab = duringTabs.find((tab) => (tab.url || "").includes("/temp-promoted"));
+      verify(favTab && tempDropTab && tempKeepTab, "Could not locate opened attached tabs in Chrome.");
+      openedTabId = favTab.id;
+      promotedTabId = tempKeepTab.id;
+
+      const finished = await client.callToolOk("aside_finish", { task, op: nextOp("finish-fav") });
+      verify(Array.isArray(finished.pages), "aside_finish did not return {pages: [...]}.");
+
+      // Default result page and promoted page must remain open; temporary page must be closed.
+      const favAfter = await getTabInfo(sw, openedTabId);
+      const promotedAfter = await getTabInfo(sw, promotedTabId);
+      const dropAfter = await waitUntil(async () => {
+        const info = await getTabInfo(sw, tempDropTab.id);
+        return !info.exists ? info : null;
+      }, 6_000, 150, "Explicit temporary tab was not closed on normal aside_finish.");
+
+      verify(favAfter.exists && favAfter.active === false, "Delivered favorites result page did not remain open in background.");
+      verify(promotedAfter.exists && promotedAfter.active === false, "aside_keep promoted page did not remain open.");
+      verify(!dropAfter.exists, "Temporary tab still exists after aside_finish.");
+
+      const postFind = await findAll(client);
+      const favRow = postFind.rows.find((row) => row.tabId === openedTabId);
+      verify(favRow && favRow.busy === false, "Delivered favorites page remained busy after aside_finish.");
+
+      // Existing portal tabs must remain completely untouched.
+      const after1 = await readPageState(existingPortal1.page);
+      const after2 = await readPageState(existingPortal2.page);
+      verify(after1.docToken === before1.docToken && after2.docToken === before2.docToken, "Existing same-site tabs were disturbed by aside_open.");
+      verify((await getTabInfo(sw, deskTabId)).active === true, "Desk tab lost focus during open-favorites journey.");
+    } finally {
+      if (typeof openedTabId === "number") await sw.evaluate((id) => chrome.tabs.remove(id), openedTabId).catch(() => {});
+      if (typeof promotedTabId === "number") await sw.evaluate((id) => chrome.tabs.remove(id), promotedTabId).catch(() => {});
+      await existingPortal1.page.close().catch(() => {});
+      await existingPortal2.page.close().catch(() => {});
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
+    }
+  })) && passed;
+
+  passed = (await runCase("attached-mixed-group-and-layout", async () => {
+    const issue = await openTrackedTab(context, sw, `${fixture.baseUrl}/issue`, { activateDeskId: deskTabId });
+    const doc = await openTrackedTab(context, sw, `${fixture.baseUrl}/doc`, { activateDeskId: deskTabId });
+    const pinned = await openTrackedTab(context, sw, `${fixture.baseUrl}/pinned`, { activateDeskId: deskTabId });
+    const workBorrow = await openTrackedTab(context, sw, `${fixture.baseUrl}/work-borrow`, { activateDeskId: deskTabId });
+    const createdTabIds = [];
+    try {
+      await sw.evaluate((id) => chrome.tabs.update(id, { pinned: true }), pinned.tabId);
+
+      const inv = await findAll(client);
+      const issueRow = inv.rows.find((row) => row.tabId === issue.tabId);
+      const docRow = inv.rows.find((row) => row.tabId === doc.tabId);
+      const pinnedRow = inv.rows.find((row) => row.tabId === pinned.tabId);
+      verify(issueRow && docRow && pinnedRow, "Could not find fixture tabs for research group scenario.");
+
+      const { task } = await client.callToolOk("aside_begin", {
+        name: "Research",
+        color: "green",
+        profile: profileId,
+        window: deskWindowId,
+      });
+
+      // Pure-layout occupancy: add Issue and Doc without attaching debugger.
+      const addedIssue = await client.callToolOk("aside_group", {
+        task,
+        op: nextOp("grp-add-issue"),
+        action: "add",
+        candidate: issueRow.candidate,
+      });
+      const addedDoc = await client.callToolOk("aside_group", {
+        task,
+        op: nextOp("grp-add-doc"),
+        action: "add",
+        candidate: docRow.candidate,
+      });
+      verify(typeof addedIssue.member === "string" && typeof addedDoc.member === "string", "aside_group add did not return member handles.");
+
+      // Pinned tab must stay in place (not unpinned or forced into the group).
+      const addedPinned = await client.callToolOk("aside_group", {
+        task,
+        op: nextOp("grp-add-pinned"),
+        action: "add",
+        candidate: pinnedRow.candidate,
+      });
+      const pinnedInfo = await getTabInfo(sw, pinned.tabId);
+      verify(pinnedInfo.pinned === true && pinnedInfo.groupId === -1, "Pinned tab was forcibly unpinned or moved into a group.");
+      if (addedPinned.member) {
+        await client.callToolOk("aside_release", { task, member: addedPinned.member, op: nextOp("grp-rel-pinned") });
+      }
+
+      // Upgrade pure-layout Issue member to controlled lease and interact.
+      const claimedIssue = await client.callToolOk("aside_claim", {
+        task,
+        op: nextOp("grp-claim-issue"),
+        member: addedIssue.member,
+      });
+      const issueSnap = await client.callToolOk("browser_snapshot", { page: claimedIssue.page });
+      assertSnapshotShape(issueSnap);
+      const issueBtn = extractRef(issueSnap.snapshot, "button", "Record check");
+      await client.callToolOk("browser_click", { page: claimedIssue.page, revision: issueSnap.revision, target: issueBtn, op: nextOp("grp-click-issue") });
+      verify((await readPageState(issue.page)).clickCount === 1, "Upgraded group member click did not apply to Issue tab.");
+
+      // Parallel open of two new research pages into the same native group.
+      const [note1, note2] = await Promise.all([
+        client.callToolOk("aside_open", { task, op: nextOp("grp-open-1"), url: `${fixture.baseUrl}/research-1` }),
+        client.callToolOk("aside_open", { task, op: nextOp("grp-open-2"), url: `${fixture.baseUrl}/research-2` }),
+      ]);
+      verify(note1.page && note2.page && note1.page !== note2.page, "Parallel aside_open did not create two distinct pages.");
+
+      const allTabs = await sw.evaluate(async () => chrome.tabs.query({}));
+      const n1Tab = allTabs.find((tab) => (tab.url || "").includes("/research-1"));
+      const n2Tab = allTabs.find((tab) => (tab.url || "").includes("/research-2"));
+      verify(n1Tab && n2Tab, "Opened research pages not found in Chrome.");
+      createdTabIds.push(n1Tab.id, n2Tab.id);
+
+      const [tIssue, tDoc, tN1, tN2] = await Promise.all([
+        getTabInfo(sw, issue.tabId),
+        getTabInfo(sw, doc.tabId),
+        getTabInfo(sw, n1Tab.id),
+        getTabInfo(sw, n2Tab.id),
+      ]);
+      const gid = tIssue.groupId;
+      verify(Number.isInteger(gid) && gid > -1, `Expected real Chrome groupId > -1, got ${gid}.`);
+      verify(tDoc.groupId === gid && tN1.groupId === gid && tN2.groupId === gid, `4 mixed tabs did not share one native groupId (${tIssue.groupId}, ${tDoc.groupId}, ${tN1.groupId}, ${tN2.groupId}).`);
+
+      const groupMeta = await getGroupInfo(sw, gid);
+      verify(groupMeta.exists && groupMeta.title === "Research" && groupMeta.color === "green", `Native group metadata mismatch: ${JSON.stringify(groupMeta)}`);
+
+      // Update group title/color and remove/re-add Doc without closing it.
+      await client.callToolOk("aside_group", { task, op: nextOp("grp-update"), action: "update", name: "Research v2", color: "blue" });
+      const updatedMeta = await getGroupInfo(sw, gid);
+      verify(updatedMeta.title === "Research v2" && updatedMeta.color === "blue", `Group update did not reflect in Chrome: ${JSON.stringify(updatedMeta)}`);
+
+      await client.callToolOk("aside_group", { task, op: nextOp("grp-remove-doc"), action: "remove", member: addedDoc.member });
+      const docAfterRemove = await getTabInfo(sw, doc.tabId);
+      verify(docAfterRemove.exists && docAfterRemove.groupId === -1, "Removed doc tab was closed or remained in group.");
+
+      const invReadd = await findAll(client);
+      const docFresh = invReadd.rows.find((row) => row.tabId === doc.tabId);
+      verify(docFresh && docFresh.busy === false, "Removed pure-layout doc tab did not return to busy: false.");
+      await client.callToolOk("aside_group", { task, op: nextOp("grp-readd-doc"), action: "add", candidate: docFresh.candidate });
+      verify((await getTabInfo(sw, doc.tabId)).groupId === gid, "Re-added doc tab did not rejoin the task's native group.");
+
+      // Whole-group delivery with includeBorrowed: true keeps all 4 tabs in the native group.
+      await client.callToolOk("aside_keep", { task, op: nextOp("grp-keep"), scope: "group", includeBorrowed: true });
+      const finished = await client.callToolOk("aside_finish", { task, op: nextOp("grp-finish") });
+      verify(Array.isArray(finished.pages), "aside_finish did not return pages array.");
+
+      for (const tabId of [issue.tabId, doc.tabId, n1Tab.id, n2Tab.id]) {
+        const info = await getTabInfo(sw, tabId);
+        verify(info.exists && info.groupId === gid, `Delivered group member ${tabId} did not remain in group ${gid}.`);
+      }
+
+      // Work-only group (no aside_keep): borrowed tab leaves group and returns; new result page stays open.
+      const invWork = await findAll(client);
+      const workBorrowRow = invWork.rows.find((row) => row.tabId === workBorrow.tabId);
+      verify(workBorrowRow, "Work-borrow tab missing from aside_find.");
+      const { task: workTask } = await client.callToolOk("aside_begin", {
+        name: "ScratchWork",
+        color: "orange",
+        profile: profileId,
+        window: deskWindowId,
+      });
+      await client.callToolOk("aside_group", { task: workTask, op: nextOp("work-add"), action: "add", candidate: workBorrowRow.candidate });
+      await client.callToolOk("aside_open", { task: workTask, op: nextOp("work-open"), url: `${fixture.baseUrl}/work-result` });
+      const workResultTab = (await sw.evaluate(async () => chrome.tabs.query({}))).find((tab) => (tab.url || "").includes("/work-result"));
+      verify(workResultTab, "Work result page not found in Chrome.");
+      createdTabIds.push(workResultTab.id);
+
+      await client.callToolOk("aside_finish", { task: workTask, op: nextOp("work-finish") });
+      const workBorrowAfter = await getTabInfo(sw, workBorrow.tabId);
+      const workResultAfter = await getTabInfo(sw, workResultTab.id);
+      verify(workBorrowAfter.exists && workBorrowAfter.groupId === -1, "Borrowed tab in non-kept work group did not return out of work group.");
+      verify(workResultAfter.exists && workResultAfter.groupId === -1, "New result page from non-kept work group did not remain ungrouped in window.");
+    } finally {
+      for (const id of createdTabIds) await sw.evaluate((tabId) => chrome.tabs.remove(tabId), id).catch(() => {});
+      await issue.page.close().catch(() => {});
+      await doc.page.close().catch(() => {});
+      await pinned.page.close().catch(() => {});
+      await workBorrow.page.close().catch(() => {});
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
+    }
+  })) && passed;
+
+  passed = (await runCase("attached-cross-connection-mutex-and-return", async () => {
+    const layoutTab = await openTrackedTab(context, sw, `${fixture.baseUrl}/layout-target`, { activateDeskId: deskTabId });
+    const mutexTab = await openTrackedTab(context, sw, `${fixture.baseUrl}/mutex-target`, { activateDeskId: deskTabId });
+    const clientB = new McpClient(asideHome, tracker);
+    let peerTabId = null;
+    try {
+      await mutexTab.page.locator("#draft").fill("unsaved-mutex-draft");
+      await mutexTab.page.evaluate(() => window.scrollTo(0, 420));
+      const beforeMutex = await readPageState(mutexTab.page);
+      const infoMutexBefore = await getTabInfo(sw, mutexTab.tabId);
+      verify(beforeMutex.scrollY >= 300, "Pre-borrow scroll offset did not apply on mutex target.");
+
+      await clientB.initialize();
+      const invA = await findAll(client);
+      const layoutRow = invA.rows.find((row) => row.tabId === layoutTab.tabId);
+      const mutexRow = invA.rows.find((row) => row.tabId === mutexTab.tabId);
+      verify(layoutRow && mutexRow, "Could not locate mutex fixture tabs.");
+
+      const { task: taskA } = await client.callToolOk("aside_begin", {
+        name: "MutexA",
+        color: "yellow",
+        profile: profileId,
+        window: deskWindowId,
+      });
+      const layoutMem = await client.callToolOk("aside_group", {
+        task: taskA,
+        op: nextOp("mx-layout-add"),
+        action: "add",
+        candidate: layoutRow.candidate,
+      });
+      const mutexClaim = await client.callToolOk("aside_claim", {
+        task: taskA,
+        op: nextOp("mx-claim"),
+        candidate: mutexRow.candidate,
+      });
+
+      // Perform a click (which scrolls down to the button) so release must restore scrollY.
+      const snapM = await client.callToolOk("browser_snapshot", { page: mutexClaim.page });
+      assertSnapshotShape(snapM);
+      const btnM = extractRef(snapM.snapshot, "button", "Record check");
+      await client.callToolOk("browser_click", { page: mutexClaim.page, revision: snapM.revision, target: btnM, op: nextOp("mx-click") });
+
+      // Client B sees both tabs as busy and gets BUSY when trying to steal pure-layout or control leases.
+      const invB = await findAll(clientB);
+      const bLayout = invB.rows.find((row) => row.tabId === layoutTab.tabId);
+      const bMutex = invB.rows.find((row) => row.tabId === mutexTab.tabId);
+      verify(bLayout?.busy === true && bMutex?.busy === true, "Second connection did not observe busy: true on occupied tabs.");
+
+      const { task: taskB } = await clientB.callToolOk("aside_begin", {
+        name: "MutexB",
+        color: "purple",
+        profile: profileId,
+        window: deskWindowId,
+      });
+      await clientB.callToolError("aside_claim", { task: taskB, op: nextOp("b-steal-layout-claim"), candidate: bLayout.candidate }, "BUSY");
+      await clientB.callToolError("aside_group", { task: taskB, op: nextOp("b-steal-layout-grp"), action: "add", candidate: bLayout.candidate }, "BUSY");
+      await clientB.callToolError("aside_claim", { task: taskB, op: nextOp("b-steal-ctrl"), candidate: bMutex.candidate }, "BUSY");
+
+      // Client B can still open its own tab in its own group in the same window concurrently.
+      await clientB.callToolOk("aside_open", { task: taskB, op: nextOp("b-own-open"), url: `${fixture.baseUrl}/peer-page` });
+      const peerTab = (await sw.evaluate(async () => chrome.tabs.query({}))).find((tab) => (tab.url || "").includes("/peer-page"));
+      const layoutGroupId = (await getTabInfo(sw, layoutTab.tabId)).groupId;
+      verify(peerTab && peerTab.groupId > -1 && peerTab.groupId !== layoutGroupId, "Peer connection did not keep its own isolated group in the same window.");
+      peerTabId = peerTab.id;
+
+      // Client A releases and finishes; mutex tab must restore document, draft, scrollY, and index.
+      await client.callToolOk("aside_release", { task: taskA, member: mutexClaim.member, op: nextOp("a-rel-mutex") });
+      await client.callToolOk("aside_release", { task: taskA, member: layoutMem.member, op: nextOp("a-rel-layout") });
+      await client.callToolOk("aside_finish", { task: taskA, op: nextOp("a-finish") });
+
+      const afterMutex = await readPageState(mutexTab.page);
+      const infoMutexAfter = await getTabInfo(sw, mutexTab.tabId);
+      verify(afterMutex.docToken === beforeMutex.docToken, "Mutex tab reloaded during borrow/release.");
+      verify(afterMutex.draft === "unsaved-mutex-draft", `Unsaved draft changed: ${afterMutex.draft}`);
+      verify(afterMutex.clickCount === 1, `Expected clickCount 1, got ${afterMutex.clickCount}.`);
+      verify(Math.abs(afterMutex.scrollY - beforeMutex.scrollY) <= 5, `Scroll position was not restored (${beforeMutex.scrollY} -> ${afterMutex.scrollY}).`);
+      verify(infoMutexAfter.index === infoMutexBefore.index && infoMutexAfter.groupId === -1, `Tab position/group not restored (${infoMutexBefore.index} -> ${infoMutexAfter.index}, group=${infoMutexAfter.groupId}).`);
+      verify((await getTabInfo(sw, deskTabId)).active === true, "Desk tab lost focus during cross-connection test.");
+
+      // Client B can now claim mutexTab after A released it.
+      const invB2 = await waitUntil(async () => {
+        const res = await findAll(clientB);
+        const row = res.rows.find((item) => item.tabId === mutexTab.tabId);
+        return row && row.busy === false ? row : null;
+      }, 6_000, 150, "Released tab did not become busy: false for second connection.");
+
+      const bClaim = await clientB.callToolOk("aside_claim", { task: taskB, op: nextOp("b-claim-after-rel"), candidate: invB2.candidate });
+      await clientB.callToolOk("browser_snapshot", { page: bClaim.page });
+
+      // Abruptly kill Client B; lease must be released and Client A can reclaim cleanly.
+      await clientB.close({ force: true });
+
+      const invAfterKill = await waitUntil(async () => {
+        const res = await findAll(client);
+        const row = res.rows.find((item) => item.tabId === mutexTab.tabId);
+        return row && row.busy === false ? row : null;
+      }, 8_000, 200, "Forced disconnect of Client B did not release its lease.");
+
+      const { task: taskA2 } = await client.callToolOk("aside_begin", {});
+      const reclaim = await client.callToolOk("aside_claim", { task: taskA2, op: nextOp("a-reclaim"), candidate: invAfterKill.candidate });
+      await client.callToolOk("aside_release", { task: taskA2, member: reclaim.member, op: nextOp("a-reclaim-rel") });
+      await client.callToolOk("aside_finish", { task: taskA2, op: nextOp("a-reclaim-fin") });
+
+      const afterKill = await readPageState(mutexTab.page);
+      verify(afterKill.docToken === beforeMutex.docToken && afterKill.draft === "unsaved-mutex-draft", "Document or draft was corrupted after peer disconnect.");
+    } finally {
+      await clientB.close().catch(() => {});
+      if (typeof peerTabId === "number") await sw.evaluate((id) => chrome.tabs.remove(id), peerTabId).catch(() => {});
+      await layoutTab.page.close().catch(() => {});
+      await mutexTab.page.close().catch(() => {});
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
+    }
+  })) && passed;
+
+  passed = (await runCase("attached-user-yield", async () => {
+    const fgTab = await openTrackedTab(context, sw, `${fixture.baseUrl}/yield-fg`);
+    const tabTakeover = await openTrackedTab(context, sw, `${fixture.baseUrl}/yield-tab`, { activateDeskId: deskTabId });
+    const popupStop = await openTrackedTab(context, sw, `${fixture.baseUrl}/yield-popup`, { activateDeskId: deskTabId });
+    let popupPage = null;
+    try {
+      // 1. Active tab: try focusing ONLY the test browser window, then calibrate expectations
+      //    strictly against Chrome's independent chrome.tabs.get + chrome.windows.get ground truth.
+      await sw.evaluate(async ({ tabId, windowId }) => {
+        await chrome.tabs.update(tabId, { active: true });
+        await chrome.windows.update(windowId, { focused: true }).catch(() => {});
+      }, { tabId: fgTab.tabId, windowId: deskWindowId });
+
+      const truthTab = await waitUntil(async () => {
+        const info = await getTabInfo(sw, fgTab.tabId);
+        return info.exists && info.active === true ? info : null;
+      }, 6_000, 150, "Chrome did not activate fgTab.");
+
+      if (!headed) {
+        await waitUntil(async () => {
+          const win = await getWindowInfo(sw, truthTab.windowId);
+          return win.exists && win.focused === true ? win : null;
+        }, 6_000, 150, "Headless Chrome window did not report focused: true after windows.update({ focused: true }).");
+      } else {
+        const focusDeadline = Date.now() + 500;
+        while (Date.now() < focusDeadline) {
+          const win = await getWindowInfo(sw, truthTab.windowId);
+          if (!win.exists || win.focused) break;
+          await sleep(100);
+        }
+      }
+
+      const { fgRow, truthWin } = await waitUntil(async () => {
+        const winBefore = await getWindowInfo(sw, truthTab.windowId);
+        const res = await findAll(client);
+        const winAfter = await getWindowInfo(sw, truthTab.windowId);
+        if (!winBefore.exists || !winAfter.exists || winBefore.focused !== winAfter.focused) return null;
+        const row = res.rows.find((item) => item.tabId === fgTab.tabId);
+        if (!row || row.active !== true) return null;
+        if (typeof row.focused === "boolean" && row.focused !== winAfter.focused) return null;
+        return { fgRow: row, truthWin: winAfter };
+      }, 6_000, 150, "Active tab inventory did not converge with Chrome window focus ground truth.");
+
+      verify(
+        fgRow.focused === truthWin.focused,
+        `aside_find focused (${fgRow.focused}) disagreed with Chrome ground truth (${truthWin.focused}).`,
+      );
+      if (!headed) {
+        verify(truthWin.focused === true, "Default headless test must observe focused=true to verify USER_ACTIVE.");
+      }
+
+      const readRes = await client.callToolOk("aside_read", { candidate: fgRow.candidate });
+      verify(
+        readRes.page === undefined && JSON.stringify(readRes).includes("Foreground Yield Target"),
+        "aside_read on active tab did not return read-only page content.",
+      );
+
+      const { task: yieldTask } = await client.callToolOk("aside_begin", {});
+      let step1Note;
+      if (truthWin.focused) {
+        await client.callToolError("aside_claim", { task: yieldTask, op: nextOp("yield-fg-claim"), candidate: fgRow.candidate }, "USER_ACTIVE");
+
+        await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
+        const bgRow = await waitUntil(async () => {
+          const res = await findAll(client);
+          const row = res.rows.find((item) => item.tabId === fgTab.tabId);
+          return row && row.active === false && row.busy === false ? row : null;
+        }, 6_000, 150, "Tab did not transition to background claimable state.");
+        const bgClaim = await client.callToolOk("aside_claim", { task: yieldTask, op: nextOp("yield-bg-claim"), candidate: bgRow.candidate });
+        await client.callToolOk("aside_release", { task: yieldTask, member: bgClaim.member, op: nextOp("yield-bg-rel") });
+        step1Note = "chrome.windows.focused=true active=true -> USER_ACTIVE";
+      } else {
+        // Headed window could not be focused by OS even after windows.update({ focused: true }):
+        // verify unfocused-window active-tab in-place control without activating/altering the window, then clean release.
+        const beforeUnfocused = await readPageState(fgTab.page);
+        const tabBefore = await getTabInfo(sw, fgTab.tabId);
+        const fgClaim = await client.callToolOk("aside_claim", {
+          task: yieldTask,
+          op: nextOp("yield-unfocused-claim"),
+          candidate: fgRow.candidate,
+        });
+        verify(
+          typeof fgClaim.page === "string" && typeof fgClaim.member === "string",
+          "aside_claim on unfocused active tab did not return page and member.",
+        );
+
+        const winAfterClaim = await getWindowInfo(sw, truthWin.id);
+        verify(
+          winAfterClaim.exists && winAfterClaim.focused === false && winAfterClaim.state === truthWin.state,
+          `aside_claim on unfocused active tab disturbed window focus/state (focused=${winAfterClaim.focused}, state=${winAfterClaim.state}).`,
+        );
+
+        const fgSnap = await client.callToolOk("browser_snapshot", { page: fgClaim.page });
+        assertSnapshotShape(fgSnap);
+        const fgBtn = extractRef(fgSnap.snapshot, "button", "Record check");
+        await client.callToolOk("browser_click", {
+          page: fgClaim.page,
+          revision: fgSnap.revision,
+          target: fgBtn,
+          op: nextOp("yield-unfocused-click"),
+        });
+
+        const afterClick = await readPageState(fgTab.page);
+        verify(
+          afterClick.clickCount === 1 && afterClick.docToken === beforeUnfocused.docToken,
+          `In-place control on unfocused active tab did not apply cleanly (clickCount=${afterClick.clickCount}).`,
+        );
+        const winAfterClick = await getWindowInfo(sw, truthWin.id);
+        verify(
+          winAfterClick.exists && winAfterClick.focused === false && winAfterClick.state === truthWin.state,
+          `In-place browser_click on unfocused active tab activated or altered window (focused=${winAfterClick.focused}, state=${winAfterClick.state}).`,
+        );
+        const tabAfterClick = await getTabInfo(sw, fgTab.tabId);
+        verify(
+          tabAfterClick.exists &&
+            tabAfterClick.windowId === tabBefore.windowId &&
+            tabAfterClick.index === tabBefore.index &&
+            tabAfterClick.groupId === tabBefore.groupId &&
+            tabAfterClick.active === true,
+          "Unfocused active tab was moved or deactivated during in-place control.",
+        );
+
+        await client.callToolOk("aside_release", {
+          task: yieldTask,
+          member: fgClaim.member,
+          op: nextOp("yield-unfocused-rel"),
+        });
+        await waitUntil(async () => {
+          const row = (await findAll(client)).rows.find((item) => item.tabId === fgTab.tabId);
+          return row && row.busy === false;
+        }, 6_000, 150, "Unfocused active tab remained busy after aside_release.");
+
+        const winAfterRelease = await getWindowInfo(sw, truthWin.id);
+        verify(
+          winAfterRelease.exists && winAfterRelease.focused === false && winAfterRelease.state === truthWin.state,
+          `aside_release on unfocused active tab activated or altered window (focused=${winAfterRelease.focused}, state=${winAfterRelease.state}).`,
+        );
+        const afterRelease = await readPageState(fgTab.page);
+        verify(
+          afterRelease.docToken === beforeUnfocused.docToken && afterRelease.clickCount === 1,
+          "Unfocused active tab state changed unexpectedly during aside_release.",
+        );
+        verify(
+          Math.abs(afterRelease.scrollY - beforeUnfocused.scrollY) <= 5,
+          `Unfocused active tab scrollY was not restored (${beforeUnfocused.scrollY} -> ${afterRelease.scrollY}).`,
+        );
+
+        await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
+        step1Note = "headed unfocused active tab (chrome.windows.focused=false active=true) -> in-place control without activating window, released";
+      }
+
+      // 2. User activates a currently borrowed background tab -> immediate yield.
+      const beforeTakeover = await readPageState(tabTakeover.page);
+      const takeoverRow = (await findAll(client)).rows.find((item) => item.tabId === tabTakeover.tabId);
+      const takeoverClaim = await client.callToolOk("aside_claim", { task: yieldTask, op: nextOp("yield-tk-claim"), candidate: takeoverRow.candidate });
+      const tkSnap = await client.callToolOk("browser_snapshot", { page: takeoverClaim.page });
+      const tkBtn = extractRef(tkSnap.snapshot, "button", "Record check");
+
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), tabTakeover.tabId);
+      await sleep(300);
+
+      await client.callToolError("browser_click", { page: takeoverClaim.page, revision: tkSnap.revision, target: tkBtn, op: nextOp("yield-tk-click") });
+      const afterTakeover = await readPageState(tabTakeover.page);
+      verify(afterTakeover.clickCount === 0 && afterTakeover.docToken === beforeTakeover.docToken, "Borrowed tab was mutated or reloaded after user activation takeover.");
       await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
 
-      const found = await waitUntil(async () => {
-        const res = await client.callToolOk("aside_find", { query: "Shared Project Board" });
-        return res.tabs.length === 2 && res.tabs.every((tab) => !tab.active) ? res : null;
-      }, 6_000, 150, "Two duplicate shared tabs did not remain visible in background after USER_ACTIVE.");
+      // 3. User clicks 'Stop page' or 'Stop task' in extension popup.html -> immediate yield.
+      const beforePopup = await readPageState(popupStop.page);
+      const popupRow = (await findAll(client)).rows.find((item) => item.tabId === popupStop.tabId);
+      const popupClaim = await client.callToolOk("aside_claim", { task: yieldTask, op: nextOp("yield-pop-claim"), candidate: popupRow.candidate });
+      const popSnap = await client.callToolOk("browser_snapshot", { page: popupClaim.page });
+      const popBtn = extractRef(popSnap.snapshot, "button", "Record check");
 
-      for (const tab of found.tabs) assertFindTabShape(tab);
-      const candA = found.tabs.find((tab) => tab.index === infoABefore.index);
-      const candB = found.tabs.find((tab) => tab.index === infoBBefore.index);
-      verify(candA && candB && candA.candidate !== candB.candidate, "Duplicate tabs could not be distinguished by index and candidate.");
-      verify(candA.busy === false && candB.busy === false, "Shared background tabs reported busy after switching away.");
+      popupPage = await context.newPage();
+      await popupPage.goto(`chrome-extension://${extId}/popup.html`, { waitUntil: "domcontentloaded" });
+      const stopPageBtn = popupPage.getByRole("button", { name: /^Stop page$/i }).first();
+      const stopTaskBtn = popupPage.getByRole("button", { name: /^Stop task$/i }).first();
+      const chosenStop = await waitUntil(async () => {
+        if (await stopPageBtn.isVisible().catch(() => false)) return stopPageBtn;
+        if (await stopTaskBtn.isVisible().catch(() => false)) return stopTaskBtn;
+        return null;
+      }, 8_000, 200, "Extension popup.html did not show a 'Stop page' or 'Stop task' control.");
+      await chosenStop.click();
 
-      const claimA = await client.callToolOk("aside_claim", { candidate: candA.candidate });
-      const claimB = await client.callToolOk("aside_claim", { candidate: candB.candidate });
-      verify(typeof claimA.page === "string" && typeof claimB.page === "string" && claimA.page !== claimB.page, "Claimed duplicate tabs did not get distinct page handles.");
+      await waitUntil(async () => {
+        const row = (await findAll(client)).rows.find((item) => item.tabId === popupStop.tabId);
+        return row && row.busy === false;
+      }, 6_000, 150, "Stopped tab remained busy after popup stop.");
 
-      // Re-claiming a consumed/busy candidate must fail.
-      await client.callToolError("aside_claim", { candidate: candA.candidate });
+      await client.callToolError("browser_click", { page: popupClaim.page, revision: popSnap.revision, target: popBtn, op: nextOp("yield-pop-click") });
+      const afterPopup = await readPageState(popupStop.page);
+      verify(afterPopup.clickCount === 0 && afterPopup.docToken === beforePopup.docToken, "Borrowed tab was mutated or reloaded after popup stop.");
+
+      await client.callToolOk("aside_finish", { task: yieldTask, op: nextOp("yield-finish") });
+      return step1Note;
+    } finally {
+      if (popupPage) await popupPage.close().catch(() => {});
+      await fgTab.page.close().catch(() => {});
+      await tabTakeover.page.close().catch(() => {});
+      await popupStop.page.close().catch(() => {});
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
+    }
+  })) && passed;
+
+  passed = (await runCase("attached-redirect-spa-and-ref-guards", async () => {
+    const dupA = await openTrackedTab(context, sw, `${fixture.baseUrl}/same`, { activateDeskId: deskTabId });
+    const dupB = await openTrackedTab(context, sw, `${fixture.baseUrl}/same`, { activateDeskId: deskTabId });
+    const spa = await openTrackedTab(context, sw, `${fixture.baseUrl}/spa`, { activateDeskId: deskTabId });
+    try {
+      const inv = await findAll(client);
+      const rowA = inv.rows.find((row) => row.tabId === dupA.tabId);
+      const rowB = inv.rows.find((row) => row.tabId === dupB.tabId);
+      const rowSpa = inv.rows.find((row) => row.tabId === spa.tabId);
+      verify(rowA && rowB && rowSpa, "Missing redirect/SPA/ref fixture tabs in aside_find.");
+
+      const { task } = await client.callToolOk("aside_begin", {});
+      const claimA = await client.callToolOk("aside_claim", { task, op: nextOp("att-claim-a"), candidate: rowA.candidate });
+      const claimB = await client.callToolOk("aside_claim", { task, op: nextOp("att-claim-b"), candidate: rowB.candidate });
+      const claimSpa = await client.callToolOk("aside_claim", { task, op: nextOp("att-claim-spa"), candidate: rowSpa.candidate });
 
       const snapA = await client.callToolOk("browser_snapshot", { page: claimA.page });
       const snapB = await client.callToolOk("browser_snapshot", { page: claimB.page });
       assertSnapshotShape(snapA);
       assertSnapshotShape(snapB);
-
       const btnB = extractRef(snapB.snapshot, "button", "Record check");
-      // Cross-page revision/target must be rejected with zero clicks.
-      await client.callToolError("browser_click", { page: claimA.page, revision: snapB.revision, target: btnB });
-      await client.callToolError("browser_click", { page: claimA.page, revision: snapA.revision, target: btnB });
-      verify((await readPageState(tabA.page)).clickCount === 0, "Cross-page rejected click mutated tab A.");
-      verify((await readPageState(tabB.page)).clickCount === 0, "Cross-page rejected click mutated tab B.");
 
-      // Edit and click ONLY tab B.
-      const snapB2 = await client.callToolOk("browser_snapshot", { page: claimB.page });
-      const draftB = extractRef(snapB2.snapshot, "textbox", "Draft note");
-      await client.callToolOk("browser_type", { page: claimB.page, revision: snapB2.revision, target: draftB, text: "updated-draft-B" });
+      await client.callToolError("browser_click", { page: claimA.page, revision: snapB.revision, target: btnB, op: nextOp("att-xrev") });
+      await client.callToolError("browser_click", { page: claimA.page, revision: snapA.revision, target: btnB, op: nextOp("att-xref") });
+      verify((await readPageState(dupA.page)).clickCount === 0 && (await readPageState(dupB.page)).clickCount === 0, "Cross-page rejected click mutated attached tab.");
 
-      const snapB3 = await client.callToolOk("browser_snapshot", { page: claimB.page });
-      const btnB3 = extractRef(snapB3.snapshot, "button", "Record check");
-      await client.callToolOk("browser_click", { page: claimB.page, revision: snapB3.revision, target: btnB3 });
+      const btnA = extractRef(snapA.snapshot, "button", "Record check");
+      await client.callToolOk("browser_click", { page: claimA.page, revision: snapA.revision, target: btnA, op: nextOp("att-click-a") });
+      await client.callToolError("browser_click", { page: claimA.page, revision: snapA.revision, target: btnA, op: nextOp("att-stale-a") }, "STALE_REF");
+      verify((await readPageState(dupA.page)).clickCount === 1 && (await readPageState(dupB.page)).clickCount === 0, "Duplicate attached tab click count mismatch.");
 
-      // Stale revision must be rejected and not click a second time.
-      await client.callToolError("browser_click", { page: claimB.page, revision: snapB3.revision, target: btnB3 });
+      // SPA pushState + 302 redirect in attached tab must preserve task/page binding and invalidate old refs.
+      const spaSnap1 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
+      assertSnapshotShape(spaSnap1);
+      const step2Btn = extractRef(spaSnap1.snapshot, "button", "Advance to Step 2");
+      const pingBtn = extractRef(spaSnap1.snapshot, "button", "Step 1 Ping");
 
-      await client.callToolOk("aside_release", { page: claimA.page });
-      await client.callToolOk("aside_release", { page: claimB.page });
-      await client.callToolError("browser_snapshot", { page: claimB.page });
+      await client.callToolOk("browser_click", { page: claimSpa.page, revision: spaSnap1.revision, target: step2Btn, op: nextOp("att-spa-2") });
+      await client.callToolOk("browser_wait", { page: claimSpa.page, expect: { text: "SPA Step 2 Ready" }, timeout: 5_000 });
+      await client.callToolError("browser_click", { page: claimSpa.page, revision: spaSnap1.revision, target: pingBtn, op: nextOp("att-spa-stale") }, "STALE_REF");
 
-      const afterA = await readPageState(tabA.page);
-      const afterB = await readPageState(tabB.page);
-      const infoAAfter = await getTabInfo(sw, tabA.tabId);
-      const infoBAfter = await getTabInfo(sw, tabB.tabId);
-      const deskAfter = await getTabInfo(sw, deskTabId);
+      const spaSnap2 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
+      assertSnapshotShape(spaSnap2);
+      const redirLink = extractRef(spaSnap2.snapshot, "link", "Continue to Redirect Target");
+      await client.callToolOk("browser_follow", {
+        page: claimSpa.page,
+        revision: spaSnap2.revision,
+        target: redirLink,
+        where: "current",
+        op: nextOp("att-follow-redir"),
+      });
+      await client.callToolOk("browser_wait", { page: claimSpa.page, expect: { text: "Redirect Target Ready" }, timeout: 5_000 });
 
-      verify(afterA.docToken === beforeA.docToken && afterB.docToken === beforeB.docToken, "Document instance was reloaded during borrow/release.");
-      verify(afterA.clickCount === 0 && afterB.clickCount === 1, `Duplicate-tab click mismatch (A=${afterA.clickCount}, B=${afterB.clickCount}).`);
-      verify(afterA.draft === "unsaved-draft-A", `Untouched tab A draft changed: ${afterA.draft}`);
-      verify(afterB.draft.includes("updated-draft-B"), `Targeted tab B draft missing typed value: ${afterB.draft}`);
-      verify(Math.abs(afterA.scrollY - beforeA.scrollY) <= 2, `Tab A scroll was not restored (${beforeA.scrollY} -> ${afterA.scrollY}).`);
-      verify(Math.abs(afterB.scrollY - beforeB.scrollY) <= 2, `Tab B scroll was not restored (${beforeB.scrollY} -> ${afterB.scrollY}).`);
-      verify(infoAAfter.index === infoABefore.index && infoBAfter.index === infoBBefore.index, `Tab indices were not restored (A ${infoABefore.index}->${infoAAfter.index}, B ${infoBBefore.index}->${infoBAfter.index}).`);
-      verify(deskAfter.active === true, "Foreground desk tab lost active state during background borrow.");
+      const spaSnap3 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
+      assertSnapshotShape(spaSnap3);
+      verify(getLocationUrl(spaSnap3.location).includes("/redirect-target"), `Attached redirect location mismatch: ${JSON.stringify(spaSnap3.location)}`);
+      const finalBtn = extractRef(spaSnap3.snapshot, "button", "Record check");
+      await client.callToolOk("browser_click", { page: claimSpa.page, revision: spaSnap3.revision, target: finalBtn, op: nextOp("att-redir-click") });
+      verify((await readPageState(spa.page)).clickCount === 1, "Click on attached tab after redirect failed.");
+
+      // Real browser_click on a normal cross-document link through a 302 redirect to a new document with a cross-site child iframe.
+      const beforeClickRedirect = await readPageState(spa.page);
+      const hitsBeforeIframe = fixture.getCrossSiteFrameHits();
+      const spaSnap4 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
+      assertSnapshotShape(spaSnap4);
+      const clickRedirLink = extractRef(spaSnap4.snapshot, "link", "Click to Second Redirect Target");
+      await client.callToolOk("browser_click", {
+        page: claimSpa.page,
+        revision: spaSnap4.revision,
+        target: clickRedirLink,
+        op: nextOp("att-click-redir"),
+      });
+      await client.callToolOk("browser_wait", {
+        page: claimSpa.page,
+        expect: { text: "Click Redirect Target Ready" },
+        timeout: 5_000,
+      });
+      await client.callToolError(
+        "browser_click",
+        {
+          page: claimSpa.page,
+          revision: spaSnap4.revision,
+          target: clickRedirLink,
+          op: nextOp("att-click-redir-stale"),
+        },
+        "STALE_REF",
+      );
+
+      const childFrame = await waitUntil(async () => {
+        const frame = spa.page.frames().find((f) => f.url().startsWith(`${fixture.crossSiteBaseUrl}/cross-site-frame`));
+        if (!frame) return null;
+        const ready = await frame.evaluate(() => Boolean(window.__iframeReady)).catch(() => false);
+        return ready ? frame : null;
+      }, 8_000, 100, "Cross-site child iframe did not finish loading after browser_click navigation.");
+      verify(
+        new URL(spa.page.url()).origin !== new URL(childFrame.url()).origin,
+        `Expected cross-site child iframe origin to differ from parent (${spa.page.url()} vs ${childFrame.url()}).`,
+      );
+
+      const spaSnap5 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
+      assertSnapshotShape(spaSnap5);
+      verify(
+        getLocationUrl(spaSnap5.location).includes("/click-redirect-target"),
+        `Attached click-redirect location mismatch: ${JSON.stringify(spaSnap5.location)}`,
+      );
+      const afterClickNav = await readPageState(spa.page);
+      verify(
+        afterClickNav.docToken.length > 0 && afterClickNav.docToken !== beforeClickRedirect.docToken,
+        "browser_click on normal cross-document link did not commit a new document.",
+      );
+      const clickRedirBtn = extractRef(spaSnap5.snapshot, "button", "Record check");
+      await client.callToolOk("browser_click", {
+        page: claimSpa.page,
+        revision: spaSnap5.revision,
+        target: clickRedirBtn,
+        op: nextOp("att-click-redir-btn"),
+      });
+      const afterClickSideEffect = await readPageState(spa.page);
+      verify(
+        afterClickSideEffect.clickCount === 1,
+        `Click on new document after browser_click 302 redirect did not apply (count=${afterClickSideEffect.clickCount}).`,
+      );
+
+      // Re-snapshot after entering the new document and click the unique button inside the cross-site child iframe.
+      const spaSnap6 = await client.callToolOk("browser_snapshot", { page: claimSpa.page });
+      assertSnapshotShape(spaSnap6);
+      const iframeBtn = extractRef(spaSnap6.snapshot, "button", "Cross-site frame action");
+      await client.callToolOk("browser_click", {
+        page: claimSpa.page,
+        revision: spaSnap6.revision,
+        target: iframeBtn,
+        op: nextOp("att-cross-site-iframe-click"),
+      });
+
+      const iframeState = await childFrame.evaluate(() => ({
+        clickCount: window.__iframeClickCount ?? 0,
+        status: document.getElementById("frame-state")?.textContent ?? "",
+      }));
+      verify(
+        iframeState.clickCount === 1 && iframeState.status.includes("Cross-site frame clicked: 1"),
+        `Click inside cross-site child iframe did not apply (state=${JSON.stringify(iframeState)}).`,
+      );
+      await waitUntil(
+        () => fixture.getCrossSiteFrameHits() === hitsBeforeIframe + 1,
+        3_000,
+        50,
+        `Cross-site child iframe click did not reach fixture server (hits=${fixture.getCrossSiteFrameHits()}, expected=${hitsBeforeIframe + 1}).`,
+      );
+      const afterIframeParent = await readPageState(spa.page);
+      verify(
+        afterIframeParent.docToken === afterClickNav.docToken && afterIframeParent.clickCount === 1,
+        "Cross-site iframe click disturbed parent document state.",
+      );
+
+      await client.callToolOk("aside_finish", { task, op: nextOp("att-nav-finish") });
     } finally {
+      await dupA.page.close().catch(() => {});
+      await dupB.page.close().catch(() => {});
+      await spa.page.close().catch(() => {});
       await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
-      await tabA.page.close().catch(() => {});
-      await tabB.page.close().catch(() => {});
     }
   })) && passed;
 
-  passed = (await runCase("attached-takeover-and-revoke", async () => {
-    // Part 1: User takeover by activating the borrowed tab.
-    const takeover = await openTrackedTab(context, sw, `${fixture.baseUrl}/takeover`);
+  passed = (await runCase("attached-beforeunload-draft-protection", async () => {
+    const guardTab = await openTrackedTab(context, sw, `${fixture.baseUrl}/beforeunload-guard`);
+    let pendingDialog = null;
+    let onDialog = null;
     try {
-      const before = await readPageState(takeover.page);
-      await shareTabAsUser(sw, takeover.tabId, deskTabId);
-      const found = await waitUntil(async () => {
-        const res = await client.callToolOk("aside_find", { query: "Takeover Target Page" });
-        return res.tabs[0] ?? null;
-      }, 6_000, 150, "Takeover tab did not appear in aside_find.");
+      // Establish real sticky user activation via genuine input + click, then register beforeunload.
+      await guardTab.page.locator("#draft").fill("unsaved-beforeunload-draft");
+      await guardTab.page.locator("#arm-guard").click();
+      const armed = await guardTab.page.evaluate(() => ({
+        hasBeenActive: Boolean(navigator.userActivation?.hasBeenActive),
+        guardArmed: Boolean(window.__guardArmed),
+        docToken: window.__docToken ?? "",
+        draft: document.getElementById("draft")?.value ?? "",
+        href: window.location.href,
+      }));
+      verify(armed.hasBeenActive, "BeforeUnload test page did not gain user activation after real click.");
+      verify(armed.guardArmed, "BeforeUnload listener was not registered after clicking Arm leave guard.");
+      verify(armed.draft === "unsaved-beforeunload-draft", `Unexpected draft before navigation: ${armed.draft}`);
 
-      const claimed = await client.callToolOk("aside_claim", { candidate: found.candidate });
+      // Move guard tab to background so Aside can claim it without disturbing desk foreground control.
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId);
+      const guardRow = await waitUntil(async () => {
+        const res = await findAll(client);
+        const row = res.rows.find((item) => item.tabId === guardTab.tabId);
+        return row && row.active === false && row.busy === false ? row : null;
+      }, 6_000, 150, "BeforeUnload guard tab did not become a claimable background tab.");
+
+      let resolveDialogObserved;
+      const dialogObserved = new Promise((resolvePromise) => {
+        resolveDialogObserved = resolvePromise;
+      });
+      onDialog = (dialog) => {
+        if (!pendingDialog) {
+          pendingDialog = dialog;
+          resolveDialogObserved(dialog);
+        } else {
+          void dialog.dismiss().catch(() => {});
+        }
+      };
+      guardTab.page.on("dialog", onDialog);
+
+      const { task } = await client.callToolOk("aside_begin", {});
+      const claimed = await client.callToolOk("aside_claim", {
+        task,
+        op: nextOp("bu-claim"),
+        candidate: guardRow.candidate,
+      });
       const snap = await client.callToolOk("browser_snapshot", { page: claimed.page });
-      const btn = extractRef(snap.snapshot, "button", "Record check");
+      assertSnapshotShape(snap);
+      verify(snap.snapshot.includes("Aside BeforeUnload Draft Guard"), "Snapshot did not capture beforeunload guard page.");
 
-      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), takeover.tabId);
+      await client.callToolError(
+        "browser_navigate",
+        {
+          page: claimed.page,
+          revision: snap.revision,
+          url: `${fixture.baseUrl}/redirect-target`,
+          op: nextOp("bu-nav"),
+        },
+        "DIALOG_PENDING",
+      );
+
+      const observedDialog = await Promise.race([
+        dialogObserved,
+        sleep(3_000).then(() => null),
+      ]);
+      verify(observedDialog !== null, "Expected a real browser beforeunload dialog when browser_navigate returned DIALOG_PENDING.");
+      verify(
+        observedDialog.type() === "beforeunload",
+        `Expected real browser dialog type "beforeunload", got "${observedDialog.type()}".`,
+      );
+
+      // Test code explicitly dismisses the dialog (Stay on page); Aside must not have accepted it.
+      await observedDialog.dismiss();
+      pendingDialog = null;
+
       await sleep(300);
+      const afterDismiss = await guardTab.page.evaluate(() => ({
+        docToken: window.__docToken ?? "",
+        draft: document.getElementById("draft")?.value ?? "",
+        href: window.location.href,
+        beforeUnloadFired: window.__beforeUnloadFired ?? 0,
+      }));
+      verify(afterDismiss.beforeUnloadFired >= 1, "beforeunload listener did not fire during browser_navigate.");
+      verify(afterDismiss.docToken === armed.docToken, "Page navigated or reloaded despite beforeunload protection.");
+      verify(
+        afterDismiss.href.includes("/beforeunload-guard"),
+        `Page URL changed after dismissing beforeunload dialog: ${afterDismiss.href}`,
+      );
+      verify(
+        afterDismiss.draft === "unsaved-beforeunload-draft",
+        `Unsaved draft was lost after dismissing beforeunload dialog: ${afterDismiss.draft}`,
+      );
 
-      await client.callToolError("browser_click", { page: claimed.page, revision: snap.revision, target: btn });
-      const after = await readPageState(takeover.page);
-      verify(after.clickCount === 0 && after.docToken === before.docToken, "Borrowed tab was mutated or reloaded after user takeover.");
+      const finished = await client.callToolOk("aside_finish", { task, op: nextOp("bu-finish") });
+      verify(Array.isArray(finished.pages), "aside_finish after beforeunload protection did not return pages array.");
+
+      const afterFinishInfo = await getTabInfo(sw, guardTab.tabId);
+      verify(afterFinishInfo.exists, "BeforeUnload guard tab was closed during aside_finish.");
+      const afterFinish = await guardTab.page.evaluate(() => ({
+        docToken: window.__docToken ?? "",
+        draft: document.getElementById("draft")?.value ?? "",
+      }));
+      verify(
+        afterFinish.docToken === armed.docToken && afterFinish.draft === "unsaved-beforeunload-draft",
+        "BeforeUnload guard page or draft changed during aside_finish.",
+      );
     } finally {
-      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
-      await takeover.page.close().catch(() => {});
-    }
-
-    // Part 2: User revokes sharing via extension action while tab is borrowed.
-    const revoke = await openTrackedTab(context, sw, `${fixture.baseUrl}/revoke`);
-    try {
-      const before = await readPageState(revoke.page);
-      await shareTabAsUser(sw, revoke.tabId, deskTabId);
-      const found = await waitUntil(async () => {
-        const res = await client.callToolOk("aside_find", { query: "Revoke Target Page" });
-        return res.tabs[0] ?? null;
-      }, 6_000, 150, "Revoke tab did not appear in aside_find.");
-
-      const claimed = await client.callToolOk("aside_claim", { candidate: found.candidate });
-      const snap = await client.callToolOk("browser_snapshot", { page: claimed.page });
-      const btn = extractRef(snap.snapshot, "button", "Record check");
-
-      await toggleShareDirect(sw, revoke.tabId);
-      await sleep(300);
-
-      await client.callToolError("browser_click", { page: claimed.page, revision: snap.revision, target: btn });
-      const afterFind = await client.callToolOk("aside_find", { query: "Revoke Target Page" });
-      verify(afterFind.tabs.length === 0, "Revoked tab still appeared in aside_find.");
-      const after = await readPageState(revoke.page);
-      verify(after.clickCount === 0 && after.docToken === before.docToken, "Revoked tab was mutated or reloaded.");
-    } finally {
-      await revoke.page.close().catch(() => {});
-    }
-  })) && passed;
-
-  passed = (await runCase("attached-disconnect-revoke", async () => {
-    const disc = await openTrackedTab(context, sw, `${fixture.baseUrl}/disconnect`);
-    try {
-      await disc.page.locator("#draft").fill("before-disconnect");
-      const before = await readPageState(disc.page);
-      const infoBefore = await getTabInfo(sw, disc.tabId);
-
-      await shareTabAsUser(sw, disc.tabId, deskTabId);
-
-      const ephemeral = new McpClient(asideHome, tracker);
-      await ephemeral.initialize();
-      const found = await waitUntil(async () => {
-        const res = await ephemeral.callToolOk("aside_find", { query: "Disconnect Target Page" });
-        return res.tabs[0] ?? null;
-      }, 6_000, 150, "Disconnect test tab did not appear for ephemeral client.");
-
-      const claimed = await ephemeral.callToolOk("aside_claim", { candidate: found.candidate });
-      await ephemeral.callToolOk("browser_snapshot", { page: claimed.page });
-
-      // Abruptly kill the holding MCP client.
-      await ephemeral.close({ force: true });
-
-      // Lease must be released: tab restored and no longer stuck busy.
-      await waitUntil(async () => {
-        const res = await client.callToolOk("aside_find", { query: "Disconnect Target Page" });
-        const info = await getTabInfo(sw, disc.tabId);
-        const busyStill = res.tabs.some((tab) => tab.busy === true);
-        return !busyStill && info.index === infoBefore.index;
-      }, 8_000, 200, "Disconnected client's lease was not revoked and restored.");
-
-      // Verify a new session can cleanly re-claim (directly if still shared, or after re-sharing if revoked).
-      let currentFind = await client.callToolOk("aside_find", { query: "Disconnect Target Page" });
-      if (currentFind.tabs.length === 0) {
-        await shareTabAsUser(sw, disc.tabId, deskTabId);
-        currentFind = await waitUntil(async () => {
-          const res = await client.callToolOk("aside_find", { query: "Disconnect Target Page" });
-          return res.tabs.length === 1 ? res : null;
-        }, 6_000, 150, "Tab could not be re-shared after disconnect cleanup.");
+      if (pendingDialog) {
+        await pendingDialog.dismiss().catch(() => {});
+        pendingDialog = null;
       }
-      const reclaim = await client.callToolOk("aside_claim", { candidate: currentFind.tabs[0].candidate });
-      await client.callToolOk("aside_release", { page: reclaim.page });
-
-      const after = await readPageState(disc.page);
-      verify(after.docToken === before.docToken && after.draft === "before-disconnect", "Document or draft was corrupted after client disconnect.");
-    } finally {
-      await disc.page.close().catch(() => {});
+      if (onDialog) {
+        guardTab.page.off("dialog", onDialog);
+      }
+      await guardTab.page.evaluate(() => window.__disarmGuard?.()).catch(() => {});
+      await guardTab.page.close().catch(() => {});
+      await sw.evaluate((id) => chrome.tabs.update(id, { active: true }), deskTabId).catch(() => {});
     }
   })) && passed;
 
-  passed = (await runCase("attached-isolated-independence", async () => {
+  passed = (await runCase("attached-explicit-isolation", async () => {
     const tabsBefore = await sw.evaluate(async () => (await chrome.tabs.query({})).length);
-    const opened = await client.callToolOk("aside_open", { url: `${fixture.baseUrl}/isolated`, mode: "isolated" });
-    verify(typeof opened.page === "string" && opened.page.length > 0, "Isolated open failed while attached Chrome was running.");
-    for (const proc of listDescendantProcesses(client.pid).filter(isBrowserProcess)) tracker.trackPid(proc.pid);
+    const { task } = await client.callToolOk("aside_begin", { mode: "isolated" });
+    const opened = await client.callToolOk("aside_open", { task, op: nextOp("att-iso-open"), url: `${fixture.baseUrl}/portal` });
+    const browserPids = listDescendantProcesses(client.pid).filter(isBrowserProcess).map((proc) => proc.pid);
+    for (const pid of browserPids) tracker.trackPid(pid);
 
     const tabsDuring = await sw.evaluate(async () => (await chrome.tabs.query({})).length);
-    verify(tabsDuring === tabsBefore, `Isolated mode opened a tab in attached Chrome (${tabsBefore} -> ${tabsDuring}).`);
+    verify(tabsDuring === tabsBefore, `Explicit isolated mode opened a tab in attached Chrome (${tabsBefore} -> ${tabsDuring}).`);
 
     const snap = await client.callToolOk("browser_snapshot", { page: opened.page });
-    const btn = extractRef(snap.snapshot, "button", "Record check");
-    await client.callToolOk("browser_click", { page: opened.page, revision: snap.revision, target: btn });
-    const snap2 = await client.callToolOk("browser_snapshot", { page: opened.page });
-    verify(snap2.snapshot.includes("count: 1"), "Isolated page click did not take effect while attached Chrome was active.");
+    assertSnapshotShape(snap);
+    verify(snap.snapshot.includes("Signed Out - Login Required"), "Isolated mode unexpectedly inherited attached Chrome login cookies.");
 
-    await client.callToolOk("aside_release", { page: opened.page });
-    await client.callToolOk("aside_finish", {});
-
-    const deskAfter = await getTabInfo(sw, deskTabId);
-    verify(deskAfter.id === deskTabId, "Attached Chrome desk tab was disturbed by isolated release/finish.");
+    await client.callToolOk("aside_finish", { task, op: nextOp("att-iso-finish") });
+    if (browserPids.length > 0) {
+      verify(await waitForPidsExit(browserPids, 6_000), "Isolated Chromium lingered after aside_finish while attached.");
+    }
+    verify((await getTabInfo(sw, deskTabId)).active === true, "Attached desk tab was disturbed by explicit isolated task.");
   })) && passed;
 
   await client.close();
@@ -1087,7 +2498,13 @@ function runDoctor({ attached, all }) {
     ["cli-build", existsSync(cliPath), existsSync(cliPath) ? "dist/cli.js" : "missing dist/cli.js (run pnpm build)"],
     ["extension", existsSync(extensionManifestPath), existsSync(extensionManifestPath) ? "extension/manifest.json" : "missing extension/manifest.json"],
     ["playwright", pw !== null, pw ? pw.name : "not installed in repository node_modules"],
-    ["chromium-env", isExecutable(chromiumExecutable), chromiumExecutable ? (isExecutable(chromiumExecutable) ? "executable via ASIDE_CHROMIUM_EXECUTABLE" : "ASIDE_CHROMIUM_EXECUTABLE is not executable") : "unset ASIDE_CHROMIUM_EXECUTABLE"],
+    [
+      "chromium-env",
+      isExecutable(chromiumExecutable),
+      chromiumExecutable
+        ? (isExecutable(chromiumExecutable) ? "executable via ASIDE_CHROMIUM_EXECUTABLE" : "ASIDE_CHROMIUM_EXECUTABLE is not executable")
+        : "unset ASIDE_CHROMIUM_EXECUTABLE",
+    ],
   ];
 
   let ok = true;
@@ -1130,6 +2547,7 @@ async function main() {
   try {
     const fixture = await startFixtureServer();
     tracker.trackServer(fixture);
+    console.log(`fixture loopback port=${fixture.port}`);
 
     if (runDefault) {
       ok = (await runDefaultSuite(tracker, fixture)) && ok;

@@ -17,10 +17,26 @@ const manifest = {
   manifest_version: 3,
   name: 'Aside',
   version,
-  description: 'Share one background tab with a local agent and take it back at any time.',
+  description:
+    'Let local agents organize tasks and work in your Chrome tabs. Stop or revoke access at any time.',
+  minimum_chrome_version: '125',
+  incognito: 'spanning',
   key: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
-  permissions: ['nativeMessaging', 'tabs', 'tabGroups', 'debugger', 'webNavigation'],
-  background: { service_worker: 'worker.js' },
-  action: { default_title: 'Share this page with Aside once' },
+  permissions: [
+    'nativeMessaging',
+    'tabs',
+    'tabGroups',
+    'debugger',
+    'webNavigation',
+    'storage',
+    'scripting',
+    'alarms',
+  ],
+  host_permissions: ['http://*/*', 'https://*/*'],
+  background: { service_worker: 'worker.js', type: 'module' },
+  action: { default_title: 'Aside tasks and access', default_popup: 'popup.html' },
 }
-writeFileSync(new URL('../extension/manifest.json', import.meta.url), JSON.stringify(manifest, null, 2) + '\n')
+writeFileSync(
+  new URL('../extension/manifest.json', import.meta.url),
+  JSON.stringify(manifest, null, 2) + '\n',
+)

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -14,10 +14,66 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { Bridge, Event } from './native.js'
 
-export function fail(code: string): never {
-  throw new Error(code)
+import { fail, ordinary, type Args } from './tools.js'
+import { setTimeout as delay } from 'node:timers/promises'
+
+type Observation = {
+  location: { url: string; title: string; documentId?: string }
+  generation: string
+  popups: number[]
+  activePopup?: number
 }
-export type Args = Record<string, string>
+type Reference = { ref: string; link?: string }
+type Node = {
+  role: string
+  name?: string
+  text?: string
+  children?: (Node | string)[]
+  ref?: string
+  url?: string
+  baseURI?: string
+}
+
+function hasRole(tree: (Node | string)[], role: string): boolean {
+  return tree.some(
+    (node) =>
+      typeof node !== 'string' && (node.role === role || (node.children && hasRole(node.children, role))),
+  )
+}
+
+// A navigation can create paused child targets before the triggering click
+// resolves. Let Playwright initialize and resume them independently of input.
+const sessionSetup = new Set([
+  'Page.enable',
+  'Page.getFrameTree',
+  'Page.setLifecycleEventsEnabled',
+  'Page.createIsolatedWorld',
+  'Page.setInterceptFileChooserDialog',
+  'Runtime.enable',
+  'Runtime.releaseObject',
+  'Runtime.runIfWaitingForDebugger',
+  'Inspector.enable',
+  'Log.enable',
+  'Network.enable',
+  'DOM.getFrameOwner',
+])
+
+// Playwright may write console errors even with automatic snapshots disabled.
+// Only reap private directories marked by this version after the owner exited.
+export function reapOutputs() {
+  for (const entry of readdirSync(tmpdir(), { withFileTypes: true })) {
+    const match = /^aside-v2-page-([1-9]\d*)-[a-zA-Z0-9]{6}$/.exec(entry.name)
+    if (!match || !entry.isDirectory()) continue
+    const path = join(tmpdir(), entry.name)
+    try {
+      if (lstatSync(path).uid !== process.getuid?.() || !lstatSync(join(path, '.aside-output')).isFile())
+        continue
+      process.kill(Number(match[1]), 0)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') rmSync(path, { recursive: true, force: true })
+    }
+  }
+}
 
 // A page owns the entire lifetime of one upstream MCP connection. The upstream
 // "current tab" is never used to select among different borrowed documents.
@@ -33,12 +89,21 @@ export class Binding {
   private initError = false
   private ready = false
   private revision?: string
-  private refs = new Map<string, string>()
+  private refs = new Map<string, Reference>()
+  private observation?: Observation
+  private action?: string
+  private bootstrap = new Set<string>()
+  private localEpoch = 0
+  private uncertain = false
+  private dialogPending = false
   private queue = Promise.resolve()
   private closing?: Promise<void>
 
   constructor(
     readonly page: string,
+    readonly task: string,
+    readonly member: string,
+    readonly tabId?: number,
     readonly bridge?: Bridge,
   ) {}
 
@@ -49,10 +114,14 @@ export class Binding {
 
   receive(message: Event['body']) {
     if (!this.transport || this.closing) return
+    // A beforeunload prompt can activate the tab and revoke the lease before
+    // the navigation response arrives. Preserve the cause across that handoff.
+    if (message.method === 'Page.javascriptDialogOpening') this.dialogPending = true
+    if (message.method === 'Page.javascriptDialogClosed') this.dialogPending = false
     if (message.error && !this.ready) this.initError = true
     if (message.method === 'Target.attachedToTarget' && !message.sessionId) {
       const info = message.params.targetInfo
-      if (this.target || info.type !== 'page' || !info.tabId) {
+      if (this.target || info.type !== 'page' || info.tabId !== this.tabId) {
         this.initError = true
         return
       }
@@ -69,7 +138,23 @@ export class Binding {
       let closed = false
       this.transport = {
         send: (body) => {
-          if (!closed) bridge.forward(this.page, body)
+          if (closed) return
+          // Playwright initializes its utility world on navigation, sometimes
+          // while the previous click is still settling. Recognize only the exact
+          // bootstrap scripts observed before the first user action.
+          const { method, params } = body as {
+            method: string
+            params?: { expression?: string; source?: string }
+          }
+          const script =
+            method === 'Runtime.evaluate'
+              ? params?.expression
+              : method === 'Page.addScriptToEvaluateOnNewDocument'
+                ? params?.source
+                : undefined
+          if (!this.ready && script) this.bootstrap.add(script)
+          const setup = sessionSetup.has(method) || (script !== undefined && this.bootstrap.has(script))
+          bridge.forward(this.page, { ...body, action: setup ? undefined : this.action })
         },
         close() {
           if (!closed) {
@@ -93,10 +178,13 @@ export class Binding {
       await this.tab.goto(url!, { waitUntil: 'domcontentloaded', timeout: 15000 })
     }
     await this.validate()
-    this.tab.on('framenavigated', (frame) => {
-      if (frame === this.tab?.mainFrame()) this.revision = undefined
-    })
-    this.output = mkdtempSync(join(tmpdir(), 'aside-page-'))
+    for (const event of ['framenavigated', 'frameattached', 'framedetached'] as const)
+      this.tab.on(event as 'framenavigated', () => {
+        this.localEpoch++
+        this.revision = undefined
+      })
+    this.output = mkdtempSync(join(tmpdir(), 'aside-v2-page-' + process.pid + '-'))
+    writeFileSync(join(this.output, '.aside-output'), '', { flag: 'wx', mode: 0o600 })
     this.inner = await createConnection(
       {
         browser: { isolated: false },
@@ -111,16 +199,17 @@ export class Binding {
       async () => this.context!,
     )
     const [server, client] = InMemoryTransport.createLinkedPair()
-    this.client = new Client({ name: 'aside-page', version: '0.1.0' })
+    this.client = new Client({ name: 'aside-page', version: '0.2.0' })
     await this.inner.connect(server)
     await this.client.connect(client)
     // A failed CDP initialization can still yield a Page object.
-    await this.read(4)
-    await this.validate()
+    await this.invoke('browser_snapshot', { depth: 4 })
+    const state = await this.validate()
     this.ready = true
+    return state.location
   }
 
-  private async validate() {
+  private async validate(): Promise<Observation> {
     if (
       this.closing ||
       this.initError ||
@@ -130,60 +219,188 @@ export class Binding {
       this.context.pages()[0] !== this.tab
     )
       fail('STALE')
-    await this.bridge?.request('check', { page: this.page })
+    const state = this.bridge
+      ? await this.bridge.request<Observation>('check', { page: this.page })
+      : {
+          location: { url: this.tab.url(), title: await this.tab.title() },
+          generation: String(this.localEpoch),
+          popups: [],
+        }
     if (this.closing || this.initError) fail('STALE')
+    return state
   }
   private async invoke(name: string, args: object) {
     const r = await this.client!.callTool({ name, arguments: { ...args } }, undefined, { timeout: 8000 })
     if (r.isError || !Array.isArray(r.content)) fail('UPSTREAM_ERROR')
-    return r.content.map((block) => block.text).join('\n') as string
   }
-  private async read(depth: number) {
-    const text = await this.invoke('browser_snapshot', { depth })
-    const snapshot = text.match(/### Snapshot\s+\x60\x60\x60(?:yaml)?\n([\s\S]*?)\n\x60\x60\x60/)?.[1]
-    if (snapshot === undefined) fail('NO_SNAPSHOT')
-    return snapshot
+  private async snapshot() {
+    this.refs.clear()
+    this.revision = undefined
+    const before = await this.validate()
+    const tree = (await this.tab!.ariaSnapshotJSON({ mode: 'ai', timeout: 5000 })) as (Node | string)[]
+    const seen = await this.validate()
+    if (before.generation !== seen.generation || seen.location.url !== this.tab!.url()) fail('STALE_REF')
+    const lines: string[] = [],
+      gaps: string[] = []
+    const render = (node: Node | string, depth: number) => {
+      const indent = '  '.repeat(depth)
+      if (typeof node === 'string') {
+        lines.push(indent + node)
+        return
+      }
+      let line = indent + '- ' + node.role + (node.name ? ' ' + JSON.stringify(node.name) : '')
+      if (node.role === 'iframe' && !node.children?.length) gaps.push('FRAME_UNAVAILABLE')
+      if (node.ref) {
+        const ref = node.ref
+        delete node.ref
+        if (/^(f\d+)?e\d+$/.test(ref)) {
+          const token = randomUUID()
+          this.refs.set(token, { ref, link: node.role === 'link' ? node.url : undefined })
+          node.ref = token
+          line += ' [ref=' + token + ']'
+        }
+      }
+      lines.push(line + (node.text ? ': ' + node.text : ''))
+      for (const child of node.children || []) render(child, depth + 1)
+    }
+    for (const node of tree) render(node, 0)
+    this.observation = seen
+    this.revision = randomUUID()
+    return {
+      revision: this.revision,
+      tree,
+      snapshot: lines.join('\n'),
+      location: seen.location,
+      gaps,
+      popups: seen.popups,
+    }
   }
-
-  run(name: string, args: Args) {
-    const result = this.queue.then(() => this.perform(name, args))
+  private async wait(args: Args) {
+    const end = Date.now() + (args.timeout ?? 5000)
+    const e = args.expect
+    do {
+      try {
+        const result = await this.snapshot()
+        const u = new URL(result.location.url)
+        if (
+          (!e.text || result.snapshot.includes(e.text)) &&
+          (!e.host || e.host === u.host) &&
+          (!e.path || u.pathname === e.path) &&
+          (!e.url || u.href === e.url) &&
+          (!e.role || hasRole(result.tree, e.role))
+        )
+          return result
+      } catch (error) {
+        if (!(error instanceof Error) || !['STALE_REF', 'NOT_READY'].includes(error.message)) throw error
+      }
+      await delay(100)
+    } while (Date.now() < end)
+    fail('WAIT_TIMEOUT')
+  }
+  run(name: string, args: Args, open: (url: string) => Promise<unknown>) {
+    const result = this.queue.then(() => this.perform(name, args, open))
     this.queue = result.then(
       () => {},
-      (error) => {
-        if (error?.message !== 'STALE_REF') this.invalidate()
-      },
+      () => {},
     )
     return result
   }
-  private async perform(name: string, args: Args) {
-    await this.validate()
-    if (name === 'browser_snapshot') {
-      this.refs.clear()
-      this.revision = undefined
-      const raw = await this.read(10)
-      await this.validate()
-      const revision = (this.revision = randomUUID())
-      const snapshot = raw.replace(/\[ref=(e\d+)\]/g, (_, ref) => {
-        const token = randomUUID()
-        this.refs.set(token, ref)
-        return '[ref=' + token + ']'
-      })
-      return { revision, snapshot }
-    }
+  private async perform(
+    name: string,
+    args: Args,
+    open: (url: string) => Promise<unknown>,
+  ): Promise<unknown> {
+    if (name === 'browser_snapshot') return this.snapshot()
+    if (name === 'browser_wait') return this.wait(args)
+    if (this.uncertain) fail('OUTCOME_UNKNOWN')
+    const seen = await this.validate()
     const target = this.refs.get(args.target)
-    if (!target || !this.revision || this.revision !== args.revision) fail('STALE_REF')
+    if (
+      !this.revision ||
+      this.revision !== args.revision ||
+      this.observation?.generation !== seen.generation ||
+      (!target && name !== 'browser_navigate')
+    )
+      fail('STALE_REF')
     this.revision = undefined
     this.refs.clear()
-    try {
-      await this.invoke(name, name === 'browser_type' ? { target, text: args.text } : { target })
-      await this.validate()
-      return { performed: true }
-    } catch {
-      // A mouse/key event may have been delivered even if the reply was lost.
-      fail('OUTCOME_UNKNOWN')
+    let url = args.url
+    if (name === 'browser_follow' || (this.bridge && name === 'browser_click' && target?.link)) {
+      if (!target?.link) fail('NOT_A_LINK')
+      const link = await this.tab!.getByRef(target.ref).evaluate(
+        (el) =>
+          el instanceof HTMLAnchorElement && !el.hasAttribute('download')
+            ? {
+                href: el.href,
+                target: el.target || el.ownerDocument.querySelector('base')?.target || '',
+              }
+            : null,
+        undefined,
+        { timeout: 3000 },
+      )
+      if ((await this.validate()).generation !== seen.generation) fail('STALE_REF')
+      if (name === 'browser_follow') {
+        if (!link || !ordinary(link.href)) fail('NOT_A_LINK')
+        url = link.href
+        if (args.where === 'new') return open(url)
+      } else if (link?.target && !['_self', '_parent', '_top'].includes(link.target.toLowerCase())) {
+        fail('FOCUS_RISK')
+      }
     }
+    const action = {
+      task: this.task,
+      page: this.page,
+      op: args.op,
+      key: randomUUID(),
+      generation: seen.generation,
+      documentId: seen.location.documentId,
+      url,
+    }
+    if (this.bridge) {
+      try {
+        await this.bridge.request('action', action)
+      } catch (error) {
+        if (this.dialogPending) fail('DIALOG_PENDING')
+        throw error
+      }
+    }
+    this.action = action.key
+    let failed = false
+    try {
+      if (url) {
+        if (!this.bridge) await this.tab!.goto(url, { waitUntil: 'domcontentloaded', timeout: 12000 })
+      } else
+        await this.invoke(
+          name,
+          name === 'browser_type' ? { target: target!.ref, text: args.text } : { target: target!.ref },
+        )
+    } catch {
+      failed = this.uncertain = true
+    } finally {
+      this.action = undefined
+    }
+    try {
+      const result = this.bridge
+        ? await this.bridge.request<Observation>('complete', { ...action, uncertain: failed })
+        : await this.validate()
+      if (result.activePopup !== undefined) {
+        this.uncertain = true
+        throw Object.assign(new Error('FOCUS_RISK'), { retained: { tabId: result.activePopup } })
+      }
+      if (!failed)
+        return {
+          performed: true,
+          location: result.location,
+          popups: result.popups,
+          navigated: seen.generation !== result.generation,
+        }
+    } catch (e) {
+      this.uncertain = true
+      if (this.dialogPending) fail('DIALOG_PENDING')
+      if (e instanceof Error && ['DIALOG_PENDING', 'FOCUS_RISK'].includes(e.message)) throw e
+    }
+    fail('OUTCOME_UNKNOWN')
   }
-
   close() {
     return (this.closing ??= this.dispose())
   }

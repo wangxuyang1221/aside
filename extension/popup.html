@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aside</title>
+<style>
+  :root { color-scheme: light dark; font: 14px/1.5 system-ui; color: light-dark(#17243c,#e1eaf7); background:light-dark(#fafbfe,#151d2a) }
+  body { width:328px; margin:0; padding:20px }
+  header, .row { display:flex; align-items:center; justify-content:space-between; gap:8px }
+  h1 { margin:0; letter-spacing:-1px; font-size:24px }
+  #status { font-weight:600; color: light-dark(#12624f,#86ddbf) }
+  p { margin:12px 0 }
+  code { display:block; font-size:26px; font-weight:bold; letter-spacing:.15em; text-align:center; margin:18px }
+  button { font:inherit; font-weight:550; border:1px solid #8293b855; padding:6px 11px; border-radius:8px; background:none; cursor:pointer; color:inherit }
+  button:hover { background:#7b96da22 }
+  button:focus-visible { outline:2px solid #789bea }
+  #pair { width:100%; background:#285bc4; color:white; padding:10px }
+  #revoke { color:light-dark(#a03729,#ffada1) }
+  section { margin:12px 0; border-top:1px solid #8293b844; padding-top:12px }
+  .row { margin:6px 0; overflow-wrap:anywhere }
+  .row button { flex-shrink:0 }
+  small { opacity:.75 }
+</style>
+</head>
+<body>
+<header><h1>Aside</h1><span id="status" role="status">Connecting…</span></header>
+<main id="setup" hidden>
+  <p>Trusted local agents can see all tab titles and URLs in this profile, read pages and act with your signed-in accounts. These details may be sent to the agent provider.</p>
+  <p id="instructions">Run aside setup, then compare the code below with your terminal.</p>
+  <code id="code"></code>
+  <button id="pair" hidden>Pair this Chrome profile</button>
+</main>
+<main id="controls" hidden>
+  <p id="summary"></p>
+  <div id="tasks"></div>
+  <section><div class="row"><button id="pause">Pause this profile</button><button id="default">Make default</button></div></section>
+  <button id="revoke">Revoke all profiles</button>
+</main>
+<script src="popup.js"></script>
+</body>
+</html>
