@@ -121,6 +121,14 @@ export async function runRollout(h) {
   const mismatch = await find(current, 3);
   verify(!mismatch.rows.length && mismatch.coverage.some(p => p.profile === profile && p.reason === "UPGRADE_REQUIRED"),
     "v3 CLI did not explicitly reject the old host.");
+  await reload(extensionDir);
+  const upgradePanel = await context.newPage();
+  await upgradePanel.goto("chrome-extension://" + extId + "/popup.html");
+  await upgradePanel.getByText(/update the native host/i).first().waitFor({ timeout: 15000 });
+  assert.equal(await upgradePanel.getByRole("switch").count(), 0);
+  assert.equal(await upgradePanel.getByRole("button", { name: "Pair this Chrome profile" }).count(), 0);
+  await h.capturePanel(upgradePanel, "upgrade-required");
+  await upgradePanel.close();
   const replacement = setupProfile(userDataDir, asideHome);
   assert.deepEqual(replacement.hostManifest, initial.hostManifest);
   await reload(extensionDir);

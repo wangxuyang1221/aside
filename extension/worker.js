@@ -38,6 +38,7 @@ let port,
   invite,
   upgradeRequired = false,
   connected = false,
+  isDefault,
   paused = false,
   retry = 0,
   pendingRevoke = false
@@ -312,6 +313,10 @@ function badge() {
   void chrome.action.setBadgeText({ text })
 }
 async function control(m) {
+  if (m.control === 'default') {
+    isDefault = m.selected
+    return
+  }
   if (m.control === 'upgrade' || (m.control === 'ready' && m.version !== 3)) {
     connected = false
     upgradeRequired = true
@@ -331,6 +336,8 @@ async function control(m) {
   }
   if (m.control === 'ready') {
     upgradeRequired = false
+    // Older v3 hosts do not report which profile is the default.
+    isDefault = m.isDefault
     await chrome.storage.local.set({ grant: m.grant })
     connected = true
     invite = undefined
@@ -353,6 +360,7 @@ function connect() {
     if (port !== connection) return
     port = undefined
     connected = false
+    isDefault = undefined
     invite = undefined
     drop()
     badge()
@@ -404,7 +412,8 @@ async function panel(m) {
     const result = await stop(task)
     task.send({ sid: task.sid, event: 'ended', task: task.id, reason: 'USER_STOPPED', result })
   }
-  if (m.action === 'pause' || m.action === 'resume') {
+  // An agent can start between the last panel refresh and a click on the switch.
+  if ((m.action === 'pause' && (!tasks.size || m.confirmed)) || m.action === 'resume') {
     paused = m.action === 'pause'
     if (paused) {
       drop()
@@ -422,6 +431,7 @@ async function panel(m) {
   return {
     profile,
     connected,
+    isDefault,
     paused,
     invite,
     pendingRevoke,

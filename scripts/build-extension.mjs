@@ -14,10 +14,12 @@ kQIDAQAB
 `)
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 copyFileSync(new URL('../extension-src/playwright/LICENSE', import.meta.url), new URL('../extension/playwright/LICENSE', import.meta.url))
+const icons = Object.fromEntries([16, 20, 24, 32, 48, 128].map(size => [size, `icons/aside-${size}.png`]))
 const manifest = {
   manifest_version: 3,
   name: 'Aside',
   version,
+  icons,
   description:
     'Let local agents organize tasks and work in your Chrome tabs. Stop or revoke access at any time.',
   minimum_chrome_version: '125',
@@ -35,7 +37,7 @@ const manifest = {
   ],
   host_permissions: ['http://*/*', 'https://*/*'],
   background: { service_worker: 'worker.js', type: 'module' },
-  action: { default_title: 'Aside tasks and access', default_popup: 'popup.html' },
+  action: { default_title: 'Aside tasks and access', default_popup: 'popup.html', default_icon: icons },
 }
 writeFileSync(
   new URL('../extension/manifest.json', import.meta.url),

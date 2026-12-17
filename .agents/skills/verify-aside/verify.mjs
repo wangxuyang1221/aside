@@ -3,7 +3,7 @@
 import { checkCatalog, parityPage, runParity } from "./parity.mjs";
 import { runScenarios, favoritesList, videoFixture } from "./attached.mjs";
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -1478,6 +1478,49 @@ async function getGroupInfo(sw, groupId) {
   }, groupId);
 }
 
+async function capturePanel(page, name) {
+  const directory = process.env.ASIDE_PANEL_EVIDENCE;
+  if (!directory) return;
+  const body = page.locator("body");
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await page.bringToFront();
+  const bounds = await body.boundingBox();
+  const size = { width: Math.ceil(bounds.width), height: Math.ceil(bounds.height) };
+  const logo = await page.locator("header img").boundingBox();
+  const { PNG } = createRequire(import.meta.url)("playwright-core/lib/utilsBundle");
+  const path = join(directory, name + ".png");
+  const png = await waitUntil(async () => {
+    await page.setViewportSize(size);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const bytes = await page.screenshot({ animations: "disabled", scale: "device" });
+    const { width, height, data } = PNG.sync.read(bytes);
+    verify(width === size.width * 2 && height === size.height * 2, "Panel evidence must use 2× device pixels.");
+    // Some headless Chrome frames repeat the first tile at the bottom after a panel resizes.
+    const y = Math.floor((logo.y + logo.height / 2) * 2);
+    const start = (width * y + Math.floor(logo.x * 2)) * 4;
+    const signature = data.subarray(start, start + Math.floor(logo.width * 2) * 4);
+    const belowLogo = Math.ceil((logo.y + logo.height) * 2) * width * 4;
+    if (data.indexOf(signature, belowLogo) === -1) return bytes;
+    await page.setViewportSize({ ...size, height: size.height + 1 });
+  }, 4000, 100, "Could not capture an intact popup frame for " + name);
+  writeFileSync(path, png);
+  console.log("panel evidence=" + path);
+}
+
+async function verifyPairingNotice(page) {
+  const { text, fits } = await page.locator("body").evaluate(body => ({
+    text: body.innerText,
+    fits: body.scrollHeight <= body.clientHeight && body.scrollWidth <= body.clientWidth,
+  }));
+  verify(fits, "The initial pairing panel should fit without scrolling.");
+  verify(/\bagents?\b/i.test(text) && /local|this (device|computer)/i.test(text),
+    "The pairing panel must identify local agents before confirmation.");
+  verify(/\b(use|act|control|access)\b/i.test(text) && /(signed|logged)[ -]in/i.test(text),
+    "The pairing panel must disclose actions with signed-in accounts before confirmation.");
+  verify(/page (details|content|data)/i.test(text) && /send|sent|share|receive/i.test(text) && /provider/i.test(text),
+    "The pairing panel must disclose possible sharing of page content with the agent provider before confirmation.");
+}
+
 async function pairViaPopup(context, extId, expectedCode, client, deskTabId, sw, v = 3, excludeProfile) {
   const popupPage = await context.newPage();
   try {
@@ -1490,14 +1533,36 @@ async function pairViaPopup(context, extId, expectedCode, client, deskTabId, sw,
       attempts += 1;
       const visible = await pairButton.isVisible().catch(() => false);
       const text = await popupPage.locator("body").innerText().catch(() => "");
-      if (visible && text.includes(expectedCode)) return true;
+      if (visible && text.replace(/\s/g, "").includes(expectedCode)) return true;
       if (attempts % 5 === 0) {
         await popupPage.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
       }
       return false;
     }, 15_000, 300, "Extension popup.html did not show 'Pair this Chrome profile' with the matching pairing verification code from aside setup.");
 
+    if (v >= 3) {
+      const matches = popupPage.getByRole("checkbox", { name: /terminal.*same code/i });
+      await capturePanel(popupPage, "pairing-review");
+      await verifyPairingNotice(popupPage);
+      verify(!await matches.isChecked() && await pairButton.isDisabled(), "Pairing must require code confirmation.");
+      await matches.check();
+      await popupPage.getByRole("button", { name: /codes don.t match/i }).click();
+      verify(!await matches.isChecked() && await pairButton.isDisabled(), "A mismatch did not clear pairing consent.");
+      await popupPage.getByText(/don.t pair.*aside setup.*again/i).waitFor({ timeout: 5000 });
+      await matches.check();
+      await capturePanel(popupPage, "pairing");
+      const { rows } = await findAll(client);
+      verify(rows.every(row => row.profile === excludeProfile), "Confirming the code exposed tabs before the Pair button was clicked.");
+      // Record the visible pending state before the real native host can complete the handshake.
+      await popupPage.evaluate(() => {
+        document.addEventListener("click", () => {
+          window.__pairingPending = [...document.querySelectorAll('[role="status"]')]
+            .some(status => status.checkVisibility() && /pairing/i.test(status.textContent));
+        }, { once: true });
+      });
+    }
     await pairButton.click();
+    if (v >= 3) verify(await popupPage.evaluate(() => window.__pairingPending), "No visible pairing progress after confirmation.");
 
     // Keep popup open until the paired profile comes online in aside_find({v:3}).
     const ready = await waitUntil(async () => {
@@ -1563,6 +1628,7 @@ async function launchProfile(tracker, fixture, { userDataDir, asideHome, headed,
   const context = await pw.chromium.launchPersistentContext(userDataDir, {
     executablePath: chromiumExecutable,
     viewport,
+    deviceScaleFactor: process.env.ASIDE_PANEL_EVIDENCE && viewport !== null ? 2 : undefined,
     headless: false,
     ignoreDefaultArgs: ["--disable-extensions"],
     args: chromeArgs,
@@ -1624,7 +1690,7 @@ async function runAttachedSuite(tracker, fixture, { headed, watch }) {
 
   const scenarios = {
     ...profile, headed, profileId, fixture, tracker, asideHome, scratch, watch,
-    launchProfile, setupProfile, pairViaPopup, McpClient,
+    launchProfile, setupProfile, pairViaPopup, capturePanel, McpClient,
     runCase, verify, sleep, waitUntil, findAll, nextOp, extractRef, getTabInfo, getGroupInfo,
     getWindowInfo, openTrackedTab, readPageState,
   };
@@ -2570,7 +2636,7 @@ async function main() {
       const asideHome = makeAsideHome(scratch, "home");
       ok = await runCase("generation-upgrade-worker-restart-and-rollback", () => runRollout({
         fixture, tracker, scratch, asideHome, cliPath, extensionDir, McpClient,
-        setupProfile, launchProfile, pairViaPopup, openTrackedTab, readPageState, getTabInfo,
+        setupProfile, launchProfile, pairViaPopup, capturePanel, openTrackedTab, readPageState, getTabInfo,
         getGroupInfo, nextOp, verify, waitUntil, extractRef, headed,
       })) && ok;
     }

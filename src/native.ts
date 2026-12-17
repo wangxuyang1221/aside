@@ -100,6 +100,11 @@ function identity() {
   return { mac, install: mac('installation').slice(0, 24) }
 }
 
+function preferredProfile(install: string): string | undefined {
+  const saved = get('default')
+  return saved?.install === install ? saved.profile : undefined
+}
+
 export function registry() {
   if (!existsSync(keyPath)) return { install: '', profiles: [] as string[], preferred: undefined }
   const { install } = identity()
@@ -108,12 +113,7 @@ export function registry() {
     .filter((f) => f.startsWith(prefix))
     .map((f) => f.slice(prefix.length))
     .filter(valid)
-  const saved = get('default')
-  return {
-    install,
-    profiles,
-    preferred: saved?.install === install ? (saved?.profile as string) : undefined,
-  }
+  return { install, profiles, preferred: preferredProfile(install) }
 }
 function valid(id: string) {
   return typeof id === 'string' && /^[0-9a-f]{32}$/.test(id)
@@ -173,6 +173,14 @@ export function host(origin: string) {
   let approved = false
   let bound = false
   let incompatible = false
+  let isDefault: boolean | undefined
+  function syncDefault() {
+    const selected = preferredProfile(install) === profile
+    if (selected !== isDefault) {
+      isDefault = selected
+      writeNative({ control: 'default', selected })
+    }
+  }
   function current() {
     if (identity().install !== install) {
       writeNative({ control: 'revoked' })
@@ -222,7 +230,8 @@ export function host(origin: string) {
     if (incompatible) return
     put('profile-' + install + '-' + profile, { profile, protocol: 3 })
     bound = true
-    writeNative({ control: 'ready', version: 3, install, grant: mac('grant', accessScope, profile) })
+    isDefault = preferredProfile(install) === profile
+    writeNative({ control: 'ready', version: 3, install, grant: mac('grant', accessScope, profile), isDefault })
   })
   // Probe a stale socket once. A live endpoint always wins.
   let retried = false
@@ -280,7 +289,8 @@ export function host(origin: string) {
       revoke()
       return current()
     } else if (bound && packet.control === 'default') {
-      return setDefault(profile)
+      setDefault(profile)
+      return syncDefault()
     } else if (bound && packet.control === 'pause') {
       // Drop per-client frozen cursors and handles as well as extension leases.
       for (const peer of peers.values()) peer.socket.destroy()
@@ -294,6 +304,7 @@ export function host(origin: string) {
   let code = invitation()
   setInterval(() => {
     current()
+    if (bound) syncDefault()
     if (!incompatible && !approved && profile && code !== invitation()) {
       code = invitation()
       writeNative({ control: 'invite', code })

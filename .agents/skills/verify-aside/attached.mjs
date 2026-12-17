@@ -757,7 +757,27 @@ export async function runScenarios(h) {
     const old = target(original.page, await snap(original.page));
     const panel = await popup();
     const press = async (name, parent = panel) => parent.getByRole("button", { name, exact: true }).click({ timeout: 6000 });
-    await press("Stop page", panel.locator(".row").filter({ hasText: "Tab " + a.tabId }));
+    const sizes = await panel.evaluate(async () => {
+      const icons = chrome.runtime.getManifest().action?.default_icon;
+      const dimensions = [];
+      for (const [nominal, path] of Object.entries(icons ?? {})) {
+        const image = new Image();
+        image.src = chrome.runtime.getURL(path);
+        await image.decode();
+        dimensions.push([Number(nominal), image.naturalWidth, image.naturalHeight]);
+      }
+      return dimensions;
+    });
+    for (const size of [16, 32]) {
+      assert.ok(sizes.some(([nominal, width, height]) => nominal === size && width === size && height === size),
+        "Missing toolbar artwork at " + size + "px.");
+    }
+    const activity = panel.getByRole("tab", { name: /Activity/ });
+    await activity.waitFor();
+    assert.equal(await activity.getAttribute("aria-selected"), "true");
+    await panel.getByRole("button", { name: "Stop Tab " + b.tabId, exact: true }).waitFor();
+    await h.capturePanel(panel, "activity");
+    await press("Stop Tab " + a.tabId);
     await idle(a.tabId);
     await client.callToolError("browser_click", old, "USER_STOPPED");
     assert.equal((await readPageState(a.page)).clickCount, 0);
@@ -771,13 +791,31 @@ export async function runScenarios(h) {
     const again = await claim(task2, a.tabId);
     const guarded = target(again.page, await snap(again.page));
     try {
-      await press("Pause this profile");
+      const access = panel.getByRole("switch");
+      await access.click();
+      const confirmation = panel.getByRole("alertdialog");
+      await confirmation.waitFor();
+      assert.equal(await panel.getByText("Task stopped", { exact: true }).isVisible(), false);
+      await h.capturePanel(panel, "confirm-pause");
+      await press("Keep running", confirmation);
+      await confirmation.waitFor({ state: "hidden" });
+      await snap(again.page);
+      await access.click();
+      await press("Pause", confirmation);
       await waitUntil(async () => (await findAll(client)).first.coverage.some(p => p.profile === profileId &&
         p.reason === "PAUSED"), 6000, 100, "Pause did not restrict this profile.");
       await client.callToolError("browser_click", guarded);
     } finally {
-      await press("Resume this profile");
+      await panel.getByRole("switch", { checked: false }).waitFor();
+      await h.capturePanel(panel, "paused");
+      await panel.getByRole("switch", { checked: false }).click();
     }
+    await panel.getByRole("switch", { checked: true }).waitFor();
+    await panel.getByText("No active tasks", { exact: true }).waitFor();
+    await h.capturePanel(panel, "empty");
+    await panel.getByRole("switch").click();
+    await panel.getByRole("switch", { checked: false }).waitFor();
+    await panel.getByRole("switch").click();
     await idle(a.tabId);
     await client.callToolError("browser_click", guarded);
     assert.equal((await readPageState(a.page)).clickCount, 0);
@@ -889,8 +927,32 @@ export async function runScenarios(h) {
       assert.equal((await readPageState(b.page)).clickCount, 1);
       const otherOld = await button(secondClaim.page);
       const panel = await popup();
-      await panel.getByRole("button", { name: "Revoke all profiles" }).click({ timeout: 6000 });
+      await panel.getByRole("tab", { name: "Profile" }).click();
+      await panel.getByRole("button", { name: "Make default" }).click();
+      const badge = panel.getByText("Default", { exact: true });
+      await badge.waitFor();
+      await panel.reload();
+      await panel.getByRole("tab", { name: "Profile" }).click();
+      await badge.waitFor();
+      const implicit = await peer.callToolOk("aside_begin", { v: 3 });
+      assert.equal(implicit.profile, profileId, "Default profile selection did not reach the native host.");
+      await write("aside_finish", implicit.task, {}, peer);
+      await h.capturePanel(panel, "profile");
+      const revoke = panel.getByRole("button", { name: /Revoke all profiles/ });
+      const ack = panel.getByRole("checkbox", { name: /all profiles.*pair again/i });
+      await revoke.click();
+      assert.ok(await revoke.isDisabled());
+      await ack.check();
+      await panel.getByRole("button", { name: "Back" }).click();
+      assert.equal((await findAll(peer)).first.coverage.filter(p => p.online).length, 2);
+      await revoke.click();
+      assert.ok(!await ack.isChecked() && await revoke.isDisabled());
+      await ack.check();
+      await h.capturePanel(panel, "revoke");
+      await revoke.click();
       await waitUntil(async () => (await findAll(peer)).rows.length === 0, 8000, 150, "Revoke left profile inventory accessible.");
+      await panel.getByText("Not connected", { exact: true }).waitFor();
+      await h.capturePanel(panel, "disconnected");
       for (const args of [old, otherOld]) await peer.callToolError("browser_click", args);
       assert.equal((await readPageState(a.page)).clickCount, 0);
       assert.equal((await readPageState(b.page)).clickCount, 1);
