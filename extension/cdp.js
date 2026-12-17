@@ -1,4 +1,4 @@
-import { leases, check, mine, ready, current, documentFor, fail, versions } from './state.js'
+import { leases, check, mine, ready, current, documentFor, fail, versions, lookup } from './state.js'
 
 const debug = (x, method, params = {}, sessionId) =>
   chrome.debugger.sendCommand(sessionId ? { tabId: x.id, sessionId } : { tabId: x.id }, method, params)
@@ -132,8 +132,9 @@ async function disconnectDebugger(x) {
   await debug(x, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {})
   if (!x.attached) return
   x.attached = false
-  await chrome.debugger.detach({ tabId: x.id }).catch(() => {
-    x.quarantined = true
+  await chrome.debugger.detach({ tabId: x.id }).catch(async () => {
+    // The tab may already be gone by the time Chrome reports the detach.
+    x.quarantined = !!(await lookup(x.id))
   })
 }
 

@@ -34,6 +34,30 @@ type Node = {
   baseURI?: string
 }
 
+function hasRole(tree: (Node | string)[], role: string): boolean {
+  return tree.some(
+    (node) =>
+      typeof node !== 'string' && (node.role === role || (node.children && hasRole(node.children, role))),
+  )
+}
+
+// A navigation can create paused child targets before the triggering click
+// resolves. Let Playwright initialize and resume them independently of input.
+const sessionSetup = new Set([
+  'Page.enable',
+  'Page.getFrameTree',
+  'Page.setLifecycleEventsEnabled',
+  'Page.createIsolatedWorld',
+  'Page.setInterceptFileChooserDialog',
+  'Runtime.enable',
+  'Runtime.releaseObject',
+  'Runtime.runIfWaitingForDebugger',
+  'Inspector.enable',
+  'Log.enable',
+  'Network.enable',
+  'DOM.getFrameOwner',
+])
+
 // Playwright may write console errors even with automatic snapshots disabled.
 // Only reap private directories marked by this version after the owner exited.
 export function reapOutputs() {
@@ -118,13 +142,18 @@ export class Binding {
           // Playwright initializes its utility world on navigation, sometimes
           // while the previous click is still settling. Recognize only the exact
           // bootstrap scripts observed before the first user action.
-          const { method, params } = body as { method: string; params?: { expression?: string } }
-          const script = method === 'Runtime.evaluate' && params?.expression
+          const { method, params } = body as {
+            method: string
+            params?: { expression?: string; source?: string }
+          }
+          const script =
+            method === 'Runtime.evaluate'
+              ? params?.expression
+              : method === 'Page.addScriptToEvaluateOnNewDocument'
+                ? params?.source
+                : undefined
           if (!this.ready && script) this.bootstrap.add(script)
-          const setup =
-            method === 'Page.enable' ||
-            method === 'Runtime.releaseObject' ||
-            (script && this.bootstrap.has(script))
+          const setup = sessionSetup.has(method) || (script !== undefined && this.bootstrap.has(script))
           bridge.forward(this.page, { ...body, action: setup ? undefined : this.action })
         },
         close() {
@@ -258,7 +287,7 @@ export class Binding {
           (!e.host || e.host === u.host) &&
           (!e.path || u.pathname === e.path) &&
           (!e.url || u.href === e.url) &&
-          (!e.role || result.snapshot.includes('- ' + e.role + ' '))
+          (!e.role || hasRole(result.tree, e.role))
         )
           return result
       } catch (error) {

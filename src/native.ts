@@ -320,9 +320,9 @@ export async function connectBridge(
         ready = true
         clearTimeout(timer)
         resolve({
-          request<T>(op: string, args: Wire) {
+          async request<T>(op: string, args: Wire) {
             if (identity().install !== install) throw new Error('PAIRING_REVOKED')
-            if (socket.destroyed) return Promise.reject(new Error('PROFILE_OFFLINE'))
+            if (socket.destroyed) throw new Error('PROFILE_OFFLINE')
             return new Promise<T>((ok, fail) => {
               const id = randomUUID()
               const expiry = setTimeout(() => socket.destroy(), 25000)

@@ -46,10 +46,11 @@ export function taskFor(sid, id) {
   t.active = Date.now()
   return t
 }
-export function begin(sid, a, send) {
+export function begin(sid, a, send, onRelease) {
   const task = {
     sid,
     send,
+    onRelease,
     id: a.task,
     name: a.name,
     color: a.color || 'blue',
@@ -332,6 +333,7 @@ export function release(x, preserve) {
     }).catch(() => 'partial')
     if (!x.quarantined && leases.get(x.id) === x) leases.delete(x.id)
     x.task.members.delete(x.member)
+    x.task.onRelease()
     changed()
     const t = await lookup(x.id)
     return {

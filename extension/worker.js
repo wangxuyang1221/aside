@@ -62,7 +62,7 @@ async function execute(sid, op, a, respond) {
     case 'read':
       return read(sid, a.candidate)
     case 'begin':
-      return begin(sid, a, respond)
+      return begin(sid, a, respond, badge)
     case 'check':
       return inspect(mine(sid, a.page))
     case 'action': {
@@ -72,7 +72,7 @@ async function execute(sid, op, a, respond) {
       if (a.generation !== before.generation || a.documentId !== before.location.documentId)
         fail('STALE_REF')
       if (a.url && !ordinary(a.url)) fail('DENIED')
-      x.action = { key: a.key, generation: before.generation }
+      x.action = { key: a.key, op: a.op, generation: before.generation }
       x.popups.clear()
       if (a.url) {
         try {
@@ -87,7 +87,7 @@ async function execute(sid, op, a, respond) {
     }
     case 'complete': {
       const x = mine(sid, a.page)
-      if (x.action?.key !== a.key) fail('STALE')
+      if (x.action?.key !== a.key || x.action.op !== a.op || x.task.id !== a.task) fail('STALE')
       x.action = undefined
       if (a.uncertain) x.uncertain = true
       const result = await inspect(x)
@@ -146,16 +146,23 @@ async function dispatch(m, connection) {
   if (!connected || paused || pendingRevoke) return respond({ sid, id, error: 'PAUSED' })
   if (op === 'cdp') return route(m, respond)
   const mutation = a.op && !['receipt', 'complete'].includes(op)
+  let dispatched = false
   try {
     if (op === 'receipt') {
       const value = await receipt(a)
       if (!value) fail('OUTCOME_UNKNOWN')
       return respond({ sid, id, value })
     }
-    if (mutation) {
+    if (mutation || op === 'complete') {
       taskFor(sid, a.task)
-      if (await receipt(a)) fail('OUTCOME_UNKNOWN')
-      await record(a, 'dispatching', { operation: op })
+      const previous = await receipt(a)
+      if (op === 'complete') {
+        if (previous?.operation !== 'action' || previous.state !== 'dispatching') fail('STALE')
+      } else {
+        if (previous) fail('OUTCOME_UNKNOWN')
+        await record(a, 'dispatching', { operation: op })
+      }
+      dispatched = true
     }
     if (port !== connection || !connected || paused || pendingRevoke) fail('STALE')
     const value = await execute(sid, op, a, respond)
@@ -168,7 +175,12 @@ async function dispatch(m, connection) {
       })
     respond({ sid, id, value })
   } catch (e) {
-    respond({ sid, id, error: cleanError(e), retained: e.retained })
+    const error = cleanError(e)
+    if (dispatched && port === connection && connected && !pendingRevoke)
+      await record(a, error, { tabId: e.retained?.tabId, disposition: e.retained?.disposition }).catch(
+        () => {},
+      )
+    respond({ sid, id, error, retained: e.retained })
   }
 }
 
