@@ -13,8 +13,15 @@ kQIDAQAB
 -----END PUBLIC KEY-----
 `)
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-copyFileSync(new URL('../extension-src/playwright/LICENSE', import.meta.url), new URL('../extension/playwright/LICENSE', import.meta.url))
-const icons = Object.fromEntries([16, 20, 24, 32, 48, 128].map(size => [size, `icons/aside-${size}.png`]))
+copyFileSync(
+  new URL('../extension-src/playwright/LICENSE', import.meta.url),
+  new URL('../extension/playwright/LICENSE', import.meta.url),
+)
+copyFileSync(
+  new URL('../dist/frames.js', import.meta.url),
+  new URL('../extension/playwright/frames.js', import.meta.url),
+)
+const icons = Object.fromEntries([16, 20, 24, 32, 48, 128].map((size) => [size, `icons/aside-${size}.png`]))
 const manifest = {
   manifest_version: 3,
   name: 'Aside',

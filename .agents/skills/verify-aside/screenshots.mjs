@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { appendFileSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { foregroundApp } from "./attached.mjs";
-import { driver } from "./parity.mjs";
 
 const corners = ["#e02020", "#20d040", "#2040e0", "#f0d020"];
 const marks = corners.map((color, i) =>
@@ -54,11 +53,13 @@ export async function runScreenshots(h) {
   const binary = join(scratch, "observe");
   execFileSync("swiftc", ["-O", "-parse-as-library", "-module-cache-path", join(scratch, "modules"),
     fileURLToPath(new URL("./window.swift", import.meta.url)), "-o", binary], { timeout: 120_000 });
-  const proof = mkdtempSync("/tmp/aside-screenshots-");
+  const proof = mkdtempSync(join(dirname(scratch), "aside-screenshots-"));
   console.log("  evidence=" + proof);
-  const client = new h.McpClient(scratch, tracker, undefined, { cwd: scratch, root: scratch });
+  const root = mkdtempSync(join(scratch, "exports-"));
+  const client = new h.McpClient(scratch, tracker, undefined, { cwd: root, root, policy: { runLocal: true, roots: [root] } });
   await client.initialize();
-  const { raw, call } = driver(client, scratch);
+  let seq = 0;
+  const op = () => "screen-" + (++seq);
   const userDataDir = join(scratch, "chrome");
   const { pairingCode } = h.setupProfile(userDataDir, scratch);
   const { context, deskTabId, deskWindowId, browser, extId, sw } = await h.launchProfile(tracker, fixture,
@@ -66,7 +67,31 @@ export async function runScreenshots(h) {
   await h.pairViaPopup(context, extId, pairingCode, client, deskTabId, sw);
   const page = context.pages().find(p => p.url() === fixture.baseUrl + "/desk");
   await page.setContent(scene);
-  await call("browser_snapshot");
+  const desk = (await client.callToolOk("tabs")).tabs.find(t => t.tabId === deskTabId);
+  const { tab, task } = await client.callToolOk("bind", { op: op(), source: { kind: "tab", tab: desk.tab } });
+  const snapshot = () => client.callToolOk("snapshot", { tab });
+  const scriptShot = async (code, name, trial) => {
+    const { view } = await snapshot();
+    const action = () => client.callToolOk("run_local", { op: op(), view, source: { kind: "code", code } });
+    return trial ? trial(name, action) : action();
+  };
+  const screenshot = async args => {
+    const raw = await client.callToolRaw("screenshot", { tab, op: op(), ...args });
+    assert.ok(!raw.isError, "Screenshot failed: " + raw.structuredContent.code);
+    const { structuredContent: shot, content } = raw;
+    assert.equal(shot.tab, tab);
+    const image = content.find(b => b.type === "image");
+    assert.equal(image?.mimeType, "image/" + (args.format ?? "png"));
+    const bytes = Buffer.from(image.data, "base64");
+    if (args.file) {
+      if (args.file === "auto") {
+        assert.ok(shot.file && shot.file !== "auto" && realpathSync(resolve(root, shot.file)).startsWith(realpathSync(root) + "/"));
+      } else assert.equal(realpathSync(resolve(root, shot.file)), realpathSync(resolve(root, args.file)));
+      assert.ok(bytes.equals(readFileSync(resolve(root, shot.file))), "Exported file differs from image");
+    } else assert.equal(shot.file, undefined, "Unexpected export");
+    return { shot, bytes };
+  };
+  await snapshot();
   const cdp = await context.newCDPSession(page);
   await sw.evaluate(id => chrome.windows.update(id, { focused: true, left: 0, top: 32, width: 1200, height: 960 }), deskWindowId);
   await sleep(800);
@@ -112,7 +137,7 @@ export async function runScreenshots(h) {
         format: "png", captureBeyondViewport: false,
         clip: { x: 0, y: m.scrollY, width: m.css[0], height: m.css[1], scale: 1 / m.dpr },
       }), true);
-      await trial("snapshot", () => call("browser_snapshot"));
+      await trial("snapshot", snapshot);
       const native = await trial("native-surface", () => cdp.send("Page.captureScreenshot", {
         format: "png", captureBeyondViewport: false, fromSurface: true,
       }));
@@ -120,30 +145,20 @@ export async function runScreenshots(h) {
       writeFileSync(join(proof, `${zoom}-native.png`), surface);
       assert.deepEqual([surface.readUInt32BE(16), surface.readUInt32BE(20)], m.device, "Unexpected native surface size");
       const shot = async (name, args, script) => {
-        const element = !!args.target;
-        const format = args.type ?? "png";
+        const element = args.area?.kind === "element";
+        const format = args.format ?? "png";
         const file = join(proof, `${zoom}-${name}.${format}`);
-        let bytes;
+        let bytes, shot;
         if (script) {
-          const options = { path: join(scratch, name + ".png") };
+          const options = { path: join(root, `${zoom}-${name}.png`) };
           if (args.scale) options.scale = args.scale;
           const code = `async page => (await ${script}.screenshot(${JSON.stringify(options)})).length`;
-          const text = await trial(name, () => call("browser_run_code_unsafe", { code }));
+          const response = await scriptShot(code, name, trial);
           bytes = readFileSync(options.path);
-          assert.ok(text.includes("### Result\n" + bytes.length));
+          assert.equal(Number(response.result), bytes.length);
         } else {
-          const { text, content } = await trial(name, () => raw("browser_take_screenshot", args));
-          const image = content.find(block => block.type === "image");
-          const link = /\[Screenshot[^\]]*\]\(([^)]+)\)/.exec(text);
-          assert.ok(link, "Missing screenshot link");
-          bytes = readFileSync(resolve(scratch, link[1]));
-          if (args.filename) {
-            assert.equal(image, undefined);
-            assert.equal(resolve(scratch, link[1]), join(scratch, args.filename));
-          } else {
-            assert.equal(image?.mimeType, "image/" + format);
-            assert.ok(bytes.equals(Buffer.from(image.data, "base64")), "Linked file and inline image differ");
-          }
+          ({ shot, bytes } = await trial(name, () => screenshot(args)));
+          assert.equal(shot.pointable, !element);
         }
         writeFileSync(file, bytes);
         const scale = args.scale ?? (script ? "device" : "css");
@@ -153,6 +168,7 @@ export async function runScreenshots(h) {
           const pixels = Math.ceil(origin + extent - 0.001) - Math.floor(origin + 0.001);
           return Math.round(pixels * (scale === "device" ? m.dpr : 1));
         }) : m[scale];
+        if (shot) assert.deepEqual([shot.width, shot.height], size);
         try {
           await inspect(page, bytes, format, size, element && "#20c0d0");
         } catch (error) {
@@ -160,19 +176,45 @@ export async function runScreenshots(h) {
         }
         assert.deepEqual(await metrics(page), m, "Screenshot disturbed the page");
       };
-      const target = { target: "#near", element: "Visible tile" };
+      const target = { area: { kind: "element", target: { by: "selector", value: "#near" } } };
       await shot("default", {});
-      await shot("device", { type: "jpeg", scale: "device", filename: "viewport.jpg" });
-      await shot("element", { ...target, type: "webp" });
+      await shot("device", { format: "jpeg", scale: "device", file: zoom + "-viewport.jpg" });
+      await shot("element", { ...target, format: "webp" });
       await shot("element-device", { ...target, scale: "device" });
       await shot("page", {}, "page");
       await shot("locator", { ...target, scale: "css" }, "page.locator('#near')");
       await shot("handle", target, "(await page.$('#near'))");
+      const region = { x: Math.floor(m.box[0]), y: Math.floor(m.box[1]), w: 198, h: 98 };
+      for (const scale of ["css", "device"]) {
+        const { shot: clip, bytes } = await trial("clip-" + scale,
+          () => screenshot({ area: { kind: "clip", region }, scale }));
+        assert.ok(clip.pointable);
+        const expected = [region.w, region.h].map(d => Math.round(d * (scale === "device" ? m.dpr : 1)));
+        assert.deepEqual([clip.width, clip.height], expected);
+        await inspect(page, bytes, "png", expected, "#20c0d0");
+        writeFileSync(join(proof, zoom + "-clip-" + scale + ".png"), bytes);
+        const x = Math.floor(clip.width / 2);
+        const y = Math.floor(clip.height / 2);
+        await page.evaluate(() => {
+          window.__hits = [];
+          addEventListener("click", e => {
+            window.__hits.push({ id: e.target.id, x: e.clientX, y: e.clientY, trusted: e.isTrusted });
+          }, { once: true });
+        });
+        const args = { view: clip.view, op: op(), at: { by: "pixel", x, y }, gesture: { kind: "click" } };
+        await client.callToolOk("pointer", args);
+        const hits = await page.evaluate(() => window.__hits);
+        assert.equal(hits.length, 1);
+        assert.ok(hits[0].trusted && hits[0].id === "near");
+        assert.ok(Math.abs(hits[0].x - region.x - (x + 0.5) * region.w / clip.width) <= 1);
+        assert.ok(Math.abs(hits[0].y - region.y - (y + 0.5) * region.h / clip.height) <= 1);
+        assert.deepEqual(await metrics(page), m);
+      }
       // A desktop-independent stream follows this window even if the user switches apps.
-      const tab = await sw.evaluate(id => chrome.tabs.get(id), deskTabId);
-      assert.ok(tab.active && tab.windowId === deskWindowId && await page.evaluate(() => !document.hidden),
+      const active = await sw.evaluate(id => chrome.tabs.get(id), deskTabId);
+      assert.ok(active.active && active.windowId === deskWindowId && await page.evaluate(() => !document.hidden),
         "The test page is no longer visible in the captured window");
-      console.log(`  selected=${tab.id} frontmost=${foregroundApp(browser.pid, false)}`);
+      console.log(`  selected=${active.id} frontmost=${foregroundApp(browser.pid, false)}`);
     }
   } finally {
     writeFileSync(join(proof, "stop"), "");
@@ -183,13 +225,20 @@ export async function runScreenshots(h) {
   await sw.evaluate(id => chrome.tabs.setZoom(id, 1), deskTabId);
   await waitUntil(async () => (await metrics(page)).dpr === 2, 3000, 100, "Could not reset zoom");
   assert.ok(await page.locator("#far").evaluate(el => el.getBoundingClientRect().top > innerHeight));
-  await call("browser_take_screenshot", { target: "#far", element: "Offscreen tile", filename: "far.png" });
-  await inspect(page, readFileSync(join(scratch, "far.png")), "png", [200, 100], "#d020c0");
+  const auto = await screenshot({ file: "auto" });
+  await inspect(page, auto.bytes, "png", (await metrics(page)).css);
+  const far = await screenshot({ area: { kind: "element", target: { by: "selector", value: "#far" } }, file: "far.png" });
+  assert.equal(far.shot.pointable, false);
+  await inspect(page, far.bytes, "png", [200, 100], "#d020c0");
   const clip = { x: 10, y: 10, width: 80, height: 60 };
-  const options = { path: join(scratch, "clip.png"), scale: "css", clip };
-  await call("browser_run_code_unsafe", { code: `async page => (await page.screenshot(${JSON.stringify(options)})).length` });
+  const options = { path: join(root, "clip.png"), scale: "css", clip };
+  await scriptShot(`async page => (await page.screenshot(${JSON.stringify(options)})).length`);
   const clipped = readFileSync(options.path);
   assert.deepEqual([clipped.readUInt32BE(16), clipped.readUInt32BE(20)], [80, 60]);
-  await call("browser_close");
+  await client.callToolOk("end", { task, op: op(), action: { kind: "finish" } });
+  assert.ok(readFileSync(join(root, "far.png")).equals(far.bytes));
+  assert.ok(readFileSync(resolve(root, auto.shot.file)).equals(auto.bytes));
+  await client.close();
+  await context.close();
   assert.equal(failures.length, 0, failures.join("\n"));
 }

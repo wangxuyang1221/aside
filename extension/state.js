@@ -3,7 +3,8 @@ export const leases = new Map()
 export const tasks = new Map()
 export const tickets = new Map()
 export const creating = new Set()
-export const uuid = () => crypto.randomUUID()
+export const uuid = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) => b.toString(16).padStart(2, '0')).join('')
 export const lookup = (id) => chrome.tabs.get(id).catch(() => undefined)
 export const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 export const fail = (code) => {
@@ -31,11 +32,17 @@ export function ordinary(url) {
   return ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password
 }
 export function displayUrl(url) {
-  if (!url || !URL.canParse(url)) return url
+  if (!url || !URL.canParse(url)) return ''
   const u = new URL(url)
-  if (!u.username && !u.password) return url
-  u.username = u.password = ''
-  return u.href
+  if (!['http:', 'https:'].includes(u.protocol)) return u.protocol
+  return (
+    u.origin +
+    u.pathname
+      .split('/')
+      .map((s) => (s.length > 32 ? '…' : s))
+      .join('/')
+      .slice(0, 512)
+  )
 }
 export function split(t) {
   return t.splitViewId !== undefined && t.splitViewId !== -1
@@ -59,13 +66,14 @@ export async function ready(x) {
   const until = Date.now() + 12000
   do {
     if (x.dialog) fail('DIALOG_PENDING')
-    const t = await current(x)
+    const version = versions.get(x.id)
+    const [t, frame] = await Promise.all([current(x), documentFor(x.id)])
     if (t.discarded || t.frozen) fail('TAB_SUSPENDED')
     if ((!t.pendingUrl && t.status === 'complete') || x.dialog) {
       if (x.dialog) fail('DIALOG_PENDING')
-      if (!ordinary(t.url) && !((x.blank || x.standard) && t.url === 'about:blank')) fail('RESTRICTED_TARGET')
-      const frame = await documentFor(t.id)
+      if (!ordinary(t.url) && !(x.blank && t.url === 'about:blank')) fail('RESTRICTED_TARGET')
       if (
+        version === versions.get(x.id) &&
         frame?.documentId &&
         frame.url === t.url &&
         (!frame.documentLifecycle || frame.documentLifecycle === 'active')
@@ -88,14 +96,20 @@ export async function ready(x) {
 }
 export function candidate(sid, key) {
   const c = tickets.get(key)
-  if (!c || c.group || c.sid !== sid || c.expires < Date.now() || versions.get(c.id) !== c.version) fail('STALE_CANDIDATE')
+  if (!c || c.group || c.sid !== sid || c.expires < Date.now() || versions.get(c.id) !== c.version)
+    fail('STALE_CANDIDATE')
   return c
 }
 export function issueCandidate(sid, tab) {
   const key = uuid()
   tickets.set(key, {
-    sid, id: tab.id, window: tab.windowId, private: tab.incognito, url: tab.url,
-    version: versions.get(tab.id), expires: Date.now() + 120000,
+    sid,
+    id: tab.id,
+    window: tab.windowId,
+    private: tab.incognito,
+    url: tab.url,
+    version: versions.get(tab.id),
+    expires: Date.now() + 120000,
   })
   return key
 }
@@ -168,27 +182,32 @@ export async function inventory(sid) {
       frozen: t.frozen,
       focused: w?.focused,
       windowState: w?.state,
-      busy: !!x,
       owner: x && {
+        id: x.task.alias || 'pending',
         name: x.task.name,
-        task: x.task.id,
-        ownConnection: x.task.sid === sid,
-        access: x.page ? 'control' : 'layout',
+        own: x.task.sid === sid,
+        access: x.reading || x.pending ? 'pending' : x.page ? 'control' : 'layout',
       },
       candidate: key,
-      layout: !x && key && !t.pinned && !split(t) ? 'on-demand' : 'unavailable',
-      read: !reason || reason === 'PRIVATE_READ_ONLY' ? 'on-demand' : 'unavailable',
-      control: !reason ? 'on-demand' : 'unavailable',
+      layout: !!(!x && key && !t.pinned && !split(t)),
+      read: !reason || reason === 'PRIVATE_READ_ONLY',
+      control: !reason,
       reason,
     }
   })
   const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null)
   return {
     rows,
-    groups: groups.map(g => {
+    groups: groups.map((g) => {
       const groupRef = uuid()
-      tickets.set(groupRef, { sid, group: true, id: g.id, window: g.windowId,
-        private: windows.find(w => w.id === g.windowId)?.incognito, expires: Date.now() + 120000 })
+      tickets.set(groupRef, {
+        sid,
+        group: true,
+        id: g.id,
+        window: g.windowId,
+        private: windows.find((w) => w.id === g.windowId)?.incognito,
+        expires: Date.now() + 120000,
+      })
       return { ...g, groupRef }
     }),
     windows: windows.map(({ id, type, state, focused, incognito }) => ({
@@ -206,7 +225,7 @@ export async function inventory(sid) {
 }
 export async function read(sid, key) {
   const c = candidate(sid, key)
-  if (leases.has(c.id) || creating.size) fail('BUSY')
+  if (leases.has(c.id) || [...creating].some((p) => p.has(c.id))) fail('BUSY')
   const x = { id: c.id, task: { sid }, reading: true }
   leases.set(c.id, x)
   try {
@@ -219,13 +238,31 @@ export async function read(sid, key) {
       .executeScript({
         target: { tabId: t.id, documentIds: [frame.documentId] },
         world: 'ISOLATED',
-        func: () => document.body?.innerText || '',
+        func: () => {
+          const text = document.body?.innerText || ''
+          const signals = []
+          for (const [selector, name] of [
+            ['iframe,frame', 'frame'],
+            ['canvas', 'canvas'],
+            ['video', 'video'],
+            ['textarea,[contenteditable=true],[role=textbox]', 'editor'],
+          ])
+            if (document.querySelector(selector)) signals.push(name)
+          if (text.trim().length < 48) signals.push('sparse')
+          return { text, signals }
+        },
       })
       .catch(() => [])
     if (!result || result.documentId !== frame.documentId) fail('RESTRICTED_TARGET')
     await verifyCandidate(c)
     check(x)
-    return { text: result.result, documentId: frame.documentId, gaps: ['SUBFRAMES_NOT_INCLUDED'] }
+    if ((await documentFor(t.id))?.documentId !== frame.documentId) fail('TARGET_CHANGED')
+    check(x)
+    return {
+      ...result.result,
+      document: frame.documentId,
+      gaps: result.result.signals.includes('frame') ? ['SUBFRAMES_NOT_INCLUDED'] : [],
+    }
   } finally {
     if (leases.get(c.id) === x) leases.delete(c.id)
   }

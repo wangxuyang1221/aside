@@ -4,6 +4,7 @@
     "module": "NodeNext",
     "strict": true,
     "verbatimModuleSyntax": true,
+    "declaration": true,
     "noEmitOnError": true,
     "skipLibCheck": true,
     "rootDir": "src",

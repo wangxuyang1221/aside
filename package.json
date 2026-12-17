@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.9.0",
@@ -18,11 +18,13 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.25.2",
-    "@playwright/mcp": "0.0.87",
+    "ajv": "8.20.0",
     "playwright-core": "1.66.0-alpha-2026-12-10",
+    "sharp": "0.34.5",
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@playwright/mcp": "0.0.87",
     "@types/chrome": "0.3.10",
     "@types/node": "22.19.11",
     "typescript": "5.9.3"

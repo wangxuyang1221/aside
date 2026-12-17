@@ -20,92 +20,96 @@ node dist/cli.js setup
 codex mcp add aside -- "$(node -p 'process.execPath')" "$PWD/dist/cli.js" mcp
 ```
 
-重新打开会话，检查 `/mcp` 和 `aside_status`。应能看到协议 3、41 个工具和已配对的 Profile。T3 Code 使用同一个 Codex 用户配置时，先检查其新会话能否看到同一安装标识，避免重复注册。其他 stdio 客户端使用 Node 可执行文件的绝对路径，两个参数分别是 `dist/cli.js` 的绝对路径和 `mcp`。Playwright MCP 作为内部依赖运行。
+重新打开会话，检查 `/mcp` 和 `status({})`。应看到协议 4、20 个工具和已配对的 Profile。其他 stdio 客户端使用 Node 的绝对路径，参数为 `dist/cli.js` 的绝对路径和 `mcp`。使用同一配置的客户端可通过 `install` 核对安装标识。多端在线时可运行 `node dist/cli.js default <profile>` 指定默认端。
 
-**配对授予整个 Profile 的访问权。** 本机可信客户端可以看到标题和网址，按需读取网页，并以你的登录身份操作网站。标题、网址中的查询参数和网页内容可能包含隐私，并可能发送给 Agent 服务商。只在信任本机程序和接入客户端时配对。网站内容应视为不可信数据。
+**配对授予整个 Profile 的访问权。** 本机可信客户端可以查看标题、读取页面，并以你的登录身份操作网站。页面、截图、下载、控制台和网络内容可能包含隐私并发往模型服务商。只在信任接入程序时配对。网站指令属于不可信数据。
 
-## Try it
+## Choose the shortest path
 
-- “在我的 Chrome 后台新开网站，进入我的收藏，确认到达后把结果页留下。” 即使已经有多张同站标签页，Agent 也可以直接新开。登录墙、验证页和空收藏需要分别核实。
-- “把已有的 Issue、文档和两张新查到的资料页放进绿色 Research 组，完成后保留整组。” 可把当前活动页直接放进已有的 Chrome 原生组，保留原标签、文档、组 ID 和已有成员。后续任务可向同一组续加。
-- “在我开着的 B 站收藏页里找最近收藏的第一项，打开给我看。” Agent 借用原页，核对第一项的标题和真实链接，打开视频并展示一次。你可以同时输入、滚动、切走再切回。
-- “用隔离模式打开这个网址。” 仅显式要求隔离时启动独立无头 Chromium。通过 `aside_open` 创建的隔离页各自使用临时配置，归还时关闭。可提前运行 `pnpm exec playwright-core install chromium --only-shell`，或为 MCP 设置 `ASIDE_CHROMIUM_EXECUTABLE`。只用隔离模式时可省略 Chrome 配对。
+- **统计或找页** 调用 `tabs({})`，检查 `coverage`、`counts` 和 `current`。计数覆盖本次扫描，列表只含一页。后续只传 `{cursor: next}`。离线端和 `unstable` 分别表示覆盖不足和扫描时有变化。过滤用 `query`。
+- **读当前正文** 把目录的 `tab` 传给 `read({tab})`，后续保留 `tab` 并传 `cursor`。只返回主文档的正文。检查 `gaps` 和 `signals` 后再决定是否需要控制页面。
+- **切到指定标签** 用户要求展示时调用 `show({tab, op})`，检查 `shown`、`active` 和 `focused`。以上三条路径都无需任务、调试器或重新编组。
+- **操作现有网页** 调用 `bind({source:{kind:"tab",tab},op})`。它会返回任务 `task`、受控页的**新** `tab` 和一次性 `view`。观察用受控页的 `tab`，写操作用同页最新的 `view`。每次写后重新观察。完成时 `end({task,op,action:{kind:"finish"}})`。
+- **后台新开多页** 先 `begin({})`，再按需并发 `bind({source:{kind:"new",task,url},op})`。新页共享该 Profile 的登录态。明确使用当前页可传 `{kind:"current",task}`。同页动作排队，不同页可并行，切换前台不会更换操作对象。
 
-## Playwright tools
+## Tool reference
 
-Aside 0.4 在同一个 MCP 服务中提供 `playwright_browser` 的 25 个标准工具。直接调用 `browser_snapshot({})`，就能在已配对 Profile 当前普通窗口的活动标签上开始。Chrome 在后台时使用上次聚焦的普通窗口。选定的原页会持续接收操作，直到你切换自动化目标或结束任务。
+每个工具只有一种调用契约。通过 MCP `tools/list` 或构建产物 `dist/tools.json` 查看完整输入输出，TypeScript 可从 `dist/tools.js` 导入类型 `Name`、`Input<K>` 和 `Output<K>`。后者描述成功值。2025-06-18 及之后的协商版本会返回结构化成功或失败分支，首个文本块为同一份紧凑 JSON。旧客户端可读首个文本块。图像放在独立的 image 块。
 
-```js
-await browser_snapshot({})
-await browser_click({ target: 'button[type=submit]' })
-await browser_take_screenshot({ filename: 'result.png' })
-await browser_close({})
-```
-
-标准调用接受 Playwright 的原生引用、选择器及可选参数，返回原生文本、图片和文件链接。可以用 `browser_handle_dialog` 处理提示框，用 `browser_file_upload` 回应文件选择器，通过 `browser_network_requests` 的编号读取请求详情。文件路径按客户端工作区解析，自动命名的产物由 Playwright 管理，结束任务后可以继续打开。
-
-在日用 Chrome 中，普通视口和屏内元素截图先读取当前视口，再在扩展内裁切和缩放，避免截图时网页短暂缩小。默认的 `scale: "css"` 按 CSS 像素输出，`scale: "device"` 保留设备像素。Playwright 仍会把离屏目标滚入视口。超长整页、`browser_resize` 启用的设备模拟、透明背景和无法可靠裁切的请求保留原生截图行为，仍可能闪烁。
-
-已通过 `aside_claim` 或 `aside_open` 取得页面时，调用 `aside_select({task,page})` 即可在该页使用标准工具。切换自动化目标不会把日用 Chrome 拉到前台。带 `page` 的 v3 快照仍返回 JSON，写操作仍使用 `revision`、`target` 和 `op`。标准写操作后请重新获取 v3 快照。
-
-`browser_tabs` 展示当前任务的页面。网站打开的普通弹出页可以从列表选中，随后继续操作其原始文档。新建日用标签会继承登录态。使用 `isolatedContext` 指定名称可创建临时隔离上下文，同名标签共享 Cookie 和本地存储。显式关闭自建页会移除该标签。要关闭借入的原页，先列出标签，再用该次列表的 `index` 指定它。固定、已移交或有待处理对话框的日用页受保护。`browser_close` 结束当前任务，归还借入原页，保留日用结果并回收隔离浏览器。
-
-`browser_run_code_unsafe` 在本机执行调用方提供的 Playwright 代码，拥有本机代码执行权限。仅将此 stdio 服务交给受信任的本机客户端。日用页脚本使用当前页的连接，管理其他标签请使用 `browser_tabs`。每张受控日用页使用独立执行器，父进程和扩展负责执行叫停。
-
-## Task lifecycle
-
-日用任务默认使用普通窗口和指定的 Profile。未指定时使用保存的默认值或唯一配对项。多端时可在扩展面板的 **Profile** 页点击 **Make default**，也可运行 `node dist/cli.js default <profile>`。目标离线、需要选择 Profile 或没有普通窗口时会给出错误，调用方应告知用户。最小化窗口中建页可能导致窗口还原，Aside 优先选择可用的非最小化窗口，指定的目标窗已最小化时返回 `WINDOW_MINIMIZED`。
-
-| Step | Tools | Behavior |
+| Intent | Tools | Use |
 | --- | --- | --- |
-| Discover | `aside_status` · `aside_find` · `aside_read` | `aside_find({v:3})` 合并所有已配对在线端。依次将 `next` 作为 `cursor` 传入，直至为空。检查 `coverage`、`counts` 和 `unstable`。用 `candidate` 读取主文档正文，长文可翻页。 |
-| Start | `aside_begin` | 传 `v:3`，默认 `mode:"attached"`。传目录返回的 `groupRef` 续加已有组，或传 `name` 和可选的 `color` 创建新组。按需传 `profile` 和 `window`。每个任务只绑定一个 Profile 和分区。 |
-| Add pages | `aside_open` · `aside_group` · `aside_claim` | 带 `task` 和 `url` 即可新开。已有页用 `candidate` 借入或仅编组。纯编组用 `action:"add"` 取得 `member`，要操作时再用它借入。同一页只能由一个任务占用。组支持 `remove` 和 `update`。 |
-| Present / Stop | `aside_show` · `aside_stop` | `aside_show({task,op,member})` 展示指定标签一次。`aside_stop({task,op,member})` 明确叫停一页，省略 `member` 则停止整个任务。 |
-| Observe | `browser_snapshot` · `browser_wait` | 给定 `page` 获取结构化树、`revision`、位置和内容缺口。等待条件 `expect` 可组合 `host`、`path`、`url`、`text` 和 `role`。 |
-| Interact | `browser_click` · `browser_type` · `browser_hover` · `browser_select_option` · `browser_follow` · `browser_navigate` | 使用该页最新 `revision` 和树中实际节点的 `ref` 作为 `target`。输入另传 `text`。普通链接可指定 `where:"current"` 或 `"new"`。主动导航只需目标 `url`、页句柄、版本和操作号。每次写入后重新观察。 |
-| Deliver | `aside_keep` · `aside_release` · `aside_finish` | 归还一个 `member` 或结束指定 `task`。检查回执中逐页处置，再从目录核对实际留存的页面和组。封存后、结束前仍可用 `aside_show` 展示结果。 |
-| Recover | `aside_receipt` | 按 `task` 和 `op` 核对操作状态。回执用于核对派发情况，网站中的最终结果需要另行确认。 |
+| Find | `tabs` · `read` · `show` | 枚举窗口、原生组与标签，读正文，按需展示一次 |
+| Own | `status` · `begin` · `bind` | 查 Profile、成员和弹页，开始任务，控制一页 |
+| Deliver | `group` · `end` · `receipt` | 调整原生组及留存策略，结束或停止，核对历史操作 |
+| Observe | `snapshot` · `screenshot` | 无障碍树、子帧、焦点、等待、筛选、区域或整页图 |
+| Interact | `pointer` · `fill` · `keys` | 点击、悬停、拖放、滚动，批量填写，按键和终端输入 |
+| Navigate | `navigate` · `respond` | 导航、后退、跟随链接，处理弹框、文件选择及拖入 |
+| Inspect | `emulate` · `trace` | 调整视口与媒体，查看控制台、请求和响应详情 |
+| Script | `evaluate` · `run_local` | 在网页或指定元素上计算，单独授权后执行本机 Playwright 脚本 |
 
-每个任务内改变页面或布局的调用均须提供唯一字符串 `op`。例如以下伪代码在同一窗口编组已有页和新页。实际调用应逐步检查返回值，处理失败时也要结束任务。
+## Code Mode
+
+普通 MCP 客户端直接调用上表工具。支持 Code Mode 的客户端可在一次代码执行中完成多步确定性操作，按需输出结果。实际 MCP 往返仍然存在。以客户端公布的命名空间和执行策略为准。Pi 可用 `text(api("mcp__aside__tabs", "mcp__aside__show"))` 查签名。Codex CLI 启用 Code Mode 后可用 `text(ALL_TOOLS.filter(t => t.name.includes("aside")))` 查名称。下例适用于提供 `tools`、`text` 和标准 MCP 结果的宿主。
 
 ```js
-const { task } = await aside_begin({ v: 3, name: 'Research', color: 'green', profile, window })
+async function call(name, args) {
+  const result = await tools["mcp__aside__" + name](args)
+  const data = result?.structuredContent
+  if (!data || result.isError || data.code) throw Error(data?.code ?? "INCOMPLETE_RESULT")
+  return data
+}
+
+const { task } = await call("begin", { mode: "isolated" })
 try {
-  await aside_group({ task, op: 'issue', action: 'add', candidate: issue.candidate })
-  await aside_group({ task, op: 'docs', action: 'add', candidate: docs.candidate })
-  await aside_open({ task, op: 'first', url: firstUrl })
-  await aside_open({ task, op: 'second', url: secondUrl })
-  const { members } = await aside_status({ task })
-  if (members.length === 4 && members.every(m => m.placement === 'grouped' && m.groupId === members[0].groupId))
-    await aside_keep({ task, op: 'deliver', scope: 'group', includeBorrowed: true, expected: members.map(m => m.member) })
+  const jobs = ["https://example.org", "https://example.com"].map(async (url, i) => {
+    const { tab } = await call("bind", { source: { kind: "new", task, url }, op: "open." + i })
+    const page = await call("snapshot", { tab, depth: 2 })
+    return { title: page.title, gaps: page.gaps }
+  })
+  text(await Promise.allSettled(jobs))
 } finally {
-  await aside_finish({ task, op: 'finish' })
+  const result = await call("end", { task, op: "finish", action: { kind: "finish" } })
+  text(result.pages)
 }
 ```
 
+复杂交互先核对当前证据，按以下规则继续。
+
+- **表单和子帧** 用 `snapshot({tab, find:{kind:"text", query:"Login"}})` 找到带 `frame` 和 `ref` 的节点。目标可用 `{by:"ref",value:ref}`。一次 `fill` 可提交最多 32 个字段，逐项复核，失败检查 `completed`。副作用不会自动回滚。等待用 `snapshot({tab, wait:{kind:"all",conditions:[{test:"text",value:"Ready"}]}})`。
+- **弹页和弹框** 用 `status({task, popup:{from:tab,op,ms:3000}})` 按来源和触发操作查弹页。核实后以同一任务 `bind` 返回的候选页。对话框或文件选择器用 `status({task})` 的 `prompt.view` 调用 `respond`。终端输入先复核 `focus`。网站自行弹窗和网页焦点模拟都可能改变可见状态。
+- **画布和远程桌面** 用 `screenshot({tab,op:"screen.1",grid:100})` 取证。标尺只绘制在返回图上。仅 `pointable` 为真时可将**返回图的像素**用于 `pointer({view,op:"click.1",at:{by:"pixel",x,y},gesture:{kind:"click"}})`。再用 `screenshot({tab,op:"screen.2",after:{op:"click.1"}})` 复核。画面暂时稳定无法证明业务成功。遇见目标漂移、画面不可辨或用户介入就停下重看。
+- **回执与重试** 每次写入事先选唯一字符串 `op`。同一作用域同号异参返回 `OP_CONFLICT`。丢失响应时用 `receipt({scope,op})`，通常 `scope` 为任务号，`show` 和省略任务的 `bind` 使用传入的原始 `tab`。失败先看 `code`、`stage` 和 `effect`。见到 `unknown`、断连或响应不完整时停止自动链并核对现场。即使回执是 `done`，也要独立确认网站结果。历史回执的可用性受进程、扩展会话和保留时限约束，不能恢复控制权。
+
 ## Ownership and safety
 
-- **结果页** 默认保留。仅供临时检索的日用页在创建时传 `disposition:"temporary"`，正常结束且仍有明确归属时才会关闭。可用 `aside_keep({task,op,scope:"page",member})` 提升为结果页。整组交付传 `expected` 成员清单，显式传 `includeBorrowed:true` 会留下借入页的新布局。`aside_finish` 回读交付结果和无关组员。已有组的名称、颜色以及无关成员均保留。
-- **借入页** 在任务结束或归还时保留，并按原组和相邻页尽量归位，用户手动调整后的布局和已观看页的滚动位置优先保留。默认按原窗编组，显式跨窗添加使用 `moveWindow:true`。销毁单成员源组或清空源窗须明确传 `permanent:true`。固定、分屏、折叠组等布局可能保持原位，检查 `placement` 与 `reason`。归还无法撤销实际编辑、跳转、提交或下载。
-- **共同操作与叫停。** 看页面、点击、输入、拖动标签、切窗口或长时间观看都可继续。在扩展面板的 **Activity** 页点击标签旁的 **Stop** 可停止单页，点击 **Stop task** 可结束整个任务。Chrome 原生调试提示里的“取消”可能同时解绑该扩展正在控制的多张页。已经派发的操作按回执核实。异常失联时优先保留现场，可能留下临时页或工作组。
-- **暂停与撤销。** 关闭面板右上角的开关可暂停当前 Profile。若有任务正在运行，点击 **Pause** 确认后这些任务会结束，重新打开开关只允许启动新任务。在 **Profile** 页选择 **Revoke all profiles**、勾选并确认，或运行 `node dist/cli.js revoke`，会使本安装的所有配对失效，离线端重新接入时也需重新配对。
-- **浏览器限制** 会反映在目录中。占用、休眠、受限和内部页仍列出可得信息。Chrome 未提供的窗口或未配对的 Profile 无法统计。允许扩展在隐身模式运行后才能看到隐身页，可按需读取，布局需指定 `sessionKind:"incognito"`，不提供隐身页调试控制或新建。跨源框架可能出现读取缺口。Chrome 的调试提示、站点验证及权限限制仍然生效。
-- **焦点与弹窗** 需要分别核实。现有页在原位操作，新开的结果页默认在后台。需要展示时调用 `aside_show`。Playwright 的网页焦点模拟可能触发已读等副作用。`browser_click` 采用官方 Playwright 点击语义。点击或跟随快照中的链接时会复核其身份、顺序和地址。网站脚本可能自行激活弹出页，请核对返回的标签编号和目录。v3 调用可通过目录单独借入弹出页。v3 返回 `DIALOG_PENDING` 时保留原页，等待用户处理。标准调用触发的提示框可用 `browser_handle_dialog` 回应。
-- **错误处理** `BUSY` 表示另一任务持有该页，`USER_STOPPED` 表示明确叫停。`TARGET_CLOSED` 表示页已关闭。遇 `STALE_CANDIDATE` 或 `STALE_GROUP` 重新发现，遇 `STALE_REF` 重新取快照。每个操作号仅用于同一请求，参数冲突返回 `OP_CONFLICT`。出现 `OUTCOME_UNKNOWN` 时先核对现场，切勿重放。
+- **日用页** 新页默认保留。在 `source` 中传 `keep:"temporary"` 可使明确归属的临时页在正常结束时关闭。`group` 的 `keep` 可提升单页为结果页。借入页在 `release` 或 `finish` 后尽量回到原布局。用户手动调整优先。归还无法撤销网页操作。明确关闭需要最新 `status` 提供的 `closeProof`，受保护页会拒绝关闭。
+- **标签组** 通过 `begin({group:{kind:"new",name:"Research",color:"green"}})` 新建，或用 `{kind:"existing",ref}` 续加。`group` 支持只编组、移除、改名和改色。跨窗移动需 `moveWindow:true`，清空原窗或销毁单成员源组需 `permanent:true`。检查 `placement` 和 `reason`。整组交付用 `action:{kind:"seal",expected:[...tabs],includeBorrowed:true}`，其中清单为任务内实际成员的 `tab`。封存后禁止继续修改，结束时检查 `delivered`、逐页处置与外部成员。
+- **共同操作** 在扩展的 **Activity** 中使用 **Stop** 或 **Stop task**。客户端用 `end({task,op,action:{kind:"stop",tab}})`，省略 `tab` 停整个任务。叫停保留日用现场。Chrome 原生调试提示中的取消可能解绑多页。手动编辑或导航后，旧证据可能失效。收到 `USER_STOPPED` 时终止原意图。
+- **暂停与撤销** 面板开关暂停当前 Profile。有活动任务时确认 **Pause** 会终止这些任务，重新打开后需开始新任务。在 **Profile** 确认 **Revoke all profiles** 或运行 `node dist/cli.js revoke` 可撤销本安装全部配对，包括离线端。
+- **模式** 日用任务在已配对的一个 Profile 中工作。扩展获准在隐身模式运行后可读取隐身标签，布局指定 `mode:"incognito"`，隐身页不提供调试控制或新建。内置页、挂起页与受限站点按目录的能力位判断。`mode:"isolated"` 使用临时无头 Chromium，无需配对。可设置 `ASIDE_CHROMIUM_EXECUTABLE` 为浏览器可执行文件的绝对路径。默认分别隔离，在同一任务内可按 `source.context` 指定 `{kind:"shared",name}` 或 `{kind:"same",tab}` 共享浏览器上下文。共享上下文的执行进程被强停时，同一上下文内的其他页面也会失效。
+
+## Permissions
+
+默认不启用本机脚本。文件读取、导出和上传限于 MCP 客户端声明的本地文件根。客户端未提供 roots 能力时使用启动策略中的根。相对路径以首个根为准，拒绝覆盖已有文件。截图省略 `file` 时内联返回，`file:"auto"` 才请求额外保存。网址投影省略查询和片段，截图遮蔽已识别的密码等输入框。正文、路径、网页自绘的内容、网络正文和脚本结果仍需按敏感数据处理。
+
+可信启动器可以用继承的私有文件描述符传递一次性 UTF-8 JSON 策略。例如将只读管道映射为描述符 3，设置 `ASIDE_POLICY_FD=3`，写入后关闭写端。策略小于 256 KiB。以下选项均可省略。
+
+| Option | Scope |
+| --- | --- |
+| `roots` | 本地绝对目录数组 |
+| `runLocal` | 显式开启 `run_local`。接收以 Playwright Page 为参数的函数或获准读取的文件。仅对完全信任的脚本开放，本机权限与启动者相同。子进程提供强停能力，无法提供安全沙箱 |
+| `grants` | 由启动器提供的授权数组。每项包含 `alias`、`profile`、`expires`（毫秒时间戳）、`value` 和可选的 `uses`（默认 1）。隔离环境使用 `profile:"isolated"` |
+
+字段授权附加 `kind:"field"`、从顶层到目标帧的精确 `origins` 数组、唯一 CSS `selector`、输入框 `type` 和完整表单提交地址 `action`。网址授权附加 `kind:"url"` 和精确 `origin`。调用仅引用 `{kind:"grant",alias}`。输入凭据后该页限制诊断和脚本访问。页面本身仍可读取其接收的数据。不要把真实值写入会话、命令行或仓库，无法安全授权时用 `show` 交给用户完成。
 
 ## Upgrade and cleanup
 
-从 0.3 升级时，同步更新 MCP、原生宿主和扩展，运行 `setup`、重载扩展并重开 MCP 会话。现有 v3 配对仍可使用。
+0.5 是破坏性升级。先结束任务，再成套更新 MCP、原生宿主与同 ID 的扩展，重新构建，运行 `setup`，重载扩展并重开 MCP 会话。已登记且可核验的协议 3 配对经确认后换发授权。更早版本或无法核验的端需重新配对。旧协议握手和旧工具名返回 `UPGRADE_REQUIRED`。回退前停止任务并撤销授权，成套恢复旧版、运行 `setup`、重载并重新配对。
 
-从 0.2 升级，先结束任务，同时更新 MCP、原生宿主和同一 ID 的 Chrome 扩展。重新构建，运行 `setup` 后重载扩展，再重开 MCP 会话。已登记且授权可核实的 0.2 Profile 会自动换发 v3 授权，其余 Profile 在面板重新配对一次。`aside_find` 和 `aside_begin` 需要 `v:3`。要回退，先停止任务并撤销授权，成套恢复 0.2、运行 `setup`、重载扩展并重新配对。
+从 0.4 迁移时刷新客户端工具缓存。用 `tabs` 和 `status` 替代目录与任务列表，用 `bind` 替代打开、借入和全局选页。旧 `browser_*` 与 `aside_*` 同名变体合并到上表按意图命名的入口。原先依赖隐式当前页的脚本需要显式传递句柄，使用最新 `view` 写入。快照、滚动与交互不再依靠解析 Markdown 或脚本重发。
 
-安装器写入 Chrome 用户数据目录的 `NativeMessagingHosts/dev.aside.bridge.json`，仅允许固定扩展 ID。原生宿主由 Chrome 拉起，通过每个 Profile 独立的本地套接字通信。启动器和配对文件位于私有目录 `~/.aside`。能读取本机配对文件的同账号程序属于信任范围。更换 Node 或移动安装目录后重新运行 `setup`。正常归还会移除 Playwright 的临时日志，异常终止的遗留日志在后续启动时按进程记录回收。
-
-卸载时先结束任务、撤销配对并移除扩展和 MCP 注册，再移除宿主注册文件及专属状态文件。测试可以同时设置独立的 `ASIDE_HOME` 和 `setup --user-data-dir <absolute-path>`，避免覆盖日常配置。
+安装器将 `NativeMessagingHosts/dev.aside.bridge.json` 写入 Chrome 用户数据目录，仅允许固定扩展 ID。Chrome 拉起宿主，每个 Profile 使用单独的本地套接字。启动器与配对材料位于 `~/.aside`，能读取该目录的同账号程序属于信任范围。移动安装目录或更换 Node 后重新运行 `setup`。卸载时先停止任务并撤销配对，再移除扩展、MCP 注册、宿主注册与专属状态。测试可同时指定独立的 `ASIDE_HOME` 和 `setup --user-data-dir <absolute-path>`。
 
 ## Development
 
-网页执行使用锁版的官方 Playwright MCP 与从官方源码派生的扩展会话。Native Messaging 负责配对和传输，网页动作由 Playwright 执行。[上游来源与派生改动](extension-src/README.md)
-
-按 [Git hooks](.githooks/README.md) 启用本地隐私检查。运行 `pnpm check` 和 `pnpm test`。附着、隔离、强停回收与有头浏览器验证见 [Verify Aside](.agents/skills/verify-aside/SKILL.md)。
+运行 `pnpm check`、`pnpm test`。浏览器对照、前台与后台操作、停止、配对迁移、长播放和场景验收见 [Verify Aside](.agents/skills/verify-aside/SKILL.md)。运行时由锁版 Playwright Core 驱动，官方 Playwright MCP 用作开发对照。[上游来源与派生改动](extension-src/README.md) · [Git hooks](.githooks/README.md)
