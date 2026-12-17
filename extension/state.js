@@ -63,7 +63,7 @@ export async function ready(x) {
     if (t.discarded || t.frozen) fail('TAB_SUSPENDED')
     if ((!t.pendingUrl && t.status === 'complete') || x.dialog) {
       if (x.dialog) fail('DIALOG_PENDING')
-      if (!ordinary(t.url)) fail('RESTRICTED_TARGET')
+      if (!ordinary(t.url) && !((x.blank || x.standard) && t.url === 'about:blank')) fail('RESTRICTED_TARGET')
       const frame = await documentFor(t.id)
       if (
         frame?.documentId &&
@@ -90,6 +90,14 @@ export function candidate(sid, key) {
   const c = tickets.get(key)
   if (!c || c.group || c.sid !== sid || c.expires < Date.now() || versions.get(c.id) !== c.version) fail('STALE_CANDIDATE')
   return c
+}
+export function issueCandidate(sid, tab) {
+  const key = uuid()
+  tickets.set(key, {
+    sid, id: tab.id, window: tab.windowId, private: tab.incognito, url: tab.url,
+    version: versions.get(tab.id), expires: Date.now() + 120000,
+  })
+  return key
 }
 export async function verifyCandidate(c) {
   const t = await lookup(c.id)
@@ -130,17 +138,7 @@ export async function inventory(sid) {
     const id = t.id
     const x = leases.get(id)
     const w = windows.find((w) => w.id === t.windowId)
-    const key = id >= 0 ? uuid() : undefined
-    if (key)
-      tickets.set(key, {
-        sid,
-        id,
-        window: t.windowId,
-        private: t.incognito,
-        url: t.url,
-        version: versions.get(id),
-        expires: Date.now() + 120000,
-      })
+    const key = id >= 0 ? issueCandidate(sid, t) : undefined
     const reason = x
       ? 'BUSY'
       : !key || !ordinary(t.url)

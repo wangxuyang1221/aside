@@ -41,7 +41,7 @@ export function videoFixture(name) {
 // Observe the extension's public Chrome API boundary. Playwright's own inspection
 // sessions also make debugger.getTargets().attached true, so that flag cannot
 // measure how many times Aside attached. A real claim calibrates the counter.
-async function installProbe(sw) {
+export async function installProbe(sw) {
   await sw.evaluate(() => {
     const probe = globalThis.__asideProbe = { events: [], gate: null, upstream: false, legacy: false };
     const record = (method, tabId, detail) => probe.events.push({ method, tabId, detail });

@@ -1,6 +1,6 @@
 ---
 name: verify-aside
-description: Verify Aside v3 through real stdio MCP and temporary Chrome profiles. Covers shared foreground control, non-activating background actions, explicit presentation and stop, native group delivery and continuation, isolated mode, cross-site navigation, draft safety, pairing, version migration and process cleanup.
+description: Verify Aside v3 through real stdio MCP and temporary Chrome profiles. Covers the Playwright MCP compatibility contract, shared foreground control, non-activating background actions, explicit presentation and stop, native group delivery and continuation, isolated mode, cross-site navigation, draft safety, pairing, version migration and process cleanup.
 ---
 
 # Verify Aside
@@ -14,13 +14,15 @@ pnpm build
 export ASIDE_CHROMIUM_EXECUTABLE="/absolute/path/to/chrome"
 node .agents/skills/verify-aside/verify.mjs --doctor --all
 node .agents/skills/verify-aside/verify.mjs --all
+node .agents/skills/verify-aside/verify.mjs --parity
 ```
 
 | Mode | Coverage |
 | --- | --- |
-| 无参数 | 真实 stdio、21 个工具、协议拒绝、显式隔离、引用与进程回收 |
+| 无参数 | 真实 stdio、完整工具契约、协议拒绝、显式隔离、引用与进程回收 |
 | `--attached` | 一次配对、发现、原页协作、原生组、停止与在途写、跨站导航、草稿和双 Profile |
 | `--all` | 上述两套常规测试 |
+| `--parity` | 官方 MCP 对照组与 Aside 隔离、附着两种模式，逐一调用全部 25 个标准工具 |
 | `--attached --headed` | 桌面真实聚焦、共同输入、展示、编组及其余附着场景 |
 | `--watch` | 单独启动有头窗口，播放本地视频并保持至少 905 秒无 MCP 调用 |
 | `--rollout` | 同一临时 Profile 的 0.2.0 升级、worker 重载、撤销、回退和缺少历史登记时的重新配对 |
@@ -32,7 +34,7 @@ node .agents/skills/verify-aside/verify.mjs --all
 
 ## Drive
 
-查看[功能索引](features/README.md)选择场景。每条任务路径都由 `node dist/cli.js mcp` 的 stdio JSON-RPC 驱动。浏览器侧独立读取标签、窗口、原生组、文档、输入、滚动、点击计数及视频进度。使用扩展面板核对一次性配对码、暂停、恢复和撤销。仅在临时浏览器的 Chrome API 边界记录调用，并为指定故障场景延迟真实异步回包。
+查看[功能索引](features/README.md)选择场景。Aside 任务由 `node dist/cli.js mcp` 的 stdio JSON-RPC 驱动。浏览器侧独立读取标签、窗口、原生组、文档、输入、滚动、点击计数及视频进度。使用扩展面板核对一次性配对码、暂停、恢复和撤销。仅在临时浏览器的 Chrome API 边界记录调用，并为指定故障场景延迟真实异步回包。
 
 有头场景会请求把本次启动的 Chrome for Testing 窗口置于前台。macOS 上额外核对系统前台进程 PID。若无法真正聚焦，前台场景失败。运行长测时应保持电脑唤醒，允许用户切走。每分钟记录一次桌面、窗口与网页状态，不借助 MCP 心跳维持租约。
 
@@ -45,13 +47,14 @@ node .agents/skills/verify-aside/verify.mjs --all
   printf 'Evidence directory %s\n' "$proof"
   suite=.agents/skills/verify-aside/verify.mjs
   node "$suite" --all 2>&1 | tee "$proof/all.log" || exit 1
+  ASIDE_PARITY_TRACE=1 node "$suite" --parity 2>&1 | tee "$proof/parity.log" || exit 1
   node "$suite" --attached --headed 2>&1 | tee "$proof/headed.log" || exit 1
   node "$suite" --rollout 2>&1 | tee "$proof/rollout.log" || exit 1
   node "$suite" --watch 2>&1 | tee "$proof/watch.log"
 )
 ```
 
-每个执行的场景必须为 `ok`，进程退出码为零，日志确认回环端口已释放且 `lingering=0`。常规验证不自动包含长测、代际切换及性能对照。复测性能时单独运行 `--benchmark`，避免其他浏览器测试影响采样。
+每个执行的场景必须为 `ok`，进程退出码为零，日志确认回环端口已释放且 `lingering=0`。常规验证不自动包含 Playwright 对照测试、长测、代际切换及性能对照。复测性能时单独运行 `--benchmark`，避免其他浏览器测试影响采样。
 
 ## Cleanup
 
@@ -60,5 +63,6 @@ node .agents/skills/verify-aside/verify.mjs --all
 ## Helpers
 
 - [verify.mjs](verify.mjs) 管理 stdio、回环夹具、配对、常规回归和清理。
+- [parity.mjs](parity.mjs) 对照[工具契约](contracts.json)与官方回包，验证选页、原生引用、跨调用状态和产物。
 - [attached.mjs](attached.mjs) 验证 v3 原页、原生组、停止、播放和多端行为。
 - [rollout.mjs](rollout.mjs) 执行真实代际切换与性能复测。

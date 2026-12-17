@@ -82,6 +82,7 @@ const definitions = {
     { task, op, scope: z.enum(['page', 'group']), member, includeBorrowed: z.boolean().optional(), expected: z.array(id).min(1).optional() },
   ),
   aside_show: tool('Show one member once and report the actual tab and window focus.', { task, op, member: id }),
+  aside_select: tool('Use this controlled page for standard Playwright calls on this connection. Does not activate its Chrome tab.', { task, page: id }),
   aside_stop: tool('Immediately stop this page or the whole task when the user asks. Preserve the tabs and their layout.', { task, op, member }),
   aside_receipt: tool(
     'Look up an action without replaying it. Unknown outcomes must not be retried.',

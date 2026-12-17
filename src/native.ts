@@ -158,7 +158,7 @@ function writeNative(message: Wire) {
     header.writeUInt32LE(Buffer.byteLength(data))
     process.stdout.write(Buffer.concat([header, Buffer.from(data)]))
   }
-  if (Buffer.byteLength(json) > maxMessage || process.stdout.writableLength > maxMessage) process.exit(1)
+  if (Buffer.byteLength(json) > maxMessage) throw new Error('PAYLOAD_TOO_LARGE')
   if (Buffer.byteLength(json) < 512000) return frame(json)
   const chunkId = randomUUID()
   for (let i = 0; i < json.length; i += 64000)
@@ -204,7 +204,16 @@ export function host(origin: string) {
         clearTimeout(timer)
         peers.set(sid, { send, socket })
         send({ sid, welcome: mac('host', accessScope, profile, m.nonce, sid) })
-      } else writeNative({ ...m, sid })
+      } else {
+        try {
+          if (process.stdout.writableLength > maxMessage && m.op === 'cdp') throw new Error('BRIDGE_BUSY')
+          writeNative({ ...m, sid })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'BRIDGE_ERROR'
+          if (m.op === 'cdp') send({ page: m.page, event: 'cdp', body: { id: m.body.id, sessionId: m.body.sessionId, error: { message } } })
+          else send({ id: m.id, error: message })
+        }
+      }
     })
     send({ challenge, version: 3 })
   })

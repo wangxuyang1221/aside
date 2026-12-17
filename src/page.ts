@@ -12,7 +12,9 @@ import {
 import { createConnection } from '@playwright/mcp'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { type CallToolResult, type Root } from '@modelcontextprotocol/sdk/types.js'
 import type { Bridge, Event } from './native.js'
+import { upstreamConnection } from './upstream.js'
 
 import { fail, ordinary, type Args } from './tools.js'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -24,6 +26,8 @@ type Observation = {
   stale?: boolean
 }
 type Reference = { ref: string; link?: string; linkIndex?: number; name?: string }
+export type ExecutorResources = { directory: string; browserPid?: number }
+export type TabHeader = { id: string; title: string; url: string; context?: string }
 type Node = {
   role: string
   name?: string
@@ -93,6 +97,10 @@ export class Binding {
   private context?: BrowserContext
   private inner?: Awaited<ReturnType<typeof createConnection>>
   private client?: Client
+  private standard?: Awaited<ReturnType<typeof upstreamConnection>>
+  private localTabs = new Map<string, { page: Page; context?: string; title?: string }>()
+  private contexts = new Set<BrowserContext>()
+  private selectedTab?: string
   private output?: string
   private transport?: ConnectOverCDPTransport
   private target?: string
@@ -109,6 +117,7 @@ export class Binding {
   private dialogPending = false
   private queue = Promise.resolve()
   private closing?: Promise<void>
+  private interrupted = new AbortController()
 
   constructor(
     readonly page: string,
@@ -120,6 +129,7 @@ export class Binding {
 
   invalidate() {
     this.initError = true
+    this.interrupted.abort()
     this.transport?.close()
     if (!this.bridge) void this.browser?.close().catch(() => {})
   }
@@ -146,6 +156,8 @@ export class Binding {
   }
 
   async initialize(url?: string) {
+    this.output = mkdtempSync(join(tmpdir(), 'aside-v3-page-' + process.pid + '-'))
+    writeFileSync(join(this.output, '.aside-output'), '', { flag: 'wx', mode: 0o600 })
     if (this.bridge) {
       const bridge = this.bridge
       let closed = false
@@ -181,20 +193,27 @@ export class Binding {
       this.context = this.browser.contexts()[0]
       this.tab = this.context.pages()[0]
     } else {
-      this.browser = await chromium.launch({
-        headless: true,
-        executablePath: process.env.ASIDE_CHROMIUM_EXECUTABLE,
-        timeout: 15000,
-      })
+      // Chromium's generated profile and artifacts belong to this executor.
+      const previous = process.env.TMPDIR
+      process.env.TMPDIR = this.output
+      try {
+        this.browser = await chromium.launch({
+          headless: true, executablePath: process.env.ASIDE_CHROMIUM_EXECUTABLE, timeout: 15000,
+        })
+      } finally {
+        if (previous === undefined) delete process.env.TMPDIR
+        else process.env.TMPDIR = previous
+      }
       if (this.initError) {
         await this.browser.close()
         fail('STALE')
       }
-      this.context = await this.browser.newContext({ acceptDownloads: false })
+      this.context = await this.browser.newContext()
       if (this.initError) fail('STALE')
       this.tab = await this.context.newPage()
       if (this.initError) fail('STALE')
       await this.tab.goto(url!, { waitUntil: 'domcontentloaded', timeout: 15000 })
+      this.trackContext(this.context)
     }
     await this.validate()
     for (const event of ['framenavigated', 'frameattached', 'framedetached'] as const)
@@ -202,8 +221,6 @@ export class Binding {
         this.localEpoch++
         this.revision = undefined
       })
-    this.output = mkdtempSync(join(tmpdir(), 'aside-v3-page-' + process.pid + '-'))
-    writeFileSync(join(this.output, '.aside-output'), '', { flag: 'wx', mode: 0o600 })
     this.inner = await createConnection(
       {
         browser: { isolated: false },
@@ -218,7 +235,7 @@ export class Binding {
       async () => this.context!,
     )
     const [server, client] = InMemoryTransport.createLinkedPair()
-    this.client = new Client({ name: 'aside-page', version: '0.3.0' })
+    this.client = new Client({ name: 'aside-page', version: '0.4.0' })
     await this.inner.connect(server)
     await this.client.connect(client)
     // A failed CDP initialization can still yield a Page object.
@@ -234,8 +251,8 @@ export class Binding {
       this.initError ||
       !this.tab ||
       this.tab.isClosed() ||
-      this.context?.pages().length !== 1 ||
-      this.context.pages()[0] !== this.tab
+      !this.context?.pages().includes(this.tab) ||
+      (this.bridge && this.context.pages().length !== 1)
     )
       fail('STALE')
     const state = this.bridge
@@ -249,6 +266,9 @@ export class Binding {
     return state
   }
   private async invoke(name: string, args: object) {
+    if (!this.bridge && this.context!.pages().length > 1) {
+      await this.client!.callTool({ name: 'browser_tabs', arguments: { action: 'select', index: this.context!.pages().indexOf(this.tab!) } })
+    }
     const r = await this.client!.callTool({ name, arguments: { ...args } }, undefined, { timeout: 8000 })
     if (r.isError || !Array.isArray(r.content)) fail('UPSTREAM_ERROR')
   }
@@ -320,12 +340,108 @@ export class Binding {
     fail('WAIT_TIMEOUT')
   }
   run(name: string, args: Args, open: (url: string, source?: Args) => Promise<unknown>) {
-    const result = this.queue.then(() => this.perform(name, args, open))
+    return this.enqueue(() => this.perform(name, args, open))
+  }
+  private enqueue<T>(work: () => Promise<T>) {
+    const result = this.queue.then(work)
     this.queue = result.then(
       () => {},
       () => {},
     )
     return result
+  }
+  private trackContext(context: BrowserContext, name?: string) {
+    if (this.contexts.has(context)) return
+    this.contexts.add(context)
+    const track = (page: Page) => {
+      const id = page === this.tab ? this.page : randomUUID()
+      this.localTabs.set(id, { page, context: name })
+      this.selectedTab ??= id
+      page.once('close', () => {
+        const position = [...this.localTabs.keys()].indexOf(id)
+        this.localTabs.delete(id)
+        if (this.selectedTab === id) this.selectedTab = [...this.localTabs.keys()][Math.min(position, this.localTabs.size - 1)]
+      })
+    }
+    for (const page of context.pages()) track(page)
+    context.on('page', track)
+  }
+  async headers(): Promise<TabHeader[]> {
+    return Promise.all([...this.localTabs].map(async ([id, row]) => {
+      // A JavaScript dialog can hold title() indefinitely. Selection and close
+      // must still work for another tab in the same isolated context.
+      const timer = new AbortController()
+      try {
+        const title = await Promise.race([
+          row.page.title().catch(() => undefined),
+          delay(250, undefined, { signal: timer.signal }),
+        ])
+        if (title !== undefined) row.title = title
+        return { id, url: row.page.url(), title: row.title ?? '', context: row.context }
+      } finally { timer.abort() }
+    }))
+  }
+  async executorResources(): Promise<ExecutorResources> {
+    const directory = this.output!
+    if (this.bridge) return { directory }
+    const cdp = await this.browser!.newBrowserCDPSession()
+    try {
+      const { processInfo } = await cdp.send('SystemInfo.getProcessInfo')
+      const browserPid = processInfo.find(p => p.type === 'browser')?.id
+      if (!browserPid) fail('INIT_FAILED')
+      return { directory, browserPid }
+    } finally { await cdp.detach() }
+  }
+  async closeLocal(id: string) {
+    const tab = this.localTabs.get(id)
+    if (this.bridge || !tab) fail('STALE')
+    await tab.page.close()
+  }
+  raw(name: string, args: Args, roots: Root[], readOnly: boolean, selected?: string) {
+    return this.enqueue(async () => {
+      if (this.initError || this.closing) fail('STALE')
+      if (this.bridge && selected && selected !== this.page) fail('STALE')
+      const key = randomUUID()
+      const scope = { task: this.task, page: this.page, key }
+      await this.bridge?.request('playwrightBegin', { ...scope, tool: name, readOnly })
+      this.action = key
+      if (!readOnly) {
+        this.revision = undefined
+        this.refs.clear()
+      }
+      let transportFailed = false
+      try {
+        this.standard ??= await upstreamConnection(
+          { browser: { isolated: false }, webmcp: false, console: { level: 'debug' } },
+          async () => this.context!, roots,
+        )
+        const call = (name: string, args: Args) => this.standard!.client.callTool({ name, arguments: args }, undefined, {
+          signal: this.interrupted.signal, timeout: Math.max(60000, (Number(args.time) || 0) * 1000 + 30000),
+        })
+        if (!this.bridge && selected) {
+          const index = [...this.localTabs.keys()].indexOf(selected)
+          if (index < 0) fail('STALE')
+          if (this.selectedTab !== selected) {
+            const select = await call('browser_tabs', { action: 'select', index })
+            if (select.isError) fail('STALE')
+            this.selectedTab = selected
+          }
+        }
+        const before = new Set(this.localTabs.keys())
+        const result = await call(name, args)
+        if (!this.bridge && name === 'browser_tabs' && args.action === 'new') {
+          for (const context of this.browser!.contexts()) this.trackContext(context, args.isolatedContext)
+          this.selectedTab = [...this.localTabs.keys()].find(id => !before.has(id)) ?? this.selectedTab
+        }
+        return result as CallToolResult
+      } catch (error) {
+        transportFailed = true
+        throw error
+      } finally {
+        this.action = undefined
+        await this.bridge?.request('playwrightEnd', { ...scope, uncertain: transportFailed && !readOnly })
+      }
+    })
   }
   private async perform(
     name: string,
@@ -433,6 +549,8 @@ export class Binding {
   }
   private async dispose() {
     this.transport?.close()
+    await this.standard?.client.close().catch(() => {})
+    await this.standard?.server.close().catch(() => {})
     await this.client?.close().catch(() => {})
     await this.inner?.close().catch(() => {})
     await this.browser?.close().catch(() => {})

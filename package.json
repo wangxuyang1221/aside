@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.9.0",
@@ -11,7 +11,7 @@
     "aside": "dist/cli.js"
   },
   "scripts": {
-    "build": "pnpm check:extension && tsc && tsc -p tsconfig.extension.json && node scripts/build-extension.mjs",
+    "build": "pnpm check:extension && tsc && tsc -p tsconfig.extension.json && node scripts/build-extension.mjs && node scripts/build-tool-catalog.mjs",
     "check": "tsc --noEmit && tsc -p tsconfig.extension.json --noEmit && pnpm check:extension",
     "test": "pnpm build && node .agents/skills/verify-aside/verify.mjs",
     "check:extension": "for f in extension/*.js; do node --check \"$f\" || exit 1; done"
