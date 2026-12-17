@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { checkCatalog, parityPage, runParity } from "./parity.mjs";
 import { runScenarios, favoritesList, videoFixture } from "./attached.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -7,37 +8,13 @@ import http from "node:http";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = resolve(fileURLToPath(new URL("../../../", import.meta.url)));
 const cliPath = join(repoRoot, "dist", "cli.js");
 const extensionDir = join(repoRoot, "extension");
 const extensionManifestPath = join(extensionDir, "manifest.json");
 const chromiumExecutable = process.env.ASIDE_CHROMIUM_EXECUTABLE?.trim() || "";
-
-const REQUIRED_TOOLS = [
-  "aside_status",
-  "aside_find",
-  "aside_read",
-  "aside_begin",
-  "aside_group",
-  "aside_claim",
-  "aside_open",
-  "aside_keep",
-  "aside_show",
-  "aside_stop",
-  "aside_receipt",
-  "aside_release",
-  "aside_finish",
-  "browser_snapshot",
-  "browser_wait",
-  "browser_click",
-  "browser_type",
-  "browser_select_option",
-  "browser_hover",
-  "browser_follow",
-  "browser_navigate",
-];
 
 let opCounter = 0;
 function nextOp(prefix = "op") {
@@ -437,6 +414,9 @@ async function startFixtureServer() {
   let heldResponse;
   const staticRoutes = new Map([
     ["/desk", () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Aside Desk</title></head><body><h1>Aside Desk</h1><input aria-label="Desk note" value="desk"></body></html>`],
+    ["/parity", () => parityPage],
+    ["/parity-gate", () => "Released"],
+    ["/parity-receipt", () => "Shipment accepted"],
     ["/isolated", () => renderFixtureHtml("Isolated Fixture Page")],
     ["/wait-role", () => renderWaitRoleHtml()],
     ["/same", () => renderFixtureHtml("Shared Project Board")],
@@ -601,7 +581,10 @@ async function startFixtureServer() {
 }
 
 class McpClient {
-  constructor(asideHome, tracker, cli = cliPath) {
+  constructor(asideHome, tracker, cli = cliPath, { cwd = repoRoot, args = ["mcp"], trace = false, root } = {}) {
+    this.trace = trace;
+    this.root = root;
+    this.rootRequests = 0;
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = "";
@@ -612,8 +595,8 @@ class McpClient {
     const env = { ...process.env, ASIDE_HOME: asideHome, TMPDIR: asideHome };
     if (chromiumExecutable) env.ASIDE_CHROMIUM_EXECUTABLE = chromiumExecutable;
 
-    this.child = spawn(process.execPath, [cli, "mcp"], {
-      cwd: repoRoot,
+    this.child = spawn(process.execPath, [cli, ...args], {
+      cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -658,7 +641,12 @@ class McpClient {
           newlineIndex = this.buffer.indexOf("\n");
           continue;
         }
-        if (message && Object.prototype.hasOwnProperty.call(message, "id")) {
+        if (this.root && message?.method === "roots/list") {
+          this.rootRequests++;
+          const result = { roots: [{ uri: pathToFileURL(this.root).href, name: "Dispatch" }] };
+          this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
+          if (this.trace && this.rootRequests === 1) console.log(JSON.stringify({ name: "roots/list", pid: this.pid, result }));
+        } else if (message && Object.prototype.hasOwnProperty.call(message, "id")) {
           const entry = this.pending.get(message.id);
           if (entry) {
             this.pending.delete(message.id);
@@ -694,7 +682,7 @@ class McpClient {
   async initialize() {
     const res = await this.request("initialize", {
       protocolVersion: "2024-11-05",
-      capabilities: {},
+      capabilities: this.root ? { roots: {} } : {},
       clientInfo: { name: "aside-verifier", version: "3.0.0" },
     });
     verify(!res.error, `MCP initialize returned JSON-RPC error: ${JSON.stringify(res.error)}`);
@@ -711,6 +699,7 @@ class McpClient {
 
   async callToolRaw(name, args = {}, timeoutMs = 30_000) {
     const res = await this.request("tools/call", { name, arguments: args }, timeoutMs);
+    if (this.trace) console.log(JSON.stringify({ name, args, pid: this.pid, ...res }));
     verify(!res.error, `tools/call(${name}) returned JSON-RPC error: ${JSON.stringify(res.error)}`);
     const result = res.result;
     verify(result && Array.isArray(result.content) && result.content.length > 0, `tools/call(${name}) returned empty content.`);
@@ -1021,11 +1010,7 @@ async function runDefaultSuite(tracker, fixture) {
     try {
       await client.initialize();
       const tools = await client.listTools();
-      const names = new Set(tools.map((tool) => tool.name));
-      verify(tools.length === REQUIRED_TOOLS.length, "Unexpected v3 tool count: " + tools.length);
-      for (const required of REQUIRED_TOOLS) {
-        verify(names.has(required), `tools/list is missing required v3 tool "${required}".`);
-      }
+      checkCatalog(tools);
 
       const browsersAfterList = listDescendantProcesses(client.pid).filter(isBrowserProcess);
       verify(browsersAfterList.length === 0, `tools/list unexpectedly launched ${browsersAfterList.length} browser process(es).`);
@@ -1285,6 +1270,65 @@ async function runDefaultSuite(tracker, fixture) {
       await client.close();
     }
   })) && passed;
+
+  for (const mode of ["stop", "sigkill"]) {
+    passed = (await runCase(`isolated-${mode}-during-sync-code`, async () => {
+      const client = new McpClient(makeAsideHome(scratch, mode + "-target"), tracker);
+      const peer = new McpClient(makeAsideHome(scratch, mode + "-peer"), tracker);
+      async function open(session, path) {
+        await session.initialize();
+        const { task } = await session.callToolOk("aside_begin", { v: 3, mode: "isolated" });
+        const lease = await session.callToolOk("aside_open", { task, op: nextOp(), url: fixture.baseUrl + path });
+        return { task, ...lease };
+      }
+      try {
+        const other = await open(peer, "/isolated");
+        const before = await peer.callToolOk("browser_snapshot", { page: other.page });
+        const { task, member, page } = await open(client, "/cross-site-frame");
+        await client.callToolOk("aside_select", { task, page });
+        const hits = fixture.getCrossSiteFrameHits();
+        const code = `async page => {
+          await page.getByRole("button", { name: "Cross-site frame action" }).click();
+          return Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6000);
+        }`;
+        let settled = false;
+        const pending = client.callToolError("browser_run_code_unsafe", { code }, "USER_STOPPED", 10_000)
+          .finally(() => { settled = true; });
+        void pending.catch(() => {}); // Killing stdio rejects the outstanding RPC.
+        await waitUntil(() => fixture.getCrossSiteFrameHits() > hits, 5_000, 25, "Missing script click.");
+        await sleep(200);
+        const owned = listDescendantProcesses(client.pid);
+        for (const proc of owned) tracker.trackPid(proc.pid);
+        const chrome = owned.filter(isBrowserProcess).map(p => p.pid);
+        verify(chrome.length > 1 && !settled, "Expected live Chromium descendants and an in-flight script.");
+        const abrupt = mode === "sigkill";
+        const targets = abrupt ? [client.pid, ...owned.map(p => p.pid)] : chrome;
+        const start = Date.now();
+        const stop = abrupt ? client.close({ force: true }) : client.callToolOk("aside_stop", { task, member, op: nextOp() }, 4_000);
+        const [exited, result] = await Promise.all([waitForPidsExit(targets, 4_000), stop]);
+        const alive = targets.filter(isPidAlive);
+        const states = alive.length ? spawnSync("ps", ["-p", alive.join(","), "-o", "pid=,ppid=,stat="],
+          { encoding: "utf8" }).stdout.trim() : "";
+        console.log(JSON.stringify({ mode, elapsedMs: Date.now() - start, parent: client.pid, targets, chrome, alive, states }));
+        if (abrupt) verify(client.child.signalCode === "SIGKILL", "Expected abrupt stdio exit.");
+        else {
+          verify(result.stopped, "Stop did not confirm cancellation.");
+          await client.callToolError("browser_snapshot", { page }, "USER_STOPPED");
+          await pending;
+        }
+        await peer.callToolOk("browser_click", {
+          page: other.page, revision: before.revision, target: extractRef(before.snapshot, "button", "Record check"), op: nextOp(),
+        });
+        const after = await peer.callToolOk("browser_snapshot", { page: other.page });
+        verify(after.snapshot.includes("count: 1"), "Independent session lost its live page.");
+        console.log("  verified independent session click");
+        verify(exited, "Owned processes remained after 4s: " + alive.join(","));
+      } finally {
+        for (const proc of listDescendantProcesses(peer.pid)) tracker.trackPid(proc.pid);
+        await Promise.all([client.close(), peer.close()]);
+      }
+    })) && passed;
+  }
 
   passed = (await runCase("isolated-disconnect-cleanup", async () => {
     const scenarios = [
@@ -2472,12 +2516,13 @@ async function main() {
   const benchmark = args.has("--benchmark") || args.has("--benchmark-smoke");
   const attached = args.has("--attached") || watch || selectedCase?.startsWith("attached-");
   const all = args.has("--all");
+  const parity = args.has("--parity") || selectedCase?.startsWith("parity-");
   const headed = args.has("--headed") || watch;
-  const runDefault = all || (!attached && !rollout && !benchmark);
+  const runDefault = all || (!attached && !rollout && !benchmark && !parity);
   const runAttached = all || attached;
 
   if (doctor) {
-    process.exit(runDoctor({ attached: attached || rollout || benchmark, all }) ? 0 : 1);
+    process.exit(runDoctor({ attached: attached || rollout || benchmark || parity, all }) ? 0 : 1);
   }
 
   if (!existsSync(cliPath)) {
@@ -2500,6 +2545,16 @@ async function main() {
     tracker.trackServer(fixture);
     console.log(`fixture pid=${process.pid} loopback port=${fixture.port}`);
 
+    if (parity) {
+      for (const mode of ["catalog", "upstream", "isolated", "attached", "popup", "context-stop", "indexed-close"]) {
+        ok = (await runCase("parity-" + mode, () => runParity({
+          McpClient, tracker, scratch: makeTempRoot(tracker), fixture, extractRef,
+          chromiumExecutable, repoRoot, cliPath, setupProfile, launchProfile,
+          pairViaPopup, openTrackedTab, findAll, nextOp, headed, listDescendantProcesses,
+          isBrowserProcess, waitForPidsExit, waitUntil,
+        }, mode))) && ok;
+      }
+    }
     if (benchmark) {
       const perf = await import("./rollout.mjs");
       ok = await runCase("benchmark-three-pages", () => perf.benchmark({

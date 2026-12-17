@@ -7,6 +7,9 @@ import {
   check,
   mine,
   ordinary,
+  current,
+  lookup,
+  issueCandidate,
   inventory,
   read,
   ready,
@@ -44,6 +47,13 @@ function send(connection, m) {
   if (connection !== port) return
   const json = JSON.stringify(m)
   if (json.length < 64000) return connection.postMessage(m)
+  if (new TextEncoder().encode(json).length > 16 * 1024 * 1024) {
+    if (m.event === 'cdp' && m.body?.id !== undefined)
+      connection.postMessage({ sid: m.sid, page: m.page, event: 'cdp',
+        body: { id: m.body.id, sessionId: m.body.sessionId, error: { message: 'PAYLOAD_TOO_LARGE' } } })
+    else if (m.id) connection.postMessage({ sid: m.sid, id: m.id, error: 'PAYLOAD_TOO_LARGE' })
+    return
+  }
   const chunkId = uuid()
   for (let i = 0; i < json.length; i += 64000)
     connection.postMessage({ chunkId, i, part: json.slice(i, i + 64000), last: i + 64000 >= json.length })
@@ -74,6 +84,8 @@ async function untilDialog(x, work) {
 
 async function execute(sid, op, a, respond) {
   switch (op) {
+    case 'features':
+      return { playwright: true }
     case 'find':
       return inventory(sid)
     case 'read':
@@ -82,6 +94,29 @@ async function execute(sid, op, a, respond) {
       return begin(sid, a, respond, badge)
     case 'check':
       return inspect(mine(sid, a.page))
+    case 'tabInfo': {
+      const tab = await current(mine(sid, a.page))
+      return { title: tab.title, url: tab.url }
+    }
+    case 'playwrightBegin': {
+      const x = mine(sid, a.page)
+      const tab = await current(x)
+      check(x)
+      if (x.task.id !== a.task || x.action) fail('BUSY')
+      if (!ordinary(tab.url) && !((x.blank || x.standard) && tab.url === 'about:blank')) fail('RESTRICTED_TARGET')
+      if (x.task.sealed && !a.readOnly) fail('SEALED')
+      if (x.uncertain && !a.readOnly && a.tool !== 'browser_handle_dialog') fail('OUTCOME_UNKNOWN')
+      x.standard = true
+      x.action = { key: a.key, tool: a.tool }
+      return {}
+    }
+    case 'playwrightEnd': {
+      const x = mine(sid, a.page)
+      if (x.task.id !== a.task || !x.action?.tool || x.action.key !== a.key) fail('STALE')
+      if (a.uncertain) x.uncertain = true
+      x.action = undefined
+      return {}
+    }
     case 'action': {
       const x = mine(sid, a.page)
       const before = await inspect(x)
@@ -126,12 +161,13 @@ async function execute(sid, op, a, respond) {
     }
   }
   const task = taskFor(sid, a.task)
-  if (task.sealed && !['finish', 'release', 'abort', 'status', 'show'].includes(op)) fail('SEALED')
+  if (task.sealed && !['finish', 'release', 'abort', 'status', 'show', 'popups'].includes(op)) fail('SEALED')
   switch (op) {
     case 'acceptOpen': {
       const x = mine(sid, a.page)
       if (x.task !== task || x.openedFrom?.page !== a.fromPage) fail('STALE')
       check(x.openedFrom)
+      x.openedFrom.popups.delete(x.id)
       x.openedFrom = undefined
       return { tabId: x.id }
     }
@@ -139,8 +175,41 @@ async function execute(sid, op, a, respond) {
       return { members: [...task.members.values()].map(describe), released: [...task.history.values()], sealed: !!task.sealed }
     case 'show':
       return show(task, a)
-    case 'open':
+    case 'closeTab': {
+      const x = mine(sid, a.page)
+      if (x.task !== task) fail('STALE')
+      const t = await chrome.tabs.get(x.id)
+      check(x)
+      if ((x.source === 'borrowed' && !a.indexed) || x.touched || t.pinned || x.keptGroup || x.dialog) fail('TAB_PROTECTED')
+      await chrome.tabs.remove(x.id)
+      if (await chrome.tabs.get(x.id).catch(() => undefined)) fail('OUTCOME_UNKNOWN')
+      await (x.done ?? lose(x.id, 'TARGET_CLOSED'))
+      return { closed: true }
+    }
+    case 'popups': {
+      const rows = []
+      for (const source of task.members.values()) {
+        if (!source.page || source.done) continue
+        for (const id of source.popups) {
+          if (leases.has(id)) continue
+          const tab = await lookup(id)
+          if (tab && !source.done && tab.incognito === task.private && ordinary(tab.url))
+            rows.push({ opener: source.page, tabId: id, title: tab.title, url: tab.url })
+        }
+      }
+      taskFor(sid, task.id)
+      return rows
+    }
     case 'claim':
+      if (a.popup !== undefined) {
+        const source = mine(sid, a.fromPage)
+        const tab = await lookup(a.popup)
+        check(source)
+        if (!tab || source.task !== task || !source.popups.has(tab.id) || !ordinary(tab.url)) fail('STALE')
+        a.candidate = issueCandidate(sid, tab)
+      }
+      return acquire(task, a, op)
+    case 'open':
       return acquire(task, a, op)
     case 'group':
       return group(task, a)

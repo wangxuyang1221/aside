@@ -1,7 +1,7 @@
 import { ClientSession } from './playwright/clientSession.js'
 import { TabRegistry } from './playwright/tabRegistry.js'
 import { ChromeListeners } from './playwright/chromeListeners.js'
-import { check, fail, leases, lookup, mine, versions } from './state.js'
+import { check, fail, leases, lookup, mine, ordinary, versions } from './state.js'
 
 const listeners = new ChromeListeners()
 const registry = new TabRegistry(listeners)
@@ -46,11 +46,12 @@ export function bind(x, tab, onLost) {
     const { method, sessionId, action } = command
     if (channel.closed) fail('DETACHED')
     if (!sessionId && !['Browser.getVersion', 'Browser.setDownloadBehavior', 'Target.setAutoAttach', 'Target.getTargetInfo'].includes(method)) fail('DENIED')
-    if (method === 'Page.handleJavaScriptDialog') fail('DIALOG_PENDING')
+    if (method === 'Page.handleJavaScriptDialog' && !(x.dialog && action && x.action?.key === action && x.action.tool === 'browser_handle_dialog')) fail('DIALOG_PENDING')
+    if (method === 'Page.close' || (method === 'Page.navigate' && !ordinary(command.params?.url) && command.params?.url !== 'about:blank')) fail('DENIED')
     if (method.startsWith('Input.') && !action) fail('DENIED')
     if (action) {
       if (x.action?.key !== action) fail('STALE_REF')
-      if (x.action.generation !== generation(x) || x.dialog) {
+      if (!x.action.tool && (x.action.generation !== generation(x) || x.dialog)) {
         x.action.stale = true
         fail('STALE_REF')
       }

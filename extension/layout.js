@@ -6,6 +6,7 @@ import {
   uuid,
   lookup,
   check,
+  mine,
   current,
   ready,
   fail,
@@ -131,15 +132,17 @@ async function chooseWindow(task, explicit) {
 }
 async function create(task, a) {
   if (task.private) fail('PRIVATE_READ_ONLY')
-  if (!ordinary(a.url)) fail('DENIED')
+  if (!ordinary(a.url) && !(a.playwright && a.url === 'about:blank')) fail('DENIED')
   const source = a.fromPage && [...task.members.values()].find(m => m.page === a.fromPage)
   const window = await chooseWindow(task, a.window)
   taskFor(task.sid, task.id)
   if (a.fromPage) {
     check(source)
-    const doc = await ready(source)
-    check(source)
-    if (a.documentId !== doc.documentId || a.generation !== generation(source)) fail('STALE_REF')
+    if (!a.playwright) {
+      const doc = await ready(source)
+      check(source)
+      if (a.documentId !== doc.documentId || a.generation !== generation(source)) fail('STALE_REF')
+    }
   }
   taskFor(task.sid, task.id)
   task.window ??= window
@@ -153,6 +156,7 @@ async function create(task, a) {
       throw Object.assign(new Error(task.stopReason || source?.lost || 'OUTCOME_UNKNOWN'), { retained })
     }
     const result = reserve(task, tab.id, window, a.disposition || 'result')
+    result.blank = a.playwright && a.url === 'about:blank'
     result.openedFrom = source
     return result
   } finally {
@@ -296,7 +300,10 @@ export async function acquire(task, a, kind) {
     const c = candidate(task.sid, a.candidate)
     if (c.private !== task.private) fail('WRONG_PROFILE')
     if ([...creating].some(pending => pending.has(c.id))) fail('BUSY')
-    x = reserve(task, c.id, c.window, 'borrowed')
+    const source = a.fromPage && mine(task.sid, a.fromPage)
+    if (source && (source.task !== task || !source.popups.has(c.id))) fail('STALE')
+    x = reserve(task, c.id, c.window, source ? 'result' : 'borrowed')
+    x.openedFrom = source
   }
   try {
     if (a.candidate) {
@@ -602,5 +609,10 @@ export function observeLayout() {
     event.addListener(({ tabId }) => changed(tabId))
   chrome.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => {
     leases.get(sourceTabId)?.popups?.add(tabId)
+  })
+  chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
+    const x = leases.get(tabId)
+    if (frameId === 0 && x?.standard && url && !ordinary(url) && url !== 'about:blank')
+      void lose(tabId, 'RESTRICTED_TARGET')
   })
 }

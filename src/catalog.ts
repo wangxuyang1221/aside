@@ -7,6 +7,7 @@ type Cursor = { expires: number; response: Args; candidate?: string }
 
 export class Catalog {
   private connections = new Map<string, Promise<Bridge>>()
+  private standard = new WeakMap<Bridge, Promise<void>>()
   private cursors = new Map<string, Cursor>()
   private candidates = new Map<string, { profile: string; expires: number }>()
   private install = registry().install
@@ -74,6 +75,31 @@ export class Catalog {
     const c = this.candidates.get(key)
     if (!c || c.expires < Date.now()) fail('STALE')
     return c.profile
+  }
+  requireStandard(bridge: Bridge) {
+    let known = this.standard.get(bridge)
+    if (!known) {
+      known = bridge.request<{ playwright: boolean }>('features', {}).then(features => {
+        if (!features.playwright) fail('UPGRADE_REQUIRED')
+      }, error => {
+        if (['STALE', 'DENIED'].includes(error.message)) fail('UPGRADE_REQUIRED')
+        throw error
+      })
+      this.standard.set(bridge, known)
+      known.catch(() => this.standard.delete(bridge))
+    }
+    return known
+  }
+  async active(profile: string) {
+    const data = await (await this.connection(profile)).request<Listing>('find', {})
+    const windows = data.windows.filter(w => w.type === 'normal')
+    const window = windows.find(w => w.focused) ?? windows.find(w => w.lastFocused)
+    if (!window) fail('NO_WINDOW')
+    const row = data.rows.find(r => r.windowId === window.id && r.active)
+    if (!row) fail('NO_PAGE')
+    if (!row.candidate || row.reason) fail(row.reason ?? 'RESTRICTED_TARGET')
+    this.candidates.set(row.candidate, { profile, expires: Date.now() + 120000 })
+    return row
   }
   private cursor(key: string, candidate?: string) {
     const item = this.cursors.get(key)
