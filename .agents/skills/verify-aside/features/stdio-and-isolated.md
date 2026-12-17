@@ -2,23 +2,25 @@
 
 ## Sub-features
 
-- 通过 `node dist/cli.js mcp` 启动 stdio 服务并执行 `initialize` 与 `tools/list`，列出 `aside_find`、`aside_claim`、`aside_open`、`browser_snapshot`、`browser_click`、`browser_type`、`aside_release` 和 `aside_finish`，期间不启动任何浏览器进程。
-- 未连接已配对 Chrome 时调用 `aside_find({})`，返回空列表或带错误码的 `isError: true` 响应，同样不拉起浏览器。
-- 调用 `aside_open({ url, mode: 'isolated' })` 启动独立无头 Chromium 并返回 `{ page }`，随后可通过 `browser_snapshot`、`browser_type` 和 `browser_click` 完成输入与点击，并在复读快照中观察到更新后的内容与计数。
-- 所有正常工具响应均在 `content[0].text` 返回可解析的 JSON；拒绝或失败响应均返回 `isError: true` 且 `content[0].text` 包含非空错误码。
-- 同时打开两张同标题同地址的隔离页时，跨页混用另一页的 `revision` 或 `target` 会被拒绝且不触发目标点击；每次写入后旧 `revision` 立即失效，重复提交不会造成重复点击。
-- 调用 `aside_release({ page })` 或 `aside_finish({})` 后，旧 `page` 句柄立即失效，隔离浏览器进程随之退出。
-- MCP 客户端异常断开或进程被终止时，该会话启动的隔离 Chromium 子进程被自动回收，不残留孤儿进程。
+- 通过 `node dist/cli.js mcp` 启动 stdio 服务并执行 `initialize` 与 `tools/list`，列出全部 18 个 v2 工具（`aside_status`、`aside_find`、`aside_read`、`aside_begin`、`aside_group`、`aside_claim`、`aside_open`、`aside_keep`、`aside_receipt`、`aside_release`、`aside_finish`、`browser_snapshot`、`browser_wait`、`browser_click`、`browser_type`、`browser_hover`、`browser_follow`、`browser_navigate`），期间不启动任何浏览器进程。
+- 所有成功和失败响应均在 `content[0].text` 返回可解析 JSON；失败响应返回 `isError: true` 且包含非空 `code` 字段。
+- 未连接已配对 Chrome 时调用 `aside_find({ v: 2 })` 不拉起浏览器，返回空行目录或带错误码的 JSON 失败响应。
+- 旧协议调用（无版本 `aside_find({})`、`aside_find({ v: 1 })`、无任务 `aside_open({ url, mode: 'isolated' })`、无任务 `aside_open({ url })`、无参 `aside_finish({})`）均返回 `isError: true` 与 `code: "UPGRADE_REQUIRED"`，且不拉起任何浏览器；旧式 `aside_release({ page })` 同样返回带错误码的 JSON 错误。
+- 显式调用 `aside_begin({ mode: 'isolated' })` 返回 `{ task }`，随后经由带唯一 `op` 的 `aside_open({ task, op, url })` 打开独立无头页，拒绝日用专属操作（`disposition: "result"`、`aside_keep`、`aside_group`），支持 `aside_status({ task })` 与 `aside_receipt({ task, op })` 查询。
+- `browser_*` 工具仅接收 `page`、`revision`、`target`、`op` 及必要的 `text` / `url` / `where` / `expect` / `timeout`，不传任务句柄。`browser_snapshot` 返回 `{ snapshot, tree, revision, location, gaps }` 且 `snapshot` 含 `[ref=...]` 标注。
+- 两张同标题同地址隔离页之间混用 `revision` 或 `target`、或传入伪造选择器均被拒绝且不触发点击；已消费的 `revision` 复用时返回 `STALE_REF` 且不造成重复点击。
+- SPA `history.pushState` 路由切换与 HTTP 302 重定向均使旧 `revision`/`target` 失效（返回 `STALE_REF`），`browser_wait({ page, expect: { text }, timeout })` 与新快照可核实最新 `location` 并继续通过 `browser_follow`、`browser_navigate` 与 `browser_click` 交互。
+- 调用 `aside_release({ task, member, op })` 与 `aside_finish({ task, op })`（返回 `{ pages: [...] }`）后旧 `page` 立即失效，隔离浏览器进程随之退出；MCP 客户端正常断连（stdin EOF）或被强停（`SIGKILL`）后同样自动回收隔离 Chromium 及全部衍生子进程，不留孤儿进程。
 
 ## How to get to it (user POV)
 
-在 T3 Code 或兼容 stdio MCP 的客户端中配置 `node dist/cli.js mcp`，并按需指定 `ASIDE_HOME` 与 `ASIDE_CHROMIUM_EXECUTABLE`。无需预先打开 Chrome，即可通过 `aside_open` 在独立无头页面中浏览与操作，并在结束后调用 `aside_release` 或 `aside_finish` 释放资源。
+在 Codex CLI、T3 Code 或兼容 stdio MCP 的客户端中配置 `node dist/cli.js mcp`，并按需指定 `ASIDE_HOME` 与 `ASIDE_CHROMIUM_EXECUTABLE`。无需预先打开 Chrome，即可通过 `aside_begin({ mode: 'isolated' })` 显式启动独立无头浏览器任务并按任务句柄管理页面。
 
 ## Driving it with verify.mjs
 
-运行 `node .agents/skills/verify-aside/verify.mjs`（或在指定测试浏览器时传入 `ASIDE_CHROMIUM_EXECUTABLE`）。脚本在 `127.0.0.1` 随机空闲端口启动合成页面服务，使用 `/tmp` 下的独立 `ASIDE_HOME` 拉起 MCP 子进程，通过 stdio JSON-RPC 逐项验证响应结构、DOM 变更与子进程回收。
+运行 `node .agents/skills/verify-aside/verify.mjs`（或在指定测试浏览器时传入 `ASIDE_CHROMIUM_EXECUTABLE`）。脚本在 `127.0.0.1` 随机空闲端口启动合成页面服务，使用 `/tmp` 下的独立 `ASIDE_HOME` 拉起 MCP 子进程，通过 stdio JSON-RPC 逐项验证工具清单、旧协议拒绝、隔离任务闭环、重定向/SPA、引用防护与进程回收。
 
 ## Gotchas
 
-- `browser_snapshot` 返回的 `revision` 仅对单次写入有效，执行 `browser_type` 或 `browser_click` 后必须重新获取快照再进行下一次写操作。
-- 若环境未安装默认 Playwright 浏览器，应通过 `ASIDE_CHROMIUM_EXECUTABLE` 传入测试 Chromium 可执行文件路径。
+- `browser_snapshot` 返回的 `revision` 仅对单次写入有效，执行写入或导航后必须重新获取快照再执行下一次操作。
+- 若环境未安装默认 Playwright 浏览器，应通过 `ASIDE_CHROMIUM_EXECUTABLE` 传入 Chrome for Testing 或兼容 Chromium 可执行文件路径。
