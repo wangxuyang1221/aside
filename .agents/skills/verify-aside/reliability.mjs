@@ -6,17 +6,24 @@ export const grantFixture = `<!doctype html><title>Access check</title>
   <form action="/confirm" method="POST">
     <input type="password" autocomplete="current-password" id="secret" aria-label="Test field">
     <input type="password" id="other" aria-label="Other field">
+    <input type="text" id="entry" class="code" aria-label="Entry code">
+    <input type="text" id="extra" class="code" aria-label="Second code">
+    <input aria-label="Public note" value="ordinary draft">
+    <button type="button" id="toggle">Toggle second code</button>
     <output id="count">0 changes</output>
   </form>
   <button id="route" onclick="history.pushState(null, '', '#next'); this.textContent='Next section'">Continue</button>
   <input id="first" oninput="alert('Pause')"><input id="second">
   <script>
     let n = 0;
+    const extra = document.querySelector("#extra");
+    document.querySelector("#toggle").onclick = () =>
+      extra.isConnected ? extra.remove() : document.querySelector("#entry").after(extra);
     const token = new URLSearchParams(location.search).get("token");
     if (token) fetch("/confirm", { method: "POST", body: token });
     document.addEventListener("input", e => {
       document.querySelector("#count").textContent = ++n + " changes";
-      if (e.target.id === "secret") fetch("/confirm", { method: "POST", body: e.target.value });
+      if (e.target.id === "secret" || e.target.id === "entry") fetch("/confirm", { method: "POST", body: e.target.value });
     });
   </script>`;
 
@@ -278,6 +285,36 @@ export async function runReliability(h) {
     alias: "test", kind: "field", profile: "isolated", origins: [origin], selector: "#secret",
     type: "password", action: origin + "/confirm", expires: Date.now() + 60_000, value: sentinel,
   };
+  const textRoot = makeAsideHome(scratch, "text-root");
+  await run("isolated-grant-duplicate", async ({ open, call, client }) => {
+    const { tab } = await open("/grant");
+    const before = fixture.confirmations();
+    const snap = () => call("snapshot", { tab, values: true });
+    const toggle = view => call("pointer", { op: nextOp(), view,
+      at: { by: "selector", value: "#toggle" }, gesture: { kind: "click" } });
+    const fill = view => ({ op: nextOp(), view, fields: [
+      { target: { by: "selector", value: "#entry" }, value: { kind: "grant", alias: grant.alias } },
+    ] });
+    const ambiguous = await snap();
+    assert.ok(!ambiguous.nodes.some(node => node.grantMatch));
+    await client.callToolError("fill", fill(ambiguous.view), ["DENIED", "GRANT_REQUIRED"]);
+    const untouched = await snap();
+    assert.ok(hasText(untouched, "0 changes"));
+    await toggle(untouched.view);
+    const unique = await snap();
+    assert.ok(unique.nodes.some(node => node.name === "Entry code" && node.grantMatch));
+    await call("fill", fill(unique.view));
+    await waitUntil(() => fixture.confirmations() === before + 1, 3000, 25, "The text grant never reached its field");
+    const filled = await snap();
+    assert.ok(!client.leaked, "The unique text field disclosed a synthetic value");
+    await toggle(filled.view);
+    const after = await call("snapshot", { tab, values: true, save: { op: nextOp(), path: "fields.json" } });
+    assert.ok(["Entry code", "Second code"].every(name => after.nodes.some(node => node.name === name)));
+    assert.ok(after.nodes.some(node => node.name === "Public note" && node.value === "ordinary draft"));
+    const saved = readFileSync(join(textRoot, after.file), "utf8");
+    assert.deepEqual({ stream: client.leaked, file: saved.includes(sentinel) }, { stream: false, file: false });
+  }, { root: textRoot, policy: { grants: [{ ...grant, selector: ".code", type: "text" }] }, markers: [sentinel] });
+
   const grants = [grant, { ...grant, alias: "expired", expires: 1 },
     { ...grant, alias: "elsewhere", origins: [fixture.crossSiteBaseUrl] },
     { ...grant, alias: "wrong-action", action: origin + "/unexpected" }];

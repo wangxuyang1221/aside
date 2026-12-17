@@ -36,6 +36,8 @@ export function origins(frame: Frame) {
 }
 export function fieldInfo(element: Element, selectors: string[]) {
   const el = element as HTMLInputElement
+  // Redaction applies to every match. Only grant delivery requires a unique target.
+  const matches = selectors.filter((s) => el.matches(s))
   return {
     type: el.type,
     connected: el.isConnected,
@@ -45,7 +47,8 @@ export function fieldInfo(element: Element, selectors: string[]) {
       'input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete^=cc-]',
     ),
     value: el.value,
-    selectors: selectors.filter((s) => el.matches(s) && el.ownerDocument.querySelectorAll(s).length === 1),
+    matches,
+    uniqueSelectors: matches.filter((s) => el.ownerDocument.querySelectorAll(s).length === 1),
   }
 }
 type Field = ReturnType<typeof fieldInfo>
@@ -55,7 +58,7 @@ export function permitted(rule: Rules, frame: Frame, field: Field) {
     rule.uses > 0 &&
     JSON.stringify(rule.origins) === JSON.stringify(origins(frame)) &&
     field.connected &&
-    field.selectors.includes(rule.selector) &&
+    field.uniqueSelectors.includes(rule.selector) &&
     field.type === rule.type &&
     field.action === rule.action
   )
@@ -467,7 +470,7 @@ export class Observations {
                     if (
                       !info.sensitive &&
                       !row.grantMatch &&
-                      !info.selectors.some((s) => this.grantedFields.has(s))
+                      !info.matches.some((s) => this.grantedFields.has(s))
                     ) {
                       r.value = info.value
                       if (a.values && typeof info.value === 'string') row.value = clean(info.value, 512)
