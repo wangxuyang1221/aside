@@ -1,10 +1,11 @@
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -16,8 +17,8 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 const home = process.env.ASIDE_HOME || join(homedir(), '.aside')
-const socketPath = join(home, 'bridge.sock')
-const keyPath = join(home, 'pair')
+const endpoint = (profile: string) => join(home, profile.slice(0, 20) + '.sock')
+const keyPath = join(home, 'pair-v2')
 const hostName = 'dev.aside.bridge'
 const maxMessage = 16 * 1024 * 1024
 
@@ -31,7 +32,7 @@ function checkHome() {
   const stat = lstatSync(home)
   if (!isAbsolute(home) || !stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o077)
     throw new Error('Aside requires a private, user-owned state directory (0700).')
-  if (Buffer.byteLength(socketPath) > 100) throw new Error('Choose a shorter ASIDE_HOME.')
+  if (Buffer.byteLength(endpoint('0'.repeat(20))) > 100) throw new Error('Choose a shorter ASIDE_HOME.')
 }
 
 export function setup(userData?: string) {
@@ -72,16 +73,64 @@ export function setup(userData?: string) {
     ) + '\n',
     { mode: 0o600 },
   )
+  const code = String(randomInt(100000, 1000000))
+  put('pairing', { install: identity().install, code, expires: Date.now() + 900000 })
+  return code
 }
 
 type Wire = Record<string, unknown>
 export type Event = { event: 'cdp' | 'lost'; page: string; body: Record<string, any> }
-function sign() {
+function put(name: string, data: unknown) {
+  const tmp = join(home, randomUUID())
+  writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx' })
+  renameSync(tmp, join(home, name))
+}
+
+function get(name: string) {
+  const path = join(home, name)
+  if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8'))
+}
+function identity() {
   checkHome()
   const key = readFileSync(keyPath)
   if (key.length !== 32) throw new Error('Invalid pairing data.')
-  return (...values: string[]) => createHmac('sha256', key).update(JSON.stringify(values)).digest('hex')
+  const mac = (...values: string[]) =>
+    createHmac('sha256', key).update(JSON.stringify(values)).digest('hex')
+  return { mac, install: mac('installation').slice(0, 24) }
 }
+
+export function registry() {
+  if (!existsSync(keyPath)) return { install: '', profiles: [] as string[], preferred: undefined }
+  const { install } = identity()
+  const prefix = 'profile-' + install + '-'
+  const profiles = readdirSync(home)
+    .filter((f) => f.startsWith(prefix))
+    .map((f) => f.slice(prefix.length))
+    .filter(valid)
+  const saved = get('default')
+  return {
+    install,
+    profiles,
+    preferred: saved?.install === install ? (saved?.profile as string) : undefined,
+  }
+}
+function valid(id: string) {
+  return typeof id === 'string' && /^[0-9a-f]{32}$/.test(id)
+}
+export function setDefault(profile: string) {
+  const { install, profiles } = registry()
+  if (!profiles.includes(profile)) throw new Error('Unknown profile. Check aside_status.')
+  put('default', { install, profile })
+}
+
+export function revoke() {
+  checkHome()
+  // Atomic key replacement invalidates every grant, including offline profiles.
+  const temp = keyPath + '.' + randomUUID()
+  writeFileSync(temp, randomBytes(32), { mode: 0o600, flag: 'wx' })
+  renameSync(temp, keyPath)
+}
+
 function listen(socket: Socket, receive: (data: Record<string, any>) => void) {
   socket.on('error', () => socket.destroy())
   createInterface({ input: socket })
@@ -108,8 +157,8 @@ function writeNative(message: Wire) {
     header.writeUInt32LE(Buffer.byteLength(data))
     process.stdout.write(Buffer.concat([header, Buffer.from(data)]))
   }
-  if (json.length > maxMessage || process.stdout.writableLength > maxMessage) process.exit(1)
-  if (Buffer.byteLength(json) < 900000) return frame(json)
+  if (Buffer.byteLength(json) > maxMessage || process.stdout.writableLength > maxMessage) process.exit(1)
+  if (Buffer.byteLength(json) < 512000) return frame(json)
   const chunkId = randomUUID()
   for (let i = 0; i < json.length; i += 64000)
     frame(JSON.stringify({ chunkId, i, part: json.slice(i, i + 64000), last: i + 64000 >= json.length }))
@@ -117,9 +166,23 @@ function writeNative(message: Wire) {
 
 export function host(origin: string) {
   if (origin !== extensionOrigin()) throw new Error('Invalid extension origin.')
-  const mac = sign()
-  const peers = new Map<string, (data: Wire) => void>()
+  const { install, mac } = identity()
+  const peers = new Map<string, { send: (data: Wire) => void; socket: Socket }>()
+  let profile = ''
+  let approved = false
+  let bound = false
+  function current() {
+    if (identity().install !== install) {
+      writeNative({ control: 'revoked' })
+      process.exit()
+    }
+  }
+  function invitation() {
+    const info = get('pairing')
+    return info?.install === install && info.expires > Date.now() ? info.code : undefined
+  }
   const server = createServer((socket) => {
+    current()
     const sid = randomUUID(),
       challenge = randomUUID()
     const timer = setTimeout(() => socket.destroy(), 4000)
@@ -128,15 +191,86 @@ export function host(origin: string) {
       if (peers.delete(sid)) writeNative({ op: 'drop', sid })
     })
     const send = listen(socket, (m) => {
+      current()
       if (!peers.has(sid)) {
-        if (typeof m.nonce !== 'string' || m.proof !== mac(challenge, m.nonce)) return socket.destroy()
+        if (typeof m.nonce !== 'string' || m.proof !== mac('peer', profile, challenge, m.nonce))
+          return socket.destroy()
         clearTimeout(timer)
-        peers.set(sid, send)
-        send({ sid, welcome: mac(m.nonce, sid) })
+        peers.set(sid, { send, socket })
+        send({ sid, welcome: mac('host', profile, m.nonce, sid) })
       } else writeNative({ ...m, sid })
     })
     send({ challenge })
   })
+  server.on('listening', () => {
+    chmodSync(endpoint(profile), 0o600)
+    put('profile-' + install + '-' + profile, { profile })
+    bound = true
+    writeNative({ control: 'ready', install, grant: mac('grant', profile) })
+  })
+  // Probe a stale socket once. A live endpoint always wins.
+  let retried = false
+  server.on('error', (e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EADDRINUSE' || retried) process.exit(1)
+    retried = true
+    const path = endpoint(profile)
+    const probe = connect(path, () => process.exit(1))
+    probe.on('error', (error) => {
+      if ((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED' || !lstatSync(path).isSocket())
+        process.exit(1)
+      unlinkSync(path)
+      server.listen(path)
+    })
+  })
+  let chunk: { id: string; data: string } | undefined
+  function receive(packet: Record<string, any>) {
+    current()
+    if (packet.chunkId) {
+      chunk ??= { id: packet.chunkId, data: '' }
+      if (
+        chunk.id !== packet.chunkId ||
+        chunk.data.length !== packet.i ||
+        typeof packet.part !== 'string' ||
+        chunk.data.length + packet.part.length > maxMessage
+      )
+        process.exit(1)
+      chunk.data += packet.part
+      if (!packet.last) return
+      packet = JSON.parse(chunk.data)
+      chunk = undefined
+    }
+    if (packet.control === 'hello' && !profile && packet.version === 2 && valid(packet.profile)) {
+      profile = packet.profile
+      approved = packet.grant === mac('grant', profile)
+      if (!approved) return writeNative({ control: 'invite', code: invitation() })
+    } else if (profile && !approved && packet.control === 'pair') {
+      if (!packet.code || packet.code !== invitation())
+        return writeNative({ control: 'invite', code: invitation() })
+      unlinkSync(join(home, 'pairing'))
+      approved = true
+    } else if (bound && packet.control === 'revoke') {
+      revoke()
+      return current()
+    } else if (bound && packet.control === 'default') {
+      return setDefault(profile)
+    } else if (bound && packet.control === 'pause') {
+      // Drop per-client frozen cursors and handles as well as extension leases.
+      for (const peer of peers.values()) peer.socket.destroy()
+      return
+    } else {
+      if (bound) peers.get(packet.sid)?.send(packet)
+      return
+    }
+    server.listen(endpoint(profile))
+  }
+  let code = invitation()
+  setInterval(() => {
+    current()
+    if (!approved && profile && code !== invitation()) {
+      code = invitation()
+      writeNative({ control: 'invite', code })
+    }
+  }, 1000).unref()
   let buffer = Buffer.alloc(0)
   process.stdin.on('data', (part: Buffer) => {
     buffer = Buffer.concat([buffer, part])
@@ -146,29 +280,14 @@ export function host(origin: string) {
       if (buffer.length < size + 4) break
       const packet = JSON.parse(buffer.subarray(4, size + 4).toString())
       buffer = buffer.subarray(size + 4)
-      peers.get(packet.sid)?.(packet)
+      receive(packet)
     }
   })
   process.stdin.on('end', () => {
-    server.close()
+    if (bound) server.close()
     process.exit()
   })
   process.stdout.on('error', () => process.exit(1))
-  // Never replace a live profile's socket.
-  let retried = false
-  server.on('error', (e: NodeJS.ErrnoException) => {
-    if (e.code !== 'EADDRINUSE' || retried) process.exit(1)
-    retried = true
-    const probe = connect(socketPath, () => process.exit(1))
-    probe.on('error', (error) => {
-      if ((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED' || !lstatSync(socketPath).isSocket())
-        process.exit(1)
-      unlinkSync(socketPath)
-      server.listen(socketPath)
-    })
-  })
-  server.on('listening', () => chmodSync(socketPath, 0o600))
-  server.listen(socketPath)
 }
 
 export type Bridge = {
@@ -176,10 +295,14 @@ export type Bridge = {
   forward(page: string, body: object): void
   close(): void
 }
-export async function connectBridge(onEvent: (m: Event) => void, onDisconnect: () => void): Promise<Bridge> {
-  const mac = sign(),
-    nonce = randomUUID()
-  const socket = connect(socketPath)
+export async function connectBridge(
+  profile: string,
+  onEvent: (m: Event) => void,
+  onDisconnect: () => void,
+): Promise<Bridge> {
+  const { mac, install } = identity()
+  const nonce = randomUUID()
+  const socket = connect(endpoint(profile))
   const pending = new Map<string, (data: Wire) => void>()
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => socket.destroy(), 4000)
@@ -192,20 +315,22 @@ export async function connectBridge(onEvent: (m: Event) => void, onDisconnect: (
     })
     const send = listen(socket, (m) => {
       if (!ready) {
-        if (m.challenge) return send({ nonce, proof: mac(m.challenge, nonce) })
-        if (m.welcome !== mac(nonce, m.sid)) return socket.destroy()
+        if (m.challenge) return send({ nonce, proof: mac('peer', profile, m.challenge, nonce) })
+        if (m.welcome !== mac('host', profile, nonce, m.sid)) return socket.destroy()
         ready = true
         clearTimeout(timer)
         resolve({
           request<T>(op: string, args: Wire) {
+            if (identity().install !== install) throw new Error('PAIRING_REVOKED')
             if (socket.destroyed) return Promise.reject(new Error('PROFILE_OFFLINE'))
             return new Promise<T>((ok, fail) => {
               const id = randomUUID()
-              const expiry = setTimeout(() => socket.destroy(), 12000)
+              const expiry = setTimeout(() => socket.destroy(), 25000)
               pending.set(id, (response) => {
                 clearTimeout(expiry)
                 pending.delete(id)
-                if (response.error) fail(new Error(String(response.error)))
+                if (response.error)
+                  fail(Object.assign(new Error(String(response.error)), { retained: response.retained }))
                 else ok(response.value as T)
               })
               send({ id, op, args })

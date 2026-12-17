@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.9.0",
@@ -11,14 +11,16 @@
     "aside": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc && node --check extension/worker.js && node scripts/build-extension.mjs",
-    "check": "tsc --noEmit && node --check extension/worker.js",
-    "test": "pnpm build && node .agents/skills/verify-aside/verify.mjs"
+    "build": "pnpm check:extension && tsc && node scripts/build-extension.mjs",
+    "check": "tsc --noEmit && pnpm check:extension",
+    "test": "pnpm build && node .agents/skills/verify-aside/verify.mjs",
+    "check:extension": "for f in extension/*.js; do node --check \"$f\" || exit 1; done"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.25.2",
     "@playwright/mcp": "0.0.87",
-    "playwright-core": "1.66.0-alpha-2026-12-10"
+    "playwright-core": "1.66.0-alpha-2026-12-10",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "22.19.11",
