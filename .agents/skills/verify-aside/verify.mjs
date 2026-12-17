@@ -1546,7 +1546,7 @@ function setupProfile(userDataDir, asideHome, cli = cliPath) {
   return { pairingCode, hostManifest };
 }
 
-async function launchProfile(tracker, fixture, { userDataDir, asideHome, headed, extension = extensionDir }) {
+async function launchProfile(tracker, fixture, { userDataDir, asideHome, headed, viewport, extension = extensionDir }) {
   const pw = resolvePlaywright();
   const chromeArgs = [
     "--use-mock-keychain",
@@ -1562,6 +1562,7 @@ async function launchProfile(tracker, fixture, { userDataDir, asideHome, headed,
   const previous = new Set(listDescendantProcesses(process.pid).map(p => p.pid));
   const context = await pw.chromium.launchPersistentContext(userDataDir, {
     executablePath: chromiumExecutable,
+    viewport,
     headless: false,
     ignoreDefaultArgs: ["--disable-extensions"],
     args: chromeArgs,
@@ -2517,12 +2518,13 @@ async function main() {
   const attached = args.has("--attached") || watch || selectedCase?.startsWith("attached-");
   const all = args.has("--all");
   const parity = args.has("--parity") || selectedCase?.startsWith("parity-");
+  const screenshots = args.has("--screenshots") || selectedCase === "screenshots-attached";
   const headed = args.has("--headed") || watch;
-  const runDefault = all || (!attached && !rollout && !benchmark && !parity);
+  const runDefault = all || (!attached && !rollout && !benchmark && !parity && !screenshots);
   const runAttached = all || attached;
 
   if (doctor) {
-    process.exit(runDoctor({ attached: attached || rollout || benchmark || parity, all }) ? 0 : 1);
+    process.exit(runDoctor({ attached: attached || rollout || benchmark || parity || screenshots, all }) ? 0 : 1);
   }
 
   if (!existsSync(cliPath)) {
@@ -2571,6 +2573,13 @@ async function main() {
         setupProfile, launchProfile, pairViaPopup, openTrackedTab, readPageState, getTabInfo,
         getGroupInfo, nextOp, verify, waitUntil, extractRef, headed,
       })) && ok;
+    }
+    if (screenshots) {
+      const { runScreenshots } = await import("./screenshots.mjs");
+      ok = (await runCase("screenshots-attached", () => runScreenshots({
+        fixture, tracker, scratch: makeTempRoot(tracker), McpClient,
+        setupProfile, launchProfile, pairViaPopup, waitUntil, sleep,
+      }))) && ok;
     }
     if (runDefault) {
       ok = (await runDefaultSuite(tracker, fixture)) && ok;

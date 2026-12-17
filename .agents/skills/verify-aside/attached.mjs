@@ -80,7 +80,7 @@ export async function installProbe(sw) {
   });
 }
 
-function foregroundApp(pid, activate) {
+export function foregroundApp(pid, activate) {
   const script = `ObjC.import("AppKit");
     const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid});
     ${activate ? "app.activateWithOptions(2);" : ""}
