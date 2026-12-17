@@ -1,0 +1,18 @@
+[extend]
+useDefault = true
+
+# Some provider tokens have a strong prefix but do not meet the default entropy threshold.
+[[rules]]
+id = "api-key-prefix"
+description = "API token with a known provider prefix"
+regex = '''\b(?:sk-|gh[pousr]_|github_pat_|glpat-|gsk_|xox[baprs]-|sk_live_|rk_live_)[a-zA-Z0-9_-]{16,}'''
+
+[[rules]]
+id = "credential-literal"
+description = "Literal API credential"
+regex = '''(?i)(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password)["']?\s*[:=]\s*["']?([a-z0-9+/=_-]{12,})(?:[\s"',;}\x60]|$)'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "Documentation placeholders"
+regexes = ['''(?i)^(?:your[-_](?:api[-_]?key|token|password|client[-_]secret)(?:[-_]here)?|replace[-_]with[-_]your[-_]api[-_]key)$''']

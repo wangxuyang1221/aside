@@ -1,0 +1,40 @@
+# Local project notes and experiments
+/docs/
+/spikes/
+
+# Dependencies and build output
+node_modules/
+.pnpm-store/
+dist/
+*.tsbuildinfo
+
+# Tests and Playwright artifacts
+coverage/
+test-results/
+playwright-report/
+blob-report/
+.playwright-mcp/
+
+# Local configuration and extension packaging
+.env
+.env.*
+!.env.example
+.npmrc
+.netrc
+.pypirc
+.git-credentials
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.keychain-db
+*.crx
+
+# Logs and macOS metadata
+*.log
+.DS_Store
