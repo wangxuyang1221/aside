@@ -48,19 +48,22 @@ export function parseSuite(suite, output, exitCode) {
   const categories = [
     ["candidate", /Missing control candidate/],
     ["timeout", /timed? ?out/i],
+    ["state-permissions", /private user-owned|private state|state permissions|parent ACL|untrusted parent|replace the state directory/i],
+    ["filesystem", /\b(?:NTFS|ReFS|EACCES|EPERM|ENAMETOOLONG|ENOSPC)\b/i],
     ["registration", /registration|uninstall|setup failed/i],
     ["observer", /observer|observation/i],
     ["discovery", /discovery|catalog/i],
     ["pairing", /pairing|native host/i],
     ["target-closed", /TARGET_CLOSED/],
   ];
+  const category = text => categories.find(([, regex]) => regex.test(text))?.[0];
   for (const line of lines) {
     const success = line.match(doctor ? /^ok (stdio): v4 discovery pid=\d+$/ : /^ok ([\w-]+) \((\d+)ms\)/);
     if (success && suite.cases.includes(success[1])) cases.push(success[1]);
     const failure = line.match(/^FAIL ([\w-]+)/);
     if (failure) {
       failures.push(suite.cases.includes(failure[1]) ? failure[1] : "harness");
-      errors.push(categories.find(([, regex]) => regex.test(line))?.[0] || "assertion");
+      errors.push(category(line.slice(failure[0].length)) || "assertion");
     }
   }
   const port = output.match(/^fixture pid=\d+ loopback port=(\d+)$/m)?.[1];
@@ -71,6 +74,10 @@ export function parseSuite(suite, output, exitCode) {
     /^ok isolated-race-replay .*schedules=100 observed_clicks=100/.test(line));
   const complete = cases.length === suite.cases.length && suite.cases.every(name => cases.includes(name));
   const passed = exitCode === 0 && clean && complete && portsReleased && race && !failures.length;
+  if (!passed && !errors.length) {
+    errors.push(category(lines.filter(line => !line.startsWith("ok ")).join("\n")) ||
+      (!complete ? "incomplete" : !clean || !portsReleased ? "cleanup" : !race ? "schedules" : "exit"));
+  }
   return { mode: suite.mode, exitCode, cases, failures, errors, portsReleased, lingering: clean ? 0 : null,
     failedSeed: Number(output.match(/ASIDE_RACE_SEED=(\d{1,3})\b/)?.[1]) || null,
     schedules: suite.mode === "all" && race ? 100 : null, result: passed ? "pass" : "fail" };

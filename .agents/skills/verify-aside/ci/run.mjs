@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { release } from "node:os";
 import { join, resolve } from "node:path";
 import { matrix, parseSuite, suitesFor } from "./matrix.mjs";
@@ -36,60 +36,114 @@ async function fingerprint(paths) {
   return hash.digest("hex");
 }
 
-function emptyRegistry() {
-  if (windows) execFileSync("pwsh", ["-NoProfile", "-File", join(skill, "ci/registration.ps1")]);
+function emptyRegistry(phase, result) {
+  if (!windows) return;
+  try {
+    execFileSync("pwsh", ["-NoProfile", "-File", join(skill, "ci/registration.ps1")], { stdio: "pipe" });
+  } catch (error) {
+    summary.phase = phase;
+    if (result) {
+      result.result = "fail";
+      result.errors.push("registration");
+    }
+    throw error;
+  }
 }
 
-let cwd = process.cwd();
-assert.equal(env.GITHUB_ACTIONS, "true");
-assert.equal(env.ASIDE_RUNNER_TYPE, "github-hosted");
-assert.equal(env.ASIDE_RACE_SEED, undefined);
-if (windows) {
-  assert.equal(env.ASIDE_DISPOSABLE_WINDOWS, "1");
-  emptyRegistry();
-  const zip = resolve("dist/aside-windows-x64.zip");
-  summary.artifact = await sha256(zip);
-  assert.equal(readFileSync(zip + ".sha256", "utf8").split(/\s+/)[0], summary.artifact);
-  cwd = join(mkdtempSync(join(runner, "aside-ci-")), "Aside 测试");
-  mkdirSync(cwd);
-  execFileSync("tar.exe", ["-xf", zip, "-C", cwd]);
-  assert.ok(!existsSync(join(cwd, ".agents")));
-  cpSync(skill, join(cwd, skill), { recursive: true });
-  summary.phase = "package";
-  save();
-  execFileSync(process.execPath, [join(skill, "ci/package.mjs")], { cwd, stdio: "inherit" });
-} else {
-  summary.artifact = await fingerprint(["dist", "extension"]);
+function windowsWorkspace() {
+  // RUNNER_TEMP may be on ReFS. Check the actual user folder before creating any test data.
+  execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", `
+    $ErrorActionPreference = "Stop"
+    $local = [Environment]::GetFolderPath("LocalApplicationData")
+    if (!$local -or $local -ne $env:LOCALAPPDATA) { exit 1 }
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($local))
+    if ($drive.DriveType -ne "Fixed" -or $drive.DriveFormat -ne "NTFS") { exit 1 }
+    for ($dir = [IO.DirectoryInfo]::new($local); $dir; $dir = $dir.Parent) {
+      if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
+    }
+  `], { stdio: "pipe" });
+  return mkdtempSync(join(env.LOCALAPPDATA, "aside-ci-"));
 }
-console.log("Test artifact SHA-256", summary.artifact);
-for (const suite of suites) {
-  summary.phase = suite.mode;
-  save();
-  // Keep macOS socket paths short and never attribute another run's files to this suite.
-  const temp = mkdtempSync(windows ? join(runner, "aside-run-") : "/tmp/a-");
-  emptyRegistry();
-  const started = Date.now();
-  const child = spawnSync(process.execPath, [join(skill, "verify.mjs"), ...suite.args], {
-    cwd, encoding: "utf8", timeout: 25 * 60_000, maxBuffer: 8 * 1024 * 1024,
-    env: { ...env, TEMP: temp, TMP: temp, TMPDIR: temp, ASIDE_VERIFY_TEMP: temp, NODE_PATH: "",
-      ASIDE_REFERENCE_MCP: resolve("node_modules/@playwright/mcp/cli.js") },
-  });
-  const result = parseSuite(suite, child.stdout + "\n" + child.stderr, child.status);
-  const port = child.stdout?.match(/^fixture pid=\d+ loopback port=(\d+)$/m)?.[1];
-  console.log("Verifier PID", child.pid, "fixture port", port || "none");
-  result.elapsedMs = Date.now() - started;
-  result.privateState = readdirSync(temp).length;
-  if (!result.privateState) rmdirSync(temp);
-  summary.suites.push(result);
-  save();
-  emptyRegistry();
-  result.registration = 0;
-  if (result.privateState || child.error) result.result = "fail";
-  save();
-  console.log(suite.mode, result.result, result.elapsedMs, "ms", result.failures, result.errors);
-  if (result.result !== "pass") process.exitCode = 1;
-  if (!result.portsReleased || result.lingering !== 0 || result.privateState) break;
+
+function tempEnv(temp) {
+  return { ...env, TEMP: temp, TMP: temp, TMPDIR: temp, ASIDE_VERIFY_TEMP: temp };
 }
-summary.phase = "complete";
+
+let work;
+try {
+  let cwd = process.cwd();
+  assert.equal(env.GITHUB_ACTIONS, "true");
+  assert.equal(env.ASIDE_RUNNER_TYPE, "github-hosted");
+  assert.equal(env.ASIDE_RACE_SEED, undefined);
+  if (windows) {
+    assert.equal(env.ASIDE_DISPOSABLE_WINDOWS, "1");
+    emptyRegistry("registration-preflight");
+    summary.phase = "artifact";
+    const zip = resolve("dist/aside-windows-x64.zip");
+    summary.artifact = await sha256(zip);
+    assert.equal(readFileSync(zip + ".sha256", "utf8").split(/\s+/)[0], summary.artifact);
+    summary.phase = "local-ntfs";
+    work = windowsWorkspace();
+    const options = { env: tempEnv(work), stdio: "pipe" };
+    summary.phase = "extract";
+    cwd = join(work, "Aside 测试");
+    mkdirSync(cwd);
+    execFileSync("tar.exe", ["-xf", zip, "-C", cwd], options);
+    assert.ok(!existsSync(join(cwd, ".agents")));
+    cpSync(skill, join(cwd, skill), { recursive: true });
+    summary.phase = "package";
+    save();
+    execFileSync(process.execPath, [join(skill, "ci/package.mjs")], { ...options, cwd });
+  } else {
+    summary.artifact = await fingerprint(["dist", "extension"]);
+  }
+  console.log("Test artifact SHA-256", summary.artifact);
+  for (const suite of suites) {
+    emptyRegistry(suite.mode + "-registration-before");
+    summary.phase = suite.mode;
+    save();
+    // Keep macOS socket paths short and never attribute another run's files to this suite.
+    const temp = mkdtempSync(windows ? join(work, "s-") : "/tmp/a-");
+    const started = Date.now();
+    const child = spawnSync(process.execPath, [join(skill, "verify.mjs"), ...suite.args], {
+      cwd, encoding: "utf8", timeout: 25 * 60_000, maxBuffer: 8 * 1024 * 1024,
+      env: { ...tempEnv(temp), NODE_PATH: "",
+        ASIDE_REFERENCE_MCP: resolve("node_modules/@playwright/mcp/cli.js") },
+    });
+    const result = parseSuite(suite, child.stdout + "\n" + child.stderr, child.status);
+    const port = child.stdout?.match(/^fixture pid=\d+ loopback port=(\d+)$/m)?.[1];
+    console.log("Verifier PID", child.pid, "fixture port", port || "none");
+    result.elapsedMs = Date.now() - started;
+    result.privateState = readdirSync(temp).length;
+    if (result.privateState) result.errors.push("private-state");
+    if (child.error) result.errors.push(child.error.code === "ETIMEDOUT" ? "timeout" :
+      child.error.code === "ENOBUFS" ? "output-limit" : "spawn");
+    if (result.privateState || child.error) result.result = "fail";
+    summary.suites.push(result);
+    save();
+    emptyRegistry(suite.mode + "-registration-after", result);
+    result.registration = 0;
+    if (!result.privateState) rmdirSync(temp);
+    save();
+    console.log(suite.mode, result.result, result.elapsedMs, "ms", result.failures, result.errors);
+    if (result.result !== "pass") process.exitCode = 1;
+    if (!result.portsReleased || result.lingering !== 0 || result.privateState) break;
+  }
+  summary.phase = "complete";
+} catch {
+  // Child diagnostics can contain profile paths, invitations and raw MCP replies.
+  console.error("Verification failed during", summary.phase);
+  process.exitCode = 1;
+} finally {
+  if (work) {
+    try {
+      rmSync(work, { recursive: true, force: true, maxRetries: 4 });
+    } catch {
+      console.error("Verification workspace cleanup failed");
+      summary.cleanup = "fail";
+      process.exitCode = 1;
+    }
+  }
+}
 if (!process.exitCode && summary.suites.length === suites.length) summary.result = "pass";
 save();

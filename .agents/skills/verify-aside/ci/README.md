@@ -9,6 +9,7 @@
 ## Workflows
 
 - [Verify Aside](../../../../.github/workflows/verify.yml) 在 PR 和 main 使用独立托管机。Windows 先检查 ZIP、两件 x64 二进制、接口版本、非法启动、图像合成与三种格式，再从新目录实跑。仅在 main 手动触发时保留原样候选 ZIP，Mac 同次拉取历史并增加 `--rollout`、`--benchmark`。按实际运行的摘要核对制品。
+- Windows 验证先确认当前账户的 `LOCALAPPDATA` 位于本地固定 NTFS 卷且路径不经过重解析点。候选包与各套测试的临时目录在此分开创建，记录残留和登记检查结果后清理本次工作目录。摘要仍写入 `RUNNER_TEMP/aside-proof.json`。若在 `local-ntfs` 阶段失败，检查账户目录和卷格式。
 - [Weekly compatibility](../../../../.github/workflows/compatibility.yml) 对 Node 下限和当前 LTS 分别运行最新 CfT Stable、Beta。锁文件、工具目录或原生代码变更时也运行。首次异常需登记实际版本、负责人和复测日期。影响当前支持范围的异常计入发布阻断项。
 - 回归摘要只记录版本、摘要、受审用例名、失败类别、计时和资源状态。原始回包、页面内容、配对码和用户目录禁止上传。失败后从摘要定位模式并用 `--case=<name>` 复现。首败须保留，修复后另开完整批次。
 

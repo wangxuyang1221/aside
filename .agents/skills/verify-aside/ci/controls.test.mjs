@@ -77,6 +77,22 @@ test("only known case names and numeric cleanup facts survive the log filter", (
   }
 });
 
+test("Windows startup and state failures retain only a diagnostic category", () => {
+  const suite = matrix.suites.find(s => s.mode === "all");
+  for (const [message, category] of [
+    ["FAIL attached-complete-discovery (1ms): Windows setup failed: Aside requires NTFS", "filesystem"],
+    ["FAIL setup: Windows setup failed: Aside requires a private user-owned NTFS directory", "state-permissions"],
+    ["FAIL setup: Host registration changed", "registration"],
+    ["Error: Windows observer failed", "observer"],
+    ["", "incomplete"],
+  ]) {
+    const result = parseSuite(suite, message + " synthetic-secret", 1);
+    assert.equal(result.result, "fail");
+    assert.deepEqual(result.errors, [category]);
+    assert.doesNotMatch(JSON.stringify(result), /synthetic-secret/);
+  }
+});
+
 for (const tier of ["preview", "supported"]) {
   test("accept a complete " + tier + " evidence set", () => {
     const { candidate, reports, lab } = example(tier);
