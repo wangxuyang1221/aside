@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { locked, windowsTar } from "./browser.mjs";
 import { copyVerifier, extractCandidate, failureDetail, skill } from "./candidate.mjs";
-import { labRequirements, matrix, parseSuite, suitesFor, validate } from "./matrix.mjs";
+import { caseDiagnostic, labRequirements, matrix, parseSuite, suitesFor, validate } from "./matrix.mjs";
 import { checkRelease } from "./release.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -180,6 +180,57 @@ test("only known case names and numeric cleanup facts survive the log filter", (
     const bad = parseSuite(suite, invalid, 0);
     assert.equal(bad.result, "fail");
     assert.doesNotMatch(JSON.stringify(bad), /synthetic-secret/);
+  }
+});
+
+test("only verifier frames survive multiline assertions and Windows async stacks", () => {
+  const root = new URL("file:///D:/Aside 测试/.agents/skills/verify-aside/");
+  const message = "synthetic-secret\r\n    at fake (" + root.href + "parity.mjs:11:2)";
+  const stack = ["AssertionError: " + message, "    at verifyPixels (" + root.href + "journeys.mjs:44:5)",
+    "    at async desktop (" + root.href + "journeys.mjs:129:3)",
+    "    at async D:\\Aside 测试\\.agents\\skills\\verify-aside\\verify.mjs:1096:6",
+    "    at async " + root.href + "secret.mjs:33:4", "    at async file:///D:/other/parity.mjs:88:2",
+    "    at listOnTimeout (node:internal/timers:588:17)"].join("\r\n");
+  assert.deepEqual(caseDiagnostic({ code: "ERR_ASSERTION", message, stack }, root), {
+    kind: "assertion", frames: ["journeys.mjs:44", "journeys.mjs:129", "verify.mjs:1096"],
+  });
+});
+
+test("timeout sources and compact product faults remain distinct", () => {
+  const suite = matrix.suites.find(s => s.mode === "parity");
+  const error = { kind: "mcp-timeout", method: "tools/call", tool: "snapshot", timeoutMs: 30000,
+    stack: "Error\n    at async runParity (" + new URL("../parity.mjs", import.meta.url).href + ":1056:9)" };
+  const log = "DIAG " + JSON.stringify(caseDiagnostic(error)) + "\r\nFAIL parity-attached (34567ms): timed out synthetic-secret";
+  const report = parseSuite(suite, log, 1);
+  assert.deepEqual(report.errors, ["timeout"]);
+  assert.deepEqual(report.diagnostics, [{ case: "parity-attached", elapsedMs: 34567, kind: "mcp-timeout",
+    method: "tools/call", tool: "snapshot", timeoutMs: 30000, frames: ["parity.mjs:1056"] }]);
+  assert.deepEqual(caseDiagnostic({ ...error, method: "initialize", stack: "" }),
+    { kind: "mcp-timeout", method: "initialize", timeoutMs: 30000, frames: [] });
+  assert.deepEqual(caseDiagnostic({ ...error, kind: "condition-timeout", stack: "" }),
+    { kind: "condition-timeout", timeoutMs: 30000, frames: [] });
+  assert.equal(caseDiagnostic({ name: "TimeoutError", message: "secret" }).kind, "playwright-timeout");
+  const reply = '{"code":"WAIT_TIMEOUT","stage":"secret","effect":"none"}';
+  assert.deepEqual(caseDiagnostic({ message: "Expected snapshot to succeed, got error: " + reply }),
+    { kind: "product-error", code: "WAIT_TIMEOUT", frames: [] });
+  assert.deepEqual(caseDiagnostic({ code: "ERR_ASSERTION", message: "Screenshot failed: " + reply }),
+    { kind: "assertion", code: "WAIT_TIMEOUT", frames: [] });
+});
+
+test("malformed and untrusted diagnostics cannot leak data or suppress failures", () => {
+  const suite = matrix.suites.find(s => s.mode === "journeys");
+  const injected = { kind: "mcp-timeout", method: "tools/call", tool: "browser_secret", timeoutMs: 99999999,
+    code: "PRIVATE_SECRET", frames: ["secret/parity.mjs:1", "verify.mjs:0", "journeys.mjs:999999", ["parity.mjs:4"]],
+    case: "secret", args: "secret", message: "secret" };
+  const log = "DIAG " + JSON.stringify(injected) + "\nFAIL journey-h5 (1ms): secret";
+  assert.deepEqual(parseSuite(suite, log, 1).diagnostics, [{ case: "journey-h5", elapsedMs: 1,
+    kind: "mcp-timeout", method: "tools/call", frames: [] }]);
+  for (const invalid of [log.replace("journey-h5", "secret"), log.replace("1ms", "999999999ms"),
+    log.replace("DIAG ", "DIAG {"), log.replace("DIAG ", "DIAG " + "x".repeat(513))]) {
+    const report = parseSuite(suite, invalid, 0);
+    assert.equal(report.result, "fail");
+    assert.deepEqual(report.diagnostics, []);
+    assert.doesNotMatch(JSON.stringify(report), /secret/i);
   }
 });
 

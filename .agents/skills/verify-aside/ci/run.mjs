@@ -131,6 +131,7 @@ try {
     if (!result.privateState) rmdirSync(temp);
     save();
     console.log(suite.mode, result.result, result.elapsedMs, "ms", result.failures, result.errors);
+    for (const detail of result.diagnostics) console.log("Case failure", JSON.stringify(detail));
     if (result.result !== "pass") process.exitCode = 1;
     if (!result.portsReleased || result.lingering !== 0 || result.privateState) break;
   }

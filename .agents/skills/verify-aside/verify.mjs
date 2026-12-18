@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import { caseDiagnostic } from "./ci/matrix.mjs";
 import { catalog, checkResponse, verifyResponseChecks, verifyStdio, rejectLegacy } from "./contract.mjs";
 import { grantFixture, runReliability, sentinel } from "./reliability.mjs";
 import { parityPage } from "./parity.mjs";
@@ -41,6 +42,7 @@ function sleep(ms) {
 
 async function waitUntil(check, timeoutMs, intervalMs, message) {
   const deadline = Date.now() + timeoutMs;
+  const timeout = new VerificationFailure();
   let lastError;
   while (Date.now() < deadline) {
     try {
@@ -52,7 +54,7 @@ async function waitUntil(check, timeoutMs, intervalMs, message) {
     await sleep(intervalMs);
   }
   const suffix = lastError instanceof Error ? ` (${lastError.message})` : "";
-  throw new VerificationFailure(`${message}${suffix}`);
+  throw Object.assign(timeout, { message: `${message}${suffix}`, kind: "condition-timeout", timeoutMs });
 }
 
 function isExecutable(filePath) {
@@ -738,11 +740,14 @@ class McpClient {
     verify(!this.closed, `Cannot send ${method}: MCP process already exited (${this.exitInfo || "unknown"}). ${this.stderrSummary()}`);
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+    // Capture the caller before the timer loses the async request chain.
+    const timeout = new VerificationFailure();
     return new Promise((resolvePromise, reject) => {
       const label = method === "tools/call" && typeof params?.name === "string" ? `${method}(${params.name})` : method;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new VerificationFailure(`MCP request ${label} timed out after ${timeoutMs}ms. ${this.stderrSummary()}`));
+        reject(Object.assign(timeout, { kind: "mcp-timeout", method, tool: params?.name, timeoutMs,
+          message: `MCP request ${label} timed out after ${timeoutMs}ms. ${this.stderrSummary()}` }));
       }, timeoutMs);
       this.pending.set(id, { resolve: resolvePromise, reject, timer });
       this.child.stdin.write(payload);
@@ -1095,7 +1100,7 @@ async function runCase(name, fn) {
   } catch (error) {
     const elapsed = Date.now() - startedAt;
     const detail = String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
-    console.error(`FAIL ${name} (${elapsed}ms): ${detail}`);
+    console.error(`DIAG ${JSON.stringify(caseDiagnostic(error))}\nFAIL ${name} (${elapsed}ms): ${detail}`);
     return false;
   }
 }

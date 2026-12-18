@@ -13,7 +13,13 @@
 - 候选 ZIP 通过环境变量把绝对路径传给 PowerShell 7 的 `ZipFile.ExtractToDirectory`，目标目录固定含中文和空格。`extract-mkdir`、`extract-zip`、`extract-agents-guard` 分别对应建目录、解包、拒绝包内自带的 `.agents`。`extract-copy-skill` 逐文件复制验证技能，核对目录、文件内容和两个入口，拒绝链接及多余目录。
 - 从解包目录用绝对路径启动包检查和验证套件。`package-*` 标明子进程启动或最后开始的包内检查。`failure` 仅记录白名单内的异常类型、错误码或数字退出码。`package-launch` 没有任何检查标记时，仅从标准错误识别完整的 `MODULE_NOT_FOUND` 或 `ERR_MODULE_NOT_FOUND` 错误码行。
 - [Weekly compatibility](../../../../.github/workflows/compatibility.yml) 对 Node 下限和当前 LTS 分别运行最新 CfT Stable、Beta。锁文件、工具目录或原生代码变更时也运行。首次异常需登记实际版本、负责人和复测日期。影响当前支持范围的异常计入发布阻断项。
-- 回归摘要只记录版本、摘要、受审用例名、失败类别、计时和资源状态。原始回包、页面内容、配对码和用户目录禁止上传。失败后从摘要定位模式并用 `--case=<name>` 复现。首败须保留，修复后另开完整批次。
+- 回归摘要只记录版本、摘要、受审用例名、脱敏故障信息、计时和资源状态。原始回包、页面内容、配对码和用户目录禁止上传。失败后从摘要定位模式并用 `--case=<name>` 复现。首败须保留，修复后另开完整批次。
+
+## Failure diagnostics
+
+控制台的 `Case failure` 与摘要的 `suites[].diagnostics` 使用同一份过滤结果。按 `case` 和 `elapsedMs` 核对失败场景和耗时，再在同一提交中按 `frames` 从内到外查看验证器文件与行号。MCP 请求和轮询在开始时捕获调用栈，便于从通用助手追到具体场景。
+
+`kind` 区分 `mcp-timeout`、`condition-timeout`、`playwright-timeout`、`assertion`、`product-error` 和 `other`。MCP 超时可附带方法、已知工具名和超时毫秒数，轮询超时可附带超时毫秒数。若断言包含产品错误，`code` 只保留已知错误码。无可识别调用帧或诊断缺失时，沿用原有失败判定。不要上传本地验证原始日志。
 
 ## Release review
 
