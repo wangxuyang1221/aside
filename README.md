@@ -124,6 +124,6 @@ macOS 安装器将 `NativeMessagingHosts/dev.aside.bridge.json` 写入 Chrome �
 
 ## Development
 
-Windows 源码构建还需要 Visual Studio 2022 的 MSVC 14.44 x64 工具和 Windows SDK 10.0.26100.0。`pnpm build` 下载并核验固定版本的 Node 头文件和导入库，生成启动器及 Node-API 模块。之后执行 `pnpm package:windows` 在 `dist/` 生成 ZIP 与 SHA-256 摘要。使用一次性 Windows 测试账户执行附着测试，避免碰触日用登记。`setup --user-data-dir` 仅用于 macOS。双平台持续验证、每周兼容性检查和按候选包核对桌面证据见[验收说明](.agents/skills/verify-aside/ci/README.md)。
+Windows 源码构建需要 Visual Studio 2022 或更新版本的 C++ x64 生成工具和 Windows SDK。构建脚本选择装有该组件的最新版本，使用默认工具集并输出 MSVC 和 SDK 版本。`pnpm build` 下载并核验固定版本的 Node 头文件和导入库，生成启动器及 Node-API 模块。之后执行 `pnpm package:windows` 在 `dist/` 生成 ZIP 与 SHA-256 摘要。使用一次性 Windows 测试账户执行附着测试，避免碰触日用登记。`setup --user-data-dir` 仅用于 macOS。双平台持续验证、每周兼容性检查和按候选包核对桌面证据见[验收说明](.agents/skills/verify-aside/ci/README.md)。
 
 运行 `pnpm check`、`pnpm test`。浏览器对照、前台与后台操作、停止、配对迁移、长播放和场景验收见 [Verify Aside](.agents/skills/verify-aside/SKILL.md)。运行时由锁版 Playwright Core 驱动，官方 Playwright MCP 用作开发对照。[上游来源与派生改动](extension-src/README.md) · [Git hooks](.githooks/README.md)
