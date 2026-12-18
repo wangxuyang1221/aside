@@ -5,7 +5,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { release } from "node:os";
 import { join, resolve } from "node:path";
 import { matrix, parseSuite, suitesFor } from "./matrix.mjs";
-import { sha256, windowsTar } from "./browser.mjs";
+import { sha256 } from "./browser.mjs";
+import { extractCandidate, failureDetail } from "./candidate.mjs";
 
 const windows = process.platform === "win32";
 const env = process.env;
@@ -85,13 +86,16 @@ try {
     summary.phase = "local-ntfs";
     work = windowsWorkspace();
     const options = { env: tempEnv(work), stdio: "pipe" };
-    summary.phase = "extract";
+    summary.phase = "extract-mkdir";
     cwd = join(work, "Aside 测试");
     mkdirSync(cwd);
-    execFileSync(windowsTar(), ["-xf", zip, "-C", cwd], options);
+    summary.phase = "extract-zip";
+    extractCandidate(zip, cwd, options.env);
+    summary.phase = "extract-agents-guard";
     assert.ok(!existsSync(join(cwd, ".agents")));
+    summary.phase = "extract-copy-skill";
     cpSync(skill, join(cwd, skill), { recursive: true });
-    summary.phase = "package";
+    summary.phase = "package-launch";
     save();
     execFileSync(process.execPath, [join(skill, "ci/package.mjs")], { ...options, cwd });
   } else {
@@ -130,9 +134,10 @@ try {
     if (!result.portsReleased || result.lingering !== 0 || result.privateState) break;
   }
   summary.phase = "complete";
-} catch {
+} catch (error) {
   // Child diagnostics can contain profile paths, invitations and raw MCP replies.
-  console.error("Verification failed during", summary.phase);
+  Object.assign(summary, failureDetail(summary.phase, error));
+  console.error("Verification failed during", summary.phase, summary.failure ?? "");
   process.exitCode = 1;
 } finally {
   if (work) {

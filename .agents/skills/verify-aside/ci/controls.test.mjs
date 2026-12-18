@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { locked, windowsTar } from "./browser.mjs";
+import { extractCandidate, failureDetail } from "./candidate.mjs";
 import { labRequirements, matrix, parseSuite, suitesFor, validate } from "./matrix.mjs";
 import { checkRelease } from "./release.mjs";
 
@@ -50,11 +55,57 @@ function example(tier) {
   return { candidate, reports, lab: { ...source, tier, stable: locked.version, blockers: [], records } };
 }
 
-test("Windows ZIP extraction selects System32 tar independently of PATH", () => {
+test("Windows browser extraction selects System32 tar independently of PATH", () => {
   assert.equal(windowsTar("D:\\系统 目录"), "D:\\系统 目录\\System32\\tar.exe");
   for (const root of ["", "Windows", "C:Windows", "\\Windows", "/usr/bin"]) {
     assert.throws(() => windowsTar(root), /SystemRoot/);
   }
+});
+
+test("candidate extraction rejects relative paths before starting PowerShell", () => {
+  assert.throws(() => extractCandidate("archive.zip", resolve("out")), { code: "ERR_ASSERTION" });
+  assert.throws(() => extractCandidate(resolve("archive.zip"), "out"), { code: "ERR_ASSERTION" });
+});
+
+test("candidate extraction preserves literal Unicode paths and refuses overwrites", t => {
+  const root = mkdtempSync(join(tmpdir(), "aside-zip-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, "源 [文件]");
+  const zip = join(root, "包 $变量.zip");
+  const dest = join(root, "Aside 测试 '1'");
+  mkdirSync(source);
+  mkdirSync(dest);
+  writeFileSync(join(source, "文件.txt"), "original");
+  try {
+    execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command",
+      "[System.IO.Compression.ZipFile]::CreateFromDirectory($env:SOURCE_DIR, $env:ZIP_FILE)"],
+    { env: { ...process.env, SOURCE_DIR: source, ZIP_FILE: zip }, stdio: "pipe" });
+  } catch (error) {
+    if (process.platform !== "win32" && error.code === "ENOENT") return t.skip("PowerShell unavailable");
+    throw new Error("Could not create ZIP fixture");
+  }
+  try {
+    extractCandidate(zip, dest, process.env);
+  } catch (error) {
+    assert.fail("ZIP fixture extraction failed: " + failureDetail("extract-zip", error).failure);
+  }
+  const file = join(dest, "文件.txt");
+  assert.equal(readFileSync(file, "utf8"), "original");
+  writeFileSync(file, "keep");
+  assert.throws(() => extractCandidate(zip, dest, process.env), error =>
+    failureDetail("extract-zip", error).failure === "IOException");
+  assert.equal(readFileSync(file, "utf8"), "keep");
+});
+
+test("preparation failures expose only exact phase markers and safe codes", () => {
+  const error = { code: "secret", status: 1, stderr: "secret", message: "secret",
+    stdout: Buffer.from("package-inventory\r\npackage-addon\r\npackage-host secret\r\nInvalidDataException\r\nsecret") };
+  assert.deepEqual(failureDetail("package-launch", error), { phase: "package-addon", failure: 1 });
+  assert.deepEqual(failureDetail("extract-zip", error), { phase: "extract-zip", failure: "InvalidDataException" });
+  assert.deepEqual(failureDetail("extract-copy-skill", { ...error, code: "EPERM" }),
+    { phase: "extract-copy-skill", failure: "EPERM" });
+  assert.deepEqual(failureDetail("package-launch", { stdout: "package-sharp secret", code: "secret" }),
+    { phase: "package-launch", failure: undefined });
 });
 
 test("the reviewed ledger binds all 55 promises to known cases", () => {
