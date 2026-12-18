@@ -23,7 +23,9 @@ try {
   for (const name of readdirSync(join(stage, 'node_modules'))) {
     if (name.startsWith('.')) rmSync(join(stage, 'node_modules', name), { recursive: true, force: true })
   }
-  execFileSync('tar.exe', ['-acf', zip, 'dist', 'extension', 'README.md', 'package.json', 'node_modules'], { cwd: stage })
+  // Git Bash can put a tar without ZIP or Windows drive support first on PATH.
+  const tar = join(process.env.SystemRoot, 'System32', 'tar.exe')
+  execFileSync(tar, ['-acf', zip, 'dist', 'extension', 'README.md', 'package.json', 'node_modules'], { cwd: stage })
   const checksum = createHash('sha256').update(readFileSync(zip)).digest('hex')
   writeFileSync(zip + '.sha256', checksum + '  ' + basename(zip) + '\n')
   console.log(checksum, basename(zip))

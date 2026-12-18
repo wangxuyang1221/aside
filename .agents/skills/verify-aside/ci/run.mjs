@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { release } from "node:os";
 import { join, resolve } from "node:path";
 import { matrix, parseSuite, suitesFor } from "./matrix.mjs";
-import { sha256 } from "./browser.mjs";
+import { sha256, windowsTar } from "./browser.mjs";
 
 const windows = process.platform === "win32";
 const env = process.env;
@@ -88,7 +88,7 @@ try {
     summary.phase = "extract";
     cwd = join(work, "Aside 测试");
     mkdirSync(cwd);
-    execFileSync("tar.exe", ["-xf", zip, "-C", cwd], options);
+    execFileSync(windowsTar(), ["-xf", zip, "-C", cwd], options);
     assert.ok(!existsSync(join(cwd, ".agents")));
     cpSync(skill, join(cwd, skill), { recursive: true });
     summary.phase = "package";

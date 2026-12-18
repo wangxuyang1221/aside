@@ -21,7 +21,8 @@ async function download(name, local, hash) {
 }
 await download('node-' + version + '-headers.tar.gz', 'headers.tgz', 'f9cde9ace585c3979f1b4ee247914f35fae6e7b7eabc6a40961f89ad39e78964')
 await download('win-x64/node.lib', 'node.lib', '65e45757c026c93a170743a811ef1b921ae12d6d9dd62d258bbbca0626687626')
-execFileSync('tar.exe', ['-xzf', 'headers.tgz', '--strip-components', '1'], { cwd: sdk })
+const tar = join(process.env.SystemRoot, 'System32', 'tar.exe')
+execFileSync(tar, ['-xzf', 'headers.tgz', '--strip-components', '1'], { cwd: sdk })
 const vswhere = join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio/Installer/vswhere.exe')
 process.env.VS_ROOT = execFileSync(vswhere, [
   '-latest', '-version', '[17.0,)', '-products', '*', '-utf8',

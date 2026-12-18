@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { locked } from "./browser.mjs";
+import { locked, windowsTar } from "./browser.mjs";
 import { labRequirements, matrix, parseSuite, suitesFor, validate } from "./matrix.mjs";
 import { checkRelease } from "./release.mjs";
 
@@ -49,6 +49,13 @@ function example(tier) {
   });
   return { candidate, reports, lab: { ...source, tier, stable: locked.version, blockers: [], records } };
 }
+
+test("Windows ZIP extraction selects System32 tar independently of PATH", () => {
+  assert.equal(windowsTar("D:\\系统 目录"), "D:\\系统 目录\\System32\\tar.exe");
+  for (const root of ["", "Windows", "C:Windows", "\\Windows", "/usr/bin"]) {
+    assert.throws(() => windowsTar(root), /SystemRoot/);
+  }
+});
 
 test("the reviewed ledger binds all 55 promises to known cases", () => {
   validate(matrix);

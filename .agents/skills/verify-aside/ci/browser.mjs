@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, createReadStream, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const locked = {
@@ -16,6 +16,12 @@ export async function sha256(file) {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest("hex");
+}
+
+export function windowsTar(systemRoot = process.env.SystemRoot) {
+  // Git Bash can put GNU tar first on PATH. It treats drive letters as remote hosts.
+  assert.match(systemRoot, /^[A-Za-z]:[\\/]/, "Expected an absolute Windows SystemRoot");
+  return win32.join(systemRoot, "System32", "tar.exe");
 }
 
 async function install(channel) {
@@ -35,7 +41,7 @@ async function install(channel) {
     version + "/" + platform + "/chrome-" + platform + ".zip");
   const digest = await sha256(zip);
   if (channel === "locked") assert.equal(digest, locked[windows ? "windows" : "macos"]);
-  if (windows) execFileSync("tar.exe", ["-xf", zip, "-C", dir]);
+  if (windows) execFileSync(windowsTar(), ["-xf", zip, "-C", dir]);
   else execFileSync("ditto", ["-x", "-k", zip, dir]);
   const executable = join(dir, "chrome-" + platform, windows ? "chrome.exe" :
     "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing");
