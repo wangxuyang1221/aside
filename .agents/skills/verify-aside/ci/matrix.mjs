@@ -58,7 +58,7 @@ UPGRADE_REQUIRED USER_EDITED USER_STOPPED VIEW_CHANGED WAIT_TIMEOUT WINDOW_MINIM
 const frame = /^(?:verify|parity|journeys|journey-fixtures|attached|contract|reliability|native-wire|rollout|windows-rollout|windows|screenshots)\.mjs:[1-9]\d{0,4}$/;
 
 // Apply the same projection before logging and after reading untrusted child output.
-function diagnostic(data) {
+function diagnostic(data, allowDrag) {
   const { kind, method, tool, timeoutMs, code, frames } = data ?? {};
   const result = { kind: ["mcp-timeout", "condition-timeout", "playwright-timeout", "assertion"].includes(kind)
     ? kind : "other" };
@@ -74,6 +74,16 @@ function diagnostic(data) {
   }
   if (Array.isArray(frames))
     result.frames = frames.filter(value => typeof value === "string" && frame.test(value)).slice(0, 10);
+  const { phase, confirmed, cdp } = data?.drag ?? {};
+  if (allowDrag && typeof confirmed === "boolean" && [
+    "idle", "started", "delivered", "untrusted", "wrong-source", "wrong-target",
+    "wrong-payload", "unexpected-start", "unexpected-drop", "unavailable",
+  ].includes(phase)) {
+    result.drag = { phase, confirmed };
+    const names = ["Input.setInterceptDrags", "Input.dragIntercepted", "Input.dispatchDragEvent"];
+    if (Array.isArray(cdp) && cdp.length <= names.length && cdp.every(name => names.includes(name)))
+      result.drag.cdp = cdp;
+  }
   return result;
 }
 
@@ -92,7 +102,8 @@ export function caseDiagnostic(error, root = new URL("../", import.meta.url)) {
   const code = /^(?:Expected \w+ to succeed, got error: |\w+ failed: )?\{"code":"([A-Z_]+)","stage":/.exec(message)?.[1];
   const kind = error?.code === "ERR_ASSERTION" ? "assertion" :
     error?.name === "TimeoutError" ? "playwright-timeout" : error?.kind;
-  return diagnostic({ kind, code, frames: [...frames], method: error?.method, tool: error?.tool, timeoutMs: error?.timeoutMs });
+  return diagnostic({ kind, code, frames: [...frames], method: error?.method, tool: error?.tool,
+    timeoutMs: error?.timeoutMs, drag: error?.drag }, true);
 }
 
 export function parseSuite(suite, output, exitCode) {
@@ -124,7 +135,8 @@ export function parseSuite(suite, output, exitCode) {
       const elapsed = /^FAIL [\w-]+ \((\d{1,7})ms\):/.exec(line)?.[1];
       if (elapsed && suite.cases.includes(failure[1]) && previous?.startsWith("DIAG ") && previous.length <= 512) {
         try {
-          diagnostics.push({ case: failure[1], elapsedMs: Number(elapsed), ...diagnostic(JSON.parse(previous.slice(5))) });
+          diagnostics.push({ case: failure[1], elapsedMs: Number(elapsed),
+            ...diagnostic(JSON.parse(previous.slice(5)), failure[1] === "parity-attached") });
         } catch {
           // A malformed diagnostic must never suppress a failure.
         }

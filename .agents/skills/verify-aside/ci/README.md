@@ -21,6 +21,8 @@
 
 `kind` 区分 `mcp-timeout`、`condition-timeout`、`playwright-timeout`、`assertion`、`product-error` 和 `other`。MCP 超时可附带方法、已知工具名和超时毫秒数，轮询超时可附带超时毫秒数。若断言包含产品错误，`code` 只保留已知错误码。无可识别调用帧或诊断缺失时，沿用原有失败判定。不要上传本地验证原始日志。
 
+`parity-attached` 的 P21 失败时，`drag.phase` 记录页面观察结果。技能将未见事件、可信起拖、可信投递和观察不可用分别记为 `idle`、`started`、`delivered`、`unavailable`，其余值表示事件顺序、可信度、端点或载荷异常。`confirmed` 表示 `pointer` 成功返回。可选的 `cdp` 仅列出目标标签上的拖动命令和拦截事件名，按首次出现顺序去重。命令出现不能证明页面收到投递，未确认时不得重试。
+
 ## Release review
 
 1. 仓库维护者应在分支保护中要求双平台锁版回归，给 `windows-release-review` 环境限定 main 和独立审批人。审批人需要核对观察原件、签名清单及阻断项，尤其关注跨账户、焦点、停止与错误派发。工作流只读，不配置仓库权限、不签名、不发布。

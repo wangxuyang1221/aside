@@ -8,6 +8,22 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { aliveWindows, compileObserver, recordTree, registration, requireDisposable, windows, within } from "./windows.mjs";
 import { verifyResponseChecks } from "./contract.mjs";
+import { parcelPhase } from "./parity.mjs";
+
+test("P21 requires one trusted pickup and one correctly addressed, trusted parcel drop", () => {
+  const start = { type: "dragstart", target: { id: "from" }, isTrusted: true };
+  const drop = { type: "drop", target: { id: "to" }, isTrusted: true,
+    dataTransfer: { getData: type => type === "text/plain" ? "parcel" : "" } };
+  const phase = (...events) => events.reduce(parcelPhase, "idle");
+  assert.equal(phase(start), "started");
+  assert.equal(phase(start, drop), "delivered");
+  for (const sequence of [
+    [drop], [drop, start, drop], [start, start, drop], [start, drop, drop], [start, drop, start, drop],
+    [{ ...start, isTrusted: false }, drop], [start, { ...drop, isTrusted: false }],
+    [{ ...start, target: drop.target }, drop], [start, { ...drop, target: start.target }],
+    [start, { ...drop, dataTransfer: { getData: () => "other" } }],
+  ]) assert.notEqual(phase(...sequence), "delivered");
+});
 
 test("the disposable-account declaration is explicit", () => {
   for (const value of [undefined, "", "true", "0", "1 "])

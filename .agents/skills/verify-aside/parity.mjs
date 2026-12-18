@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { within } from "./windows.mjs";
 import { installProbe } from "./attached.mjs";
 
@@ -35,6 +36,19 @@ function checkUpstream(tools) {
     checkShape(actual.get(name), schema, name);
 }
 
+// Run in the fixture's capture phase. Any extra start or delivery is terminal.
+export function parcelPhase(phase, event) {
+  if (!["idle", "started", "delivered"].includes(phase)) return phase;
+  if (!event.isTrusted) return "untrusted";
+  if (event.type === "dragstart") {
+    if (phase !== "idle") return "unexpected-start";
+    return event.target.id === "from" ? "started" : "wrong-source";
+  }
+  if (event.type !== "drop" || phase !== "started") return "unexpected-drop";
+  if (event.target.id !== "to") return "wrong-target";
+  return event.dataTransfer?.getData("text/plain") === "parcel" ? "delivered" : "wrong-payload";
+}
+
 export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch board</title>
 <style>h1{margin:0;height:50px} section{height:40px} button {width:130px;height:40px} body{min-height:1100px}</style>
 <h1>Dispatch board</h1>
@@ -64,6 +78,9 @@ export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch 
 <section id="batch" hidden></section>
 <script>
   window.events = [];
+  window.parcel = "idle";
+  const observeParcel = event => { window.parcel = (${parcelPhase})(window.parcel, event); };
+  for (const type of ["dragstart", "drop"]) window.addEventListener(type, observeParcel, true);
   window.modifiers = [];
   mark.onauxclick = e => { if (e.button === 1) events.push('middle') };
   mark.onmousedown = e => {
@@ -118,10 +135,56 @@ export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch 
   }
 </script>`;
 
+async function beforeDrag(evaluate) {
+  assert.deepEqual(await evaluate("() => [events, window.parcel]"),
+    [["mark", "mark", "twice:true", "menu", "hover"], "idle"]);
+}
+
+async function verifyDrag(evaluate, drag, daily) {
+  // Use the existing command probe and a passive listener on the same tab.
+  if (daily) await daily.sw.evaluate(id => {
+    const probe = globalThis.__asideProbe;
+    const offset = probe.events.length;
+    const intercepted = (source, method) => {
+      if (source.tabId === id && method === "Input.dragIntercepted")
+        probe.events.push({ method, tabId: id });
+    };
+    chrome.debugger.onEvent.addListener(intercepted);
+    probe.finishDrag = () => {
+      chrome.debugger.onEvent.removeListener(intercepted);
+      delete probe.finishDrag;
+      const names = probe.events.slice(offset).filter(e => e.tabId === id)
+        .map(e => e.method === "sendCommand" ? e.detail : e.method)
+        .filter(name => ["Input.setInterceptDrags", "Input.dragIntercepted", "Input.dispatchDragEvent"].includes(name));
+      return [...new Set(names)];
+    };
+  }, daily.target.tabId);
+  let confirmed = false;
+  try {
+    await drag();
+    confirmed = true;
+    assert.deepEqual(await evaluate("() => [window.parcel, events.at(-1) === 'drop:parcel']"), ["delivered", true]);
+    if (daily) assert.equal(await daily.target.page.evaluate(() => window.parcel), "delivered");
+  } catch (error) {
+    // An issued action can have an unknown outcome. Never retry or send another MCP write.
+    if (daily) {
+      const observe = promise => Promise.race([promise.catch(() => undefined), delay(500, undefined, { ref: false })]);
+      const [phase, cdp] = await Promise.all([
+        observe(daily.target.page.evaluate(() => window.parcel)),
+        observe(daily.sw.evaluate(() => globalThis.__asideProbe.finishDrag())),
+      ]);
+      error.drag = { phase: phase ?? "unavailable", confirmed, cdp };
+    }
+    throw error;
+  }
+  if (daily) await daily.sw.evaluate(() => globalThis.__asideProbe.finishDrag());
+}
+
 // Input dispatch can finish before the page has read the files. Compare the
 // entire new event sequence so an earlier delivery cannot satisfy a later one.
 async function trackFileEvents(evaluate) {
-  let offset = await evaluate("() => events.length");
+  let [offset, phase] = await evaluate("() => [events.length, window.parcel]");
+  assert.equal(phase, "delivered", "Unexpected drag event before file transfers");
   return async (...expected) => {
     const actual = await evaluate(`async () => { await window.fileReads; return events.slice(${offset}); }`);
     assert.deepEqual(actual, expected);
@@ -176,12 +239,11 @@ async function exerciseUpstreamPage(d, extractRef) {
   await call("browser_click", { element: "Record", target: mark, button: "left", doubleClick: true, modifiers: ["Shift"] });
   await call("browser_click", { target: "#mark", button: "right" });
   await call("browser_hover", { target: ref("button", "Pickup"), element: "Pickup" });
-  assert.deepEqual(await evaluate("() => events"), ["mark", "mark", "twice:true", "menu", "hover"]);
-  await call("browser_drag", {
+  await beforeDrag(evaluate);
+  await verifyDrag(evaluate, () => call("browser_drag", {
     startElement: "Pickup", startTarget: ref("button", "Pickup"),
     endElement: "Delivery", endTarget: ref("button", "Delivery"),
-  });
-  assert.equal(await evaluate("() => events.at(-1)"), "drop:parcel");
+  }));
   const fields = [
     ["textbox", "Note", "mail"],
     ["checkbox", "Send", "true"],
@@ -513,7 +575,8 @@ async function guards(s, p) {
   assert.ok(s.client.rootRequests > 0, "Ignored the advertised root");
 }
 
-async function actions(s, p, observer) {
+async function actions(s, p, daily) {
+  const observer = daily?.target.page;
   const { snapshot, write, pointer, evaluate } = p;
   const read = file => readFileSync(join(s.root, file), "utf8");
   const save = path => ({ op: s.op(), path });
@@ -534,10 +597,10 @@ async function actions(s, p, observer) {
   await pointer(selector("#mark"), { kind: "click", button: "right" });
   const buttons = await snapshot();
   await pointer(ref(buttons, "button", "Pickup"), { kind: "hover" }, buttons);
-  assert.deepEqual(await evaluate("() => events"), ["mark", "mark", "twice:true", "menu", "hover"]);
+  await beforeDrag(evaluate);
   const drag = await snapshot();
-  await pointer(ref(drag, "button", "Pickup"), { kind: "drag", to: ref(drag, "button", "Delivery") }, drag);
-  assert.equal(await evaluate("() => events.at(-1)"), "drop:parcel");
+  const from = ref(drag, "button", "Pickup"), to = ref(drag, "button", "Delivery");
+  await verifyDrag(evaluate, () => pointer(from, { kind: "drag", to }, drag), daily);
   await pointer(selector("#mark"), { kind: "click", button: "middle", modifiers: ["Alt", "Control", "Meta"] });
   assert.deepEqual(await evaluate("() => [events.at(-1),modifiers.at(-1)]"), ["middle", [true, true, true, false]]);
   await pointer(selector("#mark"), { kind: "click", modifiers: ["ControlOrMeta"] });
@@ -1061,7 +1124,7 @@ export async function runParity(h, mode) {
       assert.equal(await page.evaluate("() => token"), await daily.target.page.evaluate(() => window.token));
     }
     await guards(s, page);
-    await actions(s, page, daily?.target.page);
+    await actions(s, page, daily);
     await prompts(s, page);
     await diagnostics(s, page);
     const artifacts = await mediaAndFiles(s, page, daily?.target.page);

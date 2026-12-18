@@ -1099,7 +1099,9 @@ async function runCase(name, fn) {
     return true;
   } catch (error) {
     const elapsed = Date.now() - startedAt;
-    const detail = String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
+    const detail = name === "parity-attached" && error?.drag ?
+      (error.kind === "mcp-timeout" ? "P21 drag timed out" : "P21 drag failed") :
+      String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
     console.error(`DIAG ${JSON.stringify(caseDiagnostic(error))}\nFAIL ${name} (${elapsed}ms): ${detail}`);
     return false;
   }

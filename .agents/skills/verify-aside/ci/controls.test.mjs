@@ -217,6 +217,27 @@ test("timeout sources and compact product faults remain distinct", () => {
     { kind: "assertion", code: "WAIT_TIMEOUT", frames: [] });
 });
 
+test("P21 evidence is bounded, attached-only and never turns an unconfirmed delivery into success", () => {
+  const suite = matrix.suites.find(s => s.mode === "parity");
+  const report = (data, arm = "attached") => parseSuite(suite,
+    "DIAG " + JSON.stringify(data) + "\nFAIL parity-" + arm + " (5000ms): P21 drag failed", 1);
+  const cdp = ["Input.setInterceptDrags", "Input.dragIntercepted", "Input.dispatchDragEvent"];
+  for (const phase of ["idle", "started", "delivered", "unavailable"]) {
+    const drag = { phase, confirmed: false, cdp };
+    const data = caseDiagnostic({ drag: { ...drag, args: "secret" },
+      message: 'Expected pointer to succeed, got error: {"code":"WAIT_TIMEOUT","stage":"secret","effect":"unknown"}' });
+    assert.deepEqual(data, { kind: "product-error", code: "WAIT_TIMEOUT", frames: [], drag });
+    assert.deepEqual(report(data).diagnostics[0].drag, drag);
+    assert.equal(report(data).result, "fail");
+    assert.equal(report(data, "isolated").diagnostics[0].drag, undefined);
+  }
+  for (const invalid of [{ phase: "secret" }, { confirmed: "secret" }, { cdp: ["secret"] },
+    { cdp: [cdp, "secret"] }, { cdp: [...cdp, "secret"] }, { args: "secret" }]) {
+    const data = { drag: { phase: "started", confirmed: false, ...invalid } };
+    assert.doesNotMatch(JSON.stringify([caseDiagnostic(data), report(data)]), /secret/);
+  }
+});
+
 test("malformed and untrusted diagnostics cannot leak data or suppress failures", () => {
   const suite = matrix.suites.find(s => s.mode === "journeys");
   const injected = { kind: "mcp-timeout", method: "tools/call", tool: "browser_secret", timeoutMs: 99999999,
