@@ -37,6 +37,7 @@ export type Prompt = {
   multiple?: boolean
 }
 export type Control = { kind: 'grant'; alias: string } | { kind: 'navigate'; url: string } | { kind: 'reset' }
+export type Drag = (from: Locator, to: Locator, validate: () => Promise<void>, signal: AbortSignal) => Promise<void>
 type Part = { signature: string; expires: number; result: Reply }
 type NodeInfo = Awaited<ReturnType<Observations['basic']>>
 function formatValue(value: unknown, format?: Input<'evaluate'>['format']) {
@@ -108,6 +109,7 @@ export class Engine {
     private control: (request: Control) => Promise<string>,
     document?: string,
     confidential = false,
+    private drag?: Drag,
   ) {
     page.setDefaultTimeout(5000)
     page.setDefaultNavigationTimeout(12000)
@@ -272,6 +274,7 @@ export class Engine {
         const to = await this.obs.resolve(gesture.to)
         await validate()
         action.issue()
+        if (this.drag) return this.drag(locator, to, validate, signal)
         await locator.dragTo(to)
         return
       }
