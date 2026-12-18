@@ -2,11 +2,12 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Package on Windows x64.')
 const stage = mkdtempSync(join(tmpdir(), 'aside-package-'))
-const zip = resolve('dist/aside-windows-x64.zip')
+const archive = 'aside-windows-x64.zip'
+const zip = resolve('dist', archive)
 try {
   // Only package current modules. Incremental tsc leaves removed modules behind.
   const modules = readdirSync('src', { recursive: true })
@@ -25,10 +26,12 @@ try {
   }
   // Git Bash can put a tar without ZIP or Windows drive support first on PATH.
   const tar = join(process.env.SystemRoot, 'System32', 'tar.exe')
-  execFileSync(tar, ['-acf', zip, 'dist', 'extension', 'README.md', 'package.json', 'node_modules'], { cwd: stage })
+  // Keep Unicode checkout paths out of tar's code-page-dependent arguments.
+  execFileSync(tar, ['-acf', archive, 'dist', 'extension', 'README.md', 'package.json', 'node_modules'], { cwd: stage })
+  cpSync(join(stage, archive), zip)
   const checksum = createHash('sha256').update(readFileSync(zip)).digest('hex')
-  writeFileSync(zip + '.sha256', checksum + '  ' + basename(zip) + '\n')
-  console.log(checksum, basename(zip))
+  writeFileSync(zip + '.sha256', checksum + '  ' + archive + '\n')
+  console.log(checksum, archive)
 } finally {
   rmSync(stage, { recursive: true, force: true, maxRetries: 4 })
 }
