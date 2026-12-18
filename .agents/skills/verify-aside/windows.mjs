@@ -9,10 +9,11 @@ export const windows = process.platform === "win32";
 const births = new Map();
 let binary;
 
-export function compileObserver(dir) {
+export function compileObserver(dir, { restrictedControl = false } = {}) {
   const compiler = join(process.env.SystemRoot, "Microsoft.NET/Framework64/v4.0.30319/csc.exe");
   binary = join(dir, "Observer.exe");
   const result = spawnSync(compiler, ["/nologo", "/platform:x64", "/out:" + binary,
+    ...(restrictedControl ? ["/define:RESTRICTED_CONTROL"] : []),
     fileURLToPath(new URL("./Observer.cs", import.meta.url))], { windowsHide: true, encoding: "utf8", timeout: 30000 });
   assert.equal(result.status, 0, result.error?.message || result.stdout || result.stderr);
   assert.deepEqual(observe("alive"), []);

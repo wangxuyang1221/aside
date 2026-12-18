@@ -31,29 +31,38 @@ test("a recycled PID must belong to separate samples and the previous process mu
   assert.equal(history.get(42), second);
 });
 
-test("an inaccessible PID requires a verified later creation time", { skip: !windows }, async () => {
+test("an inaccessible PID requires a verified later creation time", { skip: !windows }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "aside-identity-"));
   try {
-    compileObserver(dir);
-    // Deny only this disposable child's process handle. Its stdin remains open
-    // until all probes finish, so even a 100 ns mismatch is deterministic.
+    compileObserver(dir, { restrictedControl: true });
+    // Keep one live process across both the readable and denied probes.
     writeFileSync(join(dir, "Restricted.cs"), `
 using System;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 class Restricted {
     [DllImport("advapi32", SetLastError = true)]
     static extern bool SetKernelObjectSecurity(IntPtr handle, int info, byte[] descriptor);
     [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool GetProcessTimes(IntPtr handle, out long created, out long end, out long kernel, out long user);
+    static string ReadCommand() {
+        var command = System.Threading.Tasks.Task.Factory.StartNew(() => Console.ReadLine());
+        if (!command.Wait(30000)) throw new TimeoutException();
+        return command.Result;
+    }
     static void Main() {
-        var birth = Process.GetCurrentProcess().StartTime.ToFileTimeUtc();
+        long birth, end, kernel, user;
+        if (!GetProcessTimes(GetCurrentProcess(), out birth, out end, out kernel, out user))
+            throw new System.ComponentModel.Win32Exception();
+        Console.WriteLine(birth);
+        if (ReadCommand() != "restrict") return;
         var sd = new RawSecurityDescriptor("D:(D;;0x00101001;;;WD)(A;;GA;;;OW)");
         var bytes = new byte[sd.BinaryLength];
         sd.GetBinaryForm(bytes, 0);
         if (!SetKernelObjectSecurity(GetCurrentProcess(), 4, bytes)) throw new System.ComponentModel.Win32Exception();
-        Console.WriteLine(birth);
-        System.Threading.Tasks.Task.Factory.StartNew(() => Console.ReadLine()).Wait(20000);
+        Console.WriteLine("restricted");
+        ReadCommand();
     }
 }`);
     const compiler = join(process.env.SystemRoot, "Microsoft.NET/Framework64/v4.0.30319/csc.exe");
@@ -63,15 +72,24 @@ class Restricted {
     const child = spawn(join(dir, "Restricted.exe"), [], { windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
     const done = once(child, "close");
     try {
-      const lines = createInterface({ input: child.stdout });
-      const { value: line } = await lines[Symbol.asyncIterator]().next();
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const { value: line } = await lines.next();
       assert.match(line, /^\d+$/);
       const birth = BigInt(line);
       const probe = time => aliveWindows([child.pid], new Map([[child.pid, String(time)]]));
-      assert.throws(() => probe(birth), /cannot confirm PID reuse/);
-      assert.throws(() => probe(birth + 1n), /cannot confirm PID reuse/);
+      assert.deepEqual(probe(birth), [child.pid]);
+      child.stdin.write("restrict\n");
+      assert.equal((await lines.next()).value, "restricted");
+      const denied = time => assert.throws(() => probe(time),
+        new RegExp(`cannot confirm PID reuse: ${child.pid}:${time} observed=${birth}\\b`));
+      denied(birth);
+      denied(birth + 1n);
+      const warning = t.mock.method(console, "warn");
       assert.deepEqual(probe(birth - 1n), []);
-      assert.throws(() => probe(birth), /cannot confirm PID reuse/);
+      assert.deepEqual(warning.mock.calls.map(call => call.arguments), [
+        [`Confirmed PID reuse after access denial: ${child.pid}:${birth - 1n} -> ${birth}`],
+      ]);
+      denied(birth);
     } finally {
       child.stdin.end();
       assert.equal((await done)[0], 0);

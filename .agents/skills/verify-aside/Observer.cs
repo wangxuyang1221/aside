@@ -30,6 +30,7 @@ static class Observer {
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
     [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32")] static extern int GetCurrentProcessId();
     [DllImport("advapi32", SetLastError = true)]
     static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32", SetLastError = true)]
@@ -104,7 +105,7 @@ static class Observer {
     [DllImport("ntdll")] static extern int NtQuerySystemInformation(int kind, byte[] data, int size, out int used);
 
     static long SnapshotBirth(int pid) {
-        int self = Process.GetCurrentProcess().Id;
+        int self = GetCurrentProcessId();
         int used;
         for (int size = 1 << 20; size <= 64 << 20; size *= 2) {
             var data = new byte[size];
@@ -313,12 +314,30 @@ static class Observer {
             Process.GetCurrentProcess().SessionId, Process.GetProcessById(pid).SessionId);
     }
 
+#if RESTRICTED_CONTROL
+    // An enabled SeDebugPrivilege bypasses the control child's deny ACE.
+    [DllImport("advapi32", SetLastError = true)]
+    static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, IntPtr state,
+                                             int size, IntPtr previous, IntPtr length);
+    static void DisablePrivileges() {
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x20, out token)) throw new Win32Exception();
+        try {
+            if (!AdjustTokenPrivileges(token, true, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero))
+                throw new Win32Exception();
+        } finally { CloseHandle(token); }
+    }
+#endif
+
     static int Main(string[] args) {
         try {
             Console.OutputEncoding = new UTF8Encoding(false);
             switch (args[0]) {
                 case "tree": Tree(int.Parse(args[1]), args.Length > 2 ? args[2] : null); break;
                 case "alive":
+#if RESTRICTED_CONTROL
+                    DisablePrivileges();
+#endif
                     for (int i = 1; i < args.Length; ++i) {
                         string[] parts = args[i].Split(':');
                         long birth = long.Parse(parts[1]);
