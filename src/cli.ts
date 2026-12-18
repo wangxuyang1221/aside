@@ -1,7 +1,10 @@
 #!/usr/bin/env node
-import { host, setup, revoke, setDefault } from './native.js'
+import { host, setup, revoke, setDefault, doctor, uninstall } from './native.js'
 
-process.umask(0o077)
+import { windows } from './platform/windows.js'
+import { configuration } from './platform/registration.js'
+
+if (!windows) process.umask(0o077)
 const [command, ...args] = process.argv.slice(2)
 try {
   if (command === 'mcp' && !args.length) {
@@ -18,6 +21,16 @@ try {
       'Native host registered. Open Aside in Chrome and compare this pairing code (valid for 15 minutes): ' +
         code,
     )
+    if (windows) {
+      const { extension, ...client } = configuration()
+      console.log('Load the unpacked extension from ' + extension)
+      console.log(JSON.stringify(client, null, 2))
+    }
+  } else if (windows && command === 'doctor' && !args.length) {
+    console.log(JSON.stringify(await doctor(), null, 2))
+  } else if (windows && command === 'uninstall' && !args.length) {
+    uninstall()
+    console.log('Aside host registration and private pairing data removed.')
   } else if (command === 'revoke' && !args.length) {
     revoke()
     console.log('Pairings revoked. Active hosts will disconnect on their next check.')
@@ -26,7 +39,8 @@ try {
     console.log('Default Chrome profile updated.')
   } else {
     console.error(
-      'Usage: aside setup [--user-data-dir <absolute-path>] | aside default <profile> | aside revoke | aside mcp',
+      'Usage: aside setup' + (windows ? ' | aside doctor | aside uninstall' : ' [--user-data-dir <absolute-path>]') +
+        ' | aside default <profile> | aside revoke | aside mcp',
     )
     process.exitCode = 2
   }

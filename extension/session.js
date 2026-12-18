@@ -33,9 +33,78 @@ class NativeClientChannel {
   }
 }
 
+// Blink can hold a mouse move for five seconds when a background tab stops
+// producing frames. Overlay.enable requests unbuffered input without drawing
+// a highlight. Scope both domains to the original move on this session.
+async function dragMove(owned, command, authorize) {
+  await owned.sendCommand(undefined, 'DOM.enable')
+  try {
+    await owned.sendCommand(undefined, 'Overlay.enable')
+    try {
+      authorize(command)
+      return await owned.sendCommand(undefined, command.method, command.params)
+    } finally {
+      // A tab can detach during cleanup. Preserve the original result or error.
+      await owned.sendCommand(undefined, 'Overlay.disable').catch(() => {})
+    }
+  } finally {
+    await owned.sendCommand(undefined, 'DOM.disable').catch(() => {})
+  }
+}
+
 export function bind(x, tab, onLost) {
   check(x)
   const channel = new NativeClientChannel(x)
+  function authorize(command) {
+    check(x)
+    const { method, sessionId, action } = command
+    if (channel.closed) fail('DETACHED')
+    if (
+      !sessionId &&
+      ![
+        'Browser.getVersion',
+        'Browser.setDownloadBehavior',
+        'Target.setAutoAttach',
+        'Target.getTargetInfo',
+      ].includes(method)
+    )
+      fail('DENIED')
+    if (
+      method === 'Page.handleJavaScriptDialog' &&
+      !(x.dialog && action && x.action?.key === action && x.action.tool === 'respond')
+    )
+      fail('DIALOG_PENDING')
+    if (
+      method === 'Page.close' ||
+      (method === 'Page.navigate' &&
+        !ordinary(command.params?.url) &&
+        command.params?.url !== 'about:blank')
+    )
+      fail('DENIED')
+    if (
+      (method.startsWith('Input.') ||
+        ['Page.navigate', 'Page.navigateToHistoryEntry', 'DOM.setFileInputFiles'].includes(method)) &&
+      !action
+    )
+      fail('DENIED')
+    if (
+      method.startsWith('Input.') &&
+      !['fill', 'keys', 'pointer', 'respond', 'run_local'].includes(x.action?.tool)
+    )
+      fail('DENIED')
+    if (method === 'Page.navigate' && !['navigate', 'run_local'].includes(x.action?.tool)) fail('DENIED')
+    if (action) {
+      if (x.action?.key !== action || performance.now() > x.action.expires) fail('STALE_REF')
+      if (method.startsWith('Input.') && (x.action.generation !== generation(x) || x.dialog)) {
+        fail('STALE_REF')
+      }
+    }
+    if (sessionId && method === 'Target.setAutoAttach' && command.params?.autoAttach)
+      command.params = {
+        ...command.params,
+        filter: [{ type: 'iframe' }, { type: 'worker' }, { exclude: true }],
+      }
+  }
   const session = new ClientSession(
     channel,
     registry,
@@ -45,64 +114,24 @@ export function bind(x, tab, onLost) {
       background: true,
       closeTabsOnDisconnect: false,
     },
-    (command) => {
-      check(x)
-      const { method, sessionId, action } = command
-      if (channel.closed) fail('DETACHED')
-      if (
-        !sessionId &&
-        ![
-          'Browser.getVersion',
-          'Browser.setDownloadBehavior',
-          'Target.setAutoAttach',
-          'Target.getTargetInfo',
-        ].includes(method)
-      )
-        fail('DENIED')
-      if (
-        method === 'Page.handleJavaScriptDialog' &&
-        !(x.dialog && action && x.action?.key === action && x.action.tool === 'respond')
-      )
-        fail('DIALOG_PENDING')
-      if (
-        method === 'Page.close' ||
-        (method === 'Page.navigate' &&
-          !ordinary(command.params?.url) &&
-          command.params?.url !== 'about:blank')
-      )
-        fail('DENIED')
-      if (
-        (method.startsWith('Input.') ||
-          ['Page.navigate', 'Page.navigateToHistoryEntry', 'DOM.setFileInputFiles'].includes(method)) &&
-        !action
-      )
-        fail('DENIED')
-      if (
-        method.startsWith('Input.') &&
-        !['fill', 'keys', 'pointer', 'respond', 'run_local'].includes(x.action?.tool)
-      )
-        fail('DENIED')
-      if (method === 'Page.navigate' && !['navigate', 'run_local'].includes(x.action?.tool)) fail('DENIED')
-      if (action) {
-        if (x.action?.key !== action || performance.now() > x.action.expires) fail('STALE_REF')
-        if (method.startsWith('Input.') && (x.action.generation !== generation(x) || x.dialog)) {
-          fail('STALE_REF')
-        }
-      }
-      if (sessionId && method === 'Target.setAutoAttach' && command.params?.autoAttach)
-        command.params = {
-          ...command.params,
-          filter: [{ type: 'iframe' }, { type: 'worker' }, { exclude: true }],
-        }
-    },
+    authorize,
   )
   let emulated = false
   let transparent = false
-  session.onRootCommand = ({ method, params, action }, owned) => {
+  session.onRootCommand = (command, owned) => {
+    const { method, params, action } = command
     if (method === 'Emulation.setDeviceMetricsOverride') emulated = true
     if (method === 'Emulation.clearDeviceMetricsOverride') emulated = false
     if (method === 'Emulation.setDefaultBackgroundColorOverride') transparent = !!params?.color
     const scope = x.action
+    if (
+      method === 'Input.dispatchMouseEvent' &&
+      params?.type === 'mouseMoved' &&
+      params.buttons === 1 &&
+      scope?.tool === 'pointer' &&
+      navigator.platform === 'Win32'
+    )
+      return dragMove(owned, command, authorize)
     if (!action || emulated || transparent || !['screenshot', 'pointer', 'run_local'].includes(scope?.tool))
       return
     // Pair the clip with the exact layout Playwright used to construct it.

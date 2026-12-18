@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { observe, windows, within, whileLocked } from "./windows.mjs";
+import { existsSync, linkSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 export const grantFixture = `<!doctype html><title>Access check</title>
   <form action="/confirm" method="POST">
@@ -29,6 +30,58 @@ export const grantFixture = `<!doctype html><title>Access check</title>
 
 export const sentinel = "aside-" + crypto.randomUUID();
 const queryMarker = "query-" + crypto.randomUUID();
+
+// Exercise fd 3 over real child-process pipes. A successful initialize alone
+// does not prove that the policy reached the executor's admission boundary.
+async function policyBoundary(h) {
+  const { cliPath, McpClient, tracker, scratch, makeAsideHome, fixture, nextOp, waitUntil, sleep } = h;
+  const home = makeAsideHome(scratch, "fd3");
+  const grant = { alias: "合成", kind: "url", origin: fixture.baseUrl, profile: "isolated",
+    expires: Date.now() + 60000, value: fixture.baseUrl + "/same" };
+  const padded = length => {
+    if (length === 41) return Buffer.from('{"runLocal":true}'.padEnd(length));
+    const data = Buffer.from(JSON.stringify({ grants: [grant], runLocal: true }));
+    const split = data.indexOf(Buffer.from("合"));
+    const left = 32767 - split;
+    const result = Buffer.concat([Buffer.alloc(left, 32), data, Buffer.alloc(length - data.length - left, 32)]);
+    assert.equal(result.length, length);
+    assert.equal(result[32767], 0xe5);
+    return result;
+  };
+  for (const size of [41, 65537, 262143]) {
+    const client = new McpClient(home, tracker, cliPath, { policyBytes: padded(size) });
+    try {
+      await client.initialize();
+      assert.ok(!client.policyError);
+      const { task } = await client.callToolOk("begin", { mode: "isolated" });
+      const lease = await client.callToolOk("bind", { op: nextOp(), source: {
+        kind: "new", task, url: fixture.baseUrl + "/same",
+      } });
+      const code = "async page => page.title()";
+      const result = await client.callToolOk("run_local", { op: nextOp(), view: lease.view, source: { kind: "code", code } });
+      assert.equal(result.format === "json" ? JSON.parse(result.result) : result.result, "Shared Project Board");
+      await client.callToolOk("end", { task, op: nextOp(), action: { kind: "finish" } });
+    } finally { await client.close(); }
+  }
+  for (const policyBytes of [Buffer.alloc(0), Buffer.from('{"runLocal":'),
+    Buffer.from(JSON.stringify({ grants: [grant, grant] })), padded(262144)]) {
+    const client = new McpClient(home, tracker, cliPath, { policyBytes });
+    try {
+      await waitUntil(() => client.closed, 5000, 25, "Invalid policy did not reject startup");
+      assert.ok(client.child.exitCode > 0 && !client.child.killed, "Policy error was not a startup failure");
+      assert.ok(!client.policyError, "Verifier failed to write the policy");
+    } finally { await client.close(); }
+  }
+  const pending = new McpClient(home, tracker, cliPath, { policyBytes: padded(41), leaveOpen: true });
+  try {
+    const result = pending.initialize().then(() => "accepted", () => "rejected");
+    assert.equal(await Promise.race([result, sleep(1000).then(() => "pending")]), "pending");
+    assert.ok(!pending.closed && !pending.policyError, "Unclosed writer failed prematurely");
+    await pending.close({ force: true });
+    assert.equal(await result, "rejected");
+  } finally { await pending.close({ force: true }); }
+  console.log("  fd3 sizes=41,65537,262143 invalid=4 unclosed=terminated");
+}
 
 export async function runReliability(h) {
   const { fixture, makeAsideHome, scratch, tracker, McpClient, cliPath, nextOp, extractRef, hasText, waitUntil, sleep } = h;
@@ -177,7 +230,7 @@ export async function runReliability(h) {
       op: nextOp(), view, source: { kind: "code", code: 'async page => page.locator("button").click()' },
     }, "DENIED");
     assert.equal(fixture.getCrossSiteFrameHits(), hits);
-    symlinkSync(outside, join(workspace, "out"));
+    symlinkSync(outside, join(workspace, "out"), windows ? "junction" : "dir");
     for (const path of ["out/file.txt", "../outside/file.txt", join(outside, "file.txt")]) {
       await client.callToolError("snapshot", { tab, save: { op: nextOp(), path } }, "PATH_OUTSIDE_ROOTS");
       assert.deepEqual(readdirSync(outside), []);
@@ -187,10 +240,81 @@ export async function runReliability(h) {
     await client.callToolError("snapshot", { tab, save: { op: nextOp(), path: "existing.txt" } });
     assert.equal(readFileSync(file, "utf8"), "handwritten");
     const saved = await call("snapshot", { tab, save: { op: nextOp(), path: "auto" } });
-    const path = join(workspace, saved.file);
+    const path = within(workspace, resolve(workspace, saved.file));
     assert.ok(existsSync(path) && readFileSync(path, "utf8").includes("Cross-site frame action"));
-    assert.equal(statSync(path).mode & 0o777, 0o600);
+    if (windows) observe("private", path);
+    else assert.equal(statSync(path).mode & 0o777, 0o600);
     assert.ok(client.rootRequests >= 5);
+    const requests = client.rootRequests;
+    const deny = async name => {
+      const result = await client.callToolError("snapshot", { tab, save: { op: nextOp(), path: name } });
+      assert.equal(result.effect, "none");
+      assert.equal(existsSync(join(workspace, "denied.txt")), false);
+    };
+    client.rootUris = [];
+    await deny("denied.txt");
+    client.failRoots = true;
+    await deny("denied.txt");
+    client.failRoots = false;
+    client.rootUris = undefined;
+    assert.ok(client.rootRequests >= requests + 2, "Missing per-operation roots challenge");
+    const publish = () => client.callToolRaw("snapshot", { tab, save: { op: nextOp(), path: "并发 export.txt" } });
+    const reports = await Promise.all([publish(), publish()]);
+    assert.equal(reports.filter(r => !r.isError).length, 1, "Expected one exclusive publication");
+    assert.equal(reports.find(r => r.isError).structuredContent.code, "FILE_EXISTS");
+    const published = within(workspace, join(workspace, "并发 export.txt"));
+    assert.ok(readFileSync(published, "utf8").includes("Cross-site frame action"));
+    if (windows) {
+      const before = readdirSync(workspace);
+      for (const name of ["..\\outside\\file.txt", "out\\file.txt", "C:ambiguous.txt", "\\\\?\\C:\\invalid",
+        "NUL.txt", "existing.txt:other", "trailing.", "trailing "]) {
+        await client.callToolError("snapshot", { tab, save: { op: nextOp(), path: name } }, "PATH_OUTSIDE_ROOTS");
+      }
+      assert.deepEqual(readdirSync(workspace), before);
+      assert.deepEqual(readdirSync(outside), []);
+      assert.equal(readFileSync(file, "utf8"), "handwritten");
+      assert.equal(existsSync(file + ":other"), false);
+      const script = join(outside, "read.js");
+      writeFileSync(script, "async page => page.title()");
+      linkSync(script, join(workspace, "hard.js"));
+      const other = new McpClient(makeAsideHome(scratch, "input-home"), tracker, cliPath,
+        { root: workspace, policy: { runLocal: true } });
+      try {
+        await other.initialize();
+        const { task } = await other.callToolOk("begin", { mode: "isolated" });
+        const source = { kind: "new", task, url: origin + "/same" };
+        const lease = await other.callToolOk("bind", { op: nextOp(), source });
+        const unsafe = ["hard.js", "out\\read.js"];
+        if (process.env.ASIDE_VERIFY_SYMLINKS === "1") {
+          symlinkSync(script, join(workspace, "symbolic.js"), "file");
+          unsafe.push("symbolic.js");
+        }
+        for (const name of unsafe) {
+          const { view } = await other.callToolOk("snapshot", { tab: lease.tab });
+          await other.callToolError("run_local", { view, op: nextOp(), source: { kind: "file", path: name } }, "PATH_OUTSIDE_ROOTS");
+        }
+        const original = "async page => page.title()";
+        const local = join(workspace, "input.js");
+        writeFileSync(local, original);
+        const scriptArgs = async () => ({
+          view: (await other.callToolOk("snapshot", { tab: lease.tab })).view,
+          op: nextOp(), source: { kind: "file", path: "input.js" },
+        });
+        await whileLocked(local, tracker, waitUntil, async () => {
+          await other.callToolError("run_local", await scriptArgs());
+        });
+        const success = await other.callToolOk("run_local", await scriptArgs());
+        assert.equal(success.format === "json" ? JSON.parse(success.result) : success.result, "Shared Project Board");
+        assert.equal(readFileSync(local, "utf8"), original);
+        const race = (c, t) => c.callToolRaw("snapshot", { tab: t, save: { op: nextOp(), path: "same.txt" } });
+        const raceResults = await Promise.all([race(client, tab), race(other, lease.tab)]);
+        assert.equal(raceResults.filter(r => !r.isError).length, 1);
+        const bytes = readFileSync(within(workspace, join(workspace, "same.txt")), "utf8");
+        assert.ok(bytes.includes(raceResults[0].isError ? "Shared Project Board" : "Cross-site frame action"));
+        await other.callToolOk("end", { task, op: nextOp(), action: { kind: "finish" } });
+      } finally { await other.close(); }
+    }
+    await policyBoundary(h);
   }, { root: workspace });
 
   for (const tool of ["evaluate", "trace"]) {

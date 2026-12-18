@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import { caseDiagnostic } from "./ci/matrix.mjs";
 import { catalog, checkResponse, verifyResponseChecks, verifyStdio, rejectLegacy } from "./contract.mjs";
 import { grantFixture, runReliability, sentinel } from "./reliability.mjs";
 import { parityPage } from "./parity.mjs";
 import { runScenarios, favoritesList, videoFixture } from "./attached.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { checkWire } from "./native-wire.mjs";
+import { tmpdir } from "node:os";
+import { aliveWindows, checkListeners, checkSetupRejection, checkNativeBuild, desktopEvents, compileObserver, installWindows, nativeHosts, observeChild, stateHome,
+  processIdentities, terminateOwned, uninstallWindows, windows, windowsTree } from "./windows.mjs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -37,6 +42,7 @@ function sleep(ms) {
 
 async function waitUntil(check, timeoutMs, intervalMs, message) {
   const deadline = Date.now() + timeoutMs;
+  const timeout = new VerificationFailure();
   let lastError;
   while (Date.now() < deadline) {
     try {
@@ -48,7 +54,7 @@ async function waitUntil(check, timeoutMs, intervalMs, message) {
     await sleep(intervalMs);
   }
   const suffix = lastError instanceof Error ? ` (${lastError.message})` : "";
-  throw new VerificationFailure(`${message}${suffix}`);
+  throw Object.assign(timeout, { message: `${message}${suffix}`, kind: "condition-timeout", timeoutMs });
 }
 
 function isExecutable(filePath) {
@@ -76,7 +82,10 @@ function resolvePlaywright() {
   return null;
 }
 
+const tempBase = windows ? tmpdir() : (process.env.ASIDE_VERIFY_TEMP || "/tmp");
+
 function isPidAlive(pid) {
+  if (windows) return aliveWindows([pid]).length === 1;
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -88,9 +97,19 @@ function isPidAlive(pid) {
 
 function listDescendantProcesses(rootPid) {
   if (!Number.isInteger(rootPid) || rootPid <= 0) return [];
-  const res = spawnSync("ps", ["-ax", "-o", "pid=,ppid=,comm="], { encoding: "utf8" });
-  if (res.status !== 0) return [];
   const childrenByParent = new Map();
+  const rows = windows ? windowsTree() : macProcesses();
+  for (const row of rows) {
+    if (!childrenByParent.has(row.ppid)) childrenByParent.set(row.ppid, []);
+    childrenByParent.get(row.ppid).push(row);
+  }
+  return descendants(rootPid, childrenByParent);
+}
+
+function macProcesses() {
+  const res = spawnSync("ps", ["-ax", "-o", "pid=,ppid=,comm="], { encoding: "utf8" });
+  verify(res.status === 0, "Process observation failed: " + (res.error?.message || res.stderr));
+  const rows = [];
   for (const rawLine of res.stdout.split("\n")) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -99,9 +118,13 @@ function listDescendantProcesses(rootPid) {
     const pid = Number(match[1]);
     const ppid = Number(match[2]);
     const comm = match[3].trim();
-    if (!childrenByParent.has(ppid)) childrenByParent.set(ppid, []);
-    childrenByParent.get(ppid).push({ pid, ppid, comm });
+    if (pid !== res.pid) rows.push({ pid, ppid, comm });
   }
+  verify(rows.some(row => row.pid === process.pid), "Process observer missed its own runner");
+  return rows;
+}
+
+function descendants(rootPid, childrenByParent) {
   const found = [];
   const queue = [rootPid];
   const seen = new Set([rootPid]);
@@ -121,15 +144,20 @@ function isBrowserProcess(proc) {
   return /chrom|headless_shell/i.test(proc.comm);
 }
 
-async function waitForPidsExit(pids, timeoutMs = 6_000) {
+async function waitForPidsExit(pids, timeoutMs = 6_000, identities) {
+  return waitForExitBy(pids, Date.now() + timeoutMs, identities);
+}
+
+async function waitForExitBy(pids, deadline, identities, resources) {
   const targets = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
-  if (targets.length === 0) return true;
-  const deadline = Date.now() + timeoutMs;
+  if (!targets.length && !resources) return true;
+  if (windows) identities ??= processIdentities(targets);
   while (Date.now() < deadline) {
-    if (targets.every((pid) => !isPidAlive(pid))) return true;
+    const exited = windows ? !aliveWindows(targets, identities).length : targets.every(pid => !isPidAlive(pid));
+    if (exited && !resources?.().length) return Date.now() <= deadline;
     await sleep(100);
   }
-  return targets.every((pid) => !isPidAlive(pid));
+  return false;
 }
 
 function isPortReleased(port, host = "127.0.0.1") {
@@ -139,9 +167,9 @@ function isPortReleased(port, host = "127.0.0.1") {
       socket.destroy();
       resolvePromise(false);
     });
-    socket.once("error", () => {
+    socket.once("error", error => {
       socket.destroy();
-      resolvePromise(true);
+      resolvePromise(error.code === "ECONNREFUSED");
     });
   });
 }
@@ -606,8 +634,8 @@ async function startFixtureServer() {
 }
 
 class McpClient {
-  constructor(asideHome, tracker, cli = cliPath, { cwd = repoRoot, args = ["mcp"], trace = false, root, policy, env: overrides, markers = [] } = {}) {
-    this.isV4 = cli === cliPath;
+  constructor(asideHome, tracker, cli = cliPath, { cwd = repoRoot, args = ["mcp"], trace = false, root, policy, policyBytes, leaveOpen, env: overrides, markers = [] } = {}) {
+    this.isV4 = cli === cliPath || (windows && args[0] === "mcp");
     this.trace = trace;
     this.root = root;
     this.rootRequests = 0;
@@ -618,21 +646,30 @@ class McpClient {
     this.closed = false;
     this.exitInfo = "";
 
-    const env = { ...process.env, ...overrides, ASIDE_HOME: asideHome, TMPDIR: asideHome };
+    const env = { ...process.env, ...overrides, ASIDE_HOME: stateHome(asideHome), TMPDIR: asideHome };
+    if (windows) Object.assign(env, { TEMP: asideHome, TMP: asideHome });
     delete env.ASIDE_POLICY_FD;
-    if (policy) env.ASIDE_POLICY_FD = "3";
+    const wire = policyBytes ?? (policy && Buffer.from(JSON.stringify(policy)));
+    if (wire) env.ASIDE_POLICY_FD = "3";
     if (chromiumExecutable) env.ASIDE_CHROMIUM_EXECUTABLE = chromiumExecutable;
 
     this.child = spawn(process.execPath, [cli, ...args], {
       cwd,
       env,
-      stdio: policy ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
+      stdio: wire ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
     });
-    if (policy) this.child.stdio[3].end(JSON.stringify(policy));
+    this.home = stateHome(asideHome);
     this.pid = this.child.pid;
     tracker.trackPid(this.pid);
     tracker.trackClient(this);
-
+    if (windows) observeChild(this.pid);
+    if (wire) {
+      const fd = this.child.stdio[3];
+      fd.on("error", error => { this.policyError = error; });
+      for (let i = 0; i < wire.length; i += 32768) fd.write(wire.subarray(i, i + 32768));
+      if (!leaveOpen) fd.end();
+    }
+    this.child.stdin.on("error", error => { this.inputError = error; });
     this.child.stdout.setEncoding("utf8");
     this.leaked = false;
     for (const stream of markers.length ? [this.child.stdout, this.child.stderr] : []) {
@@ -682,8 +719,9 @@ class McpClient {
         }
         if (this.root && message?.method === "roots/list") {
           this.rootRequests++;
-          const result = { roots: [{ uri: pathToFileURL(this.root).href, name: "Dispatch" }] };
-          this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
+          const result = { roots: this.rootUris ?? [{ uri: pathToFileURL(this.root).href, name: "Dispatch" }] };
+          const response = this.failRoots ? { error: { code: -32603, message: "Fixture unavailable" } } : { result };
+          this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...response }) + "\n");
           if (this.trace && this.rootRequests === 1) console.log(JSON.stringify({ name: "roots/list", pid: this.pid, result }));
         } else if (message && Object.prototype.hasOwnProperty.call(message, "id")) {
           const entry = this.pending.get(message.id);
@@ -702,11 +740,14 @@ class McpClient {
     verify(!this.closed, `Cannot send ${method}: MCP process already exited (${this.exitInfo || "unknown"}). ${this.stderrSummary()}`);
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+    // Capture the caller before the timer loses the async request chain.
+    const timeout = new VerificationFailure();
     return new Promise((resolvePromise, reject) => {
       const label = method === "tools/call" && typeof params?.name === "string" ? `${method}(${params.name})` : method;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new VerificationFailure(`MCP request ${label} timed out after ${timeoutMs}ms. ${this.stderrSummary()}`));
+        reject(Object.assign(timeout, { kind: "mcp-timeout", method, tool: params?.name, timeoutMs,
+          message: `MCP request ${label} timed out after ${timeoutMs}ms. ${this.stderrSummary()}` }));
       }, timeoutMs);
       this.pending.set(id, { resolve: resolvePromise, reject, timer });
       this.child.stdin.write(payload);
@@ -796,6 +837,7 @@ class McpClient {
       // Ignore broken pipe.
     }
     if (await waitForPidsExit([this.pid], 3_000)) return;
+    this.forcedAfterEOF = true;
     try {
       this.child.kill("SIGTERM");
     } catch {
@@ -835,6 +877,7 @@ class CleanupTracker {
 
   trackServer(server) {
     this.servers.add(server);
+    if (windows) checkListeners(server.port, true);
   }
 
   trackDir(dir) {
@@ -845,12 +888,26 @@ class CleanupTracker {
     return this.cleaning ??= this.dispose();
   }
 
+  async closeWindowsContexts() {
+    // Once Chrome exits, its native hosts may no longer be in our process tree.
+    const hosts = nativeHosts(this.clients);
+    for (const host of hosts) this.trackPid(host.pid);
+    const identities = new Map(hosts.map(host => [host.pid, host.birth]));
+    for (const context of this.contexts) await context.close();
+    this.contexts.clear();
+    assert.ok(await waitForPidsExit([...identities.keys()], 4_000, identities), "Native host remained after Chrome closed");
+    uninstallWindows();
+  }
+
   async dispose() {
-    for (const proc of listDescendantProcesses(process.pid)) this.trackPid(proc.pid);
-    for (const client of [...this.clients]) {
-      for (const proc of listDescendantProcesses(client.pid)) this.trackPid(proc.pid);
-      await client.close().catch(() => {});
+    let observationError;
+    try {
+      for (const proc of listDescendantProcesses(process.pid)) this.trackPid(proc.pid);
+    } catch (error) { observationError = error; }
+    for (const client of this.clients) {
+      try { await client.close(); } catch (error) { observationError ??= error; }
     }
+    const clients = [...this.clients];
     this.clients.clear();
 
     for (const context of [...this.contexts]) {
@@ -861,6 +918,7 @@ class CleanupTracker {
     for (const server of [...this.servers]) {
       try {
         await server.close();
+        if (windows) checkListeners(server.port, false);
         console.log("fixture released port=" + server.port);
       } catch (error) {
         this.portError = error;
@@ -868,6 +926,33 @@ class CleanupTracker {
     }
     this.servers.clear();
 
+    if (windows) {
+      let desktopError;
+      try { await this.finishDesktop?.(); } catch (error) { desktopError = error; }
+      const identities = processIdentities([...this.pids]);
+      await waitForPidsExit([...this.pids], 4000, identities);
+      const residual = aliveWindows([...this.pids], identities);
+      let survivors = [];
+      if (residual.length) {
+        console.error("FAIL cleanup: Windows PIDs before fallback=" + residual.join(","));
+        for (const pid of residual) terminateOwned(pid, identities);
+        await waitForPidsExit(residual, 3000, identities);
+        survivors = aliveWindows(residual, identities);
+        console.error("  Windows PIDs after fallback=" + survivors.join(","));
+      }
+      const leaks = clients.filter(client => existsSync(client.home) &&
+        readdirSync(client.home).some(name => name.startsWith("aside-v4-page-")));
+      uninstallWindows();
+      this.removeTemps();
+      if (desktopError) throw desktopError;
+      if (observationError) throw observationError;
+      assert.equal(leaks.length, 0, "Executor directories remained before harness cleanup");
+      assert.ok(!clients.some(client => client.forcedAfterEOF), "Verifier had to terminate a client after EOF");
+      assert.deepEqual(survivors, [], "Verifier fallback failed");
+      if (this.portError) throw this.portError;
+      // Emergency cleanup cannot convert an earlier process leak into a pass.
+      return { trackedPidCount: this.pids.size, lingeringPids: residual };
+    }
     for (const pid of [...this.pids]) {
       if (isPidAlive(pid)) {
         try {
@@ -890,13 +975,15 @@ class CleanupTracker {
     await waitForPidsExit([...this.pids], 2_000);
     const lingering = [...this.pids].filter((pid) => isPidAlive(pid));
 
-    for (const dir of [...this.dirs]) {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    this.dirs.clear();
-
+    this.removeTemps();
+    if (observationError) throw observationError;
     if (this.portError) throw this.portError;
     return { trackedPidCount: this.pids.size, lingeringPids: lingering };
+  }
+
+  removeTemps() {
+    for (const dir of this.dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    this.dirs.clear();
   }
 }
 
@@ -988,7 +1075,7 @@ function extractPairingCode(stdout, stderr) {
 }
 
 function makeTempRoot(tracker) {
-  const dir = mkdtempSync("/tmp/aside-verify-");
+  const dir = mkdtempSync(join(tempBase, "aside-verify-"));
   tracker.trackDir(dir);
   return dir;
 }
@@ -1012,8 +1099,10 @@ async function runCase(name, fn) {
     return true;
   } catch (error) {
     const elapsed = Date.now() - startedAt;
-    const detail = String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
-    console.error(`FAIL ${name} (${elapsed}ms): ${detail}`);
+    const detail = name === "parity-attached" && error?.drag ?
+      (error.kind === "mcp-timeout" ? "P21 drag timed out" : "P21 drag failed") :
+      String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
+    console.error(`DIAG ${JSON.stringify(caseDiagnostic(error))}\nFAIL ${name} (${elapsed}ms): ${detail}`);
     return false;
   }
 }
@@ -1021,6 +1110,9 @@ async function runCase(name, fn) {
 async function runDefaultSuite(tracker, fixture) {
   const scratch = makeTempRoot(tracker);
   let passed = true;
+
+  if (windows && selectedCase === "windows-setup-guard")
+    return runCase(selectedCase, () => checkSetupRejection(cliPath, scratch));
 
   passed = (await runCase("stdio-tools-and-legacy-reject", () => verifyStdio({
     McpClient, tracker, fixture, home: makeAsideHome(scratch, "lazy-home"), listDescendantProcesses, isBrowserProcess,
@@ -1231,9 +1323,11 @@ async function runDefaultSuite(tracker, fixture) {
     }
   })) && passed;
 
-  for (const mode of ["stop", "sigkill"]) {
+  const modes = windows && selectedCase === "isolated-helper-first-during-sync-code" ? ["helper-first"] : ["stop", "sigkill"];
+  for (const mode of modes) {
     passed = (await runCase(`isolated-${mode}-during-sync-code`, async () => {
-      const client = new McpClient(makeAsideHome(scratch, mode + "-target"), tracker, cliPath, { policy: { runLocal: true } });
+      const home = makeAsideHome(scratch, mode + "-target");
+      const client = new McpClient(home, tracker, cliPath, { policy: { runLocal: true } });
       const peer = new McpClient(makeAsideHome(scratch, mode + "-peer"), tracker);
       async function open(session, path) {
         await session.initialize();
@@ -1251,7 +1345,9 @@ async function runDefaultSuite(tracker, fixture) {
           return Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6000);
         }`;
         let settled = false;
-        const pending = client.callToolError("run_local", { op: nextOp(), view, source: { kind: "code", code } }, "USER_STOPPED", 10_000)
+        const helperFirst = mode === "helper-first";
+        const pending = client.callToolError("run_local", { op: nextOp(), view, source: { kind: "code", code } },
+          helperFirst ? "OUTCOME_UNKNOWN" : "USER_STOPPED", 10_000)
           .finally(() => { settled = true; });
         void pending.catch(() => {}); // Killing stdio rejects the outstanding RPC.
         await waitUntil(() => fixture.getCrossSiteFrameHits() > hits, 5_000, 25, "Missing script click.");
@@ -1261,15 +1357,39 @@ async function runDefaultSuite(tracker, fixture) {
         const chrome = owned.filter(isBrowserProcess).map(p => p.pid);
         verify(chrome.length > 1 && !settled, "Expected live Chromium descendants and an in-flight script.");
         const abrupt = mode === "sigkill";
-        const targets = abrupt ? [client.pid, ...owned.map(p => p.pid)] : chrome;
+        const targets = abrupt ? [client.pid, ...owned.map(p => p.pid)] : windows ? owned.map(p => p.pid) : chrome;
+        const resources = () => readdirSync(stateHome(home)).filter(name => name.startsWith("aside-v4-page-"));
+        if (windows) {
+          checkListeners(fixture.port, true);
+          const dirs = resources();
+          assert.equal(dirs.length, 1);
+          const worker = owned.find(p => dirs[0].startsWith("aside-v4-page-" + p.pid + "-"));
+          assert.ok(worker && /node\.exe$/i.test(worker.comm), "No live executor owns this directory");
+          assert.equal(owned.filter(p => /^aside-host\.exe$/i.test(p.comm)).length, 1, "Missing cleanup helper");
+        }
         const start = Date.now();
-        const stop = abrupt ? client.close({ force: true }) : client.callToolOk("end", { task, op: nextOp(), action: { kind: "stop", tab } }, 4_000);
-        const [exited, result] = await Promise.all([waitForPidsExit(targets, 4_000), stop]);
-        const alive = targets.filter(isPidAlive);
-        const states = alive.length ? spawnSync("ps", ["-p", alive.join(","), "-o", "pid=,ppid=,stat="],
+        const stop = helperFirst ? terminateOwned(owned.find(p => /^aside-host\.exe$/i.test(p.comm)).pid)
+          : abrupt ? client.close({ force: true }) : client.callToolOk("end", { task, op: nextOp(), action: { kind: "stop", tab } }, 4_000);
+        // On helper loss the parent recovers the directory after the executor exits.
+        const identities = windows ? processIdentities(targets) : undefined;
+        const [exited, result] = await Promise.all([
+          waitForExitBy(targets, start + 4_000, identities, helperFirst ? resources : undefined), stop,
+        ]);
+        const elapsedMs = Date.now() - start;
+        const alive = windows ? aliveWindows(targets, identities) : targets.filter(isPidAlive);
+        const residualDirs = windows ? resources() : [];
+        const states = alive.length && !windows ? spawnSync("ps", ["-p", alive.join(","), "-o", "pid=,ppid=,stat="],
           { encoding: "utf8" }).stdout.trim() : "";
-        console.log(JSON.stringify({ mode, elapsedMs: Date.now() - start, parent: client.pid, targets, chrome, alive, states }));
-        if (abrupt) verify(client.child.signalCode === "SIGKILL", "Expected abrupt stdio exit.");
+        console.log(JSON.stringify({ mode, elapsedMs, parent: client.pid, targets, chrome, alive, states, residualDirs, exited }));
+        if (helperFirst) {
+          await pending;
+          await client.callToolError("snapshot", { tab });
+          await client.close();
+          assert.match(client.stderrSummary(), /cleanup/i, "Missing cleanup failure diagnostic");
+        } else if (abrupt) {
+          if (windows) await waitUntil(() => client.closed, 1000, 10, "Missing stdio exit event");
+          verify(windows ? client.child.killed : client.child.signalCode === "SIGKILL", "Expected abrupt stdio exit.");
+        }
         else {
           verify(result.pages.some(page => page.item === item && !page.retained), "Stop did not confirm cancellation.");
           await client.callToolError("snapshot", { tab }, "USER_STOPPED");
@@ -1279,7 +1399,8 @@ async function runDefaultSuite(tracker, fixture) {
         const after = await peer.callToolOk("snapshot", { tab: other.tab });
         verify(hasText(after, "count: 1"), "Independent session lost its live page.");
         console.log("  verified independent session click");
-        verify(exited, "Owned processes remained after 4s: " + alive.join(","));
+        verify(exited, "Cleanup not confirmed within 4s: " + [...alive, ...residualDirs].join(","));
+        assert.deepEqual(residualDirs, [], "Executor directory remained after stop");
       } finally {
         for (const proc of listDescendantProcesses(peer.pid)) tracker.trackPid(proc.pid);
         await Promise.all([client.close(), peer.close()]);
@@ -1316,6 +1437,7 @@ async function runDefaultSuite(tracker, fixture) {
         await client.close({ force });
       }
 
+      verify(!client.forcedAfterEOF, "MCP needed forced termination after EOF.");
       verify(!isPidAlive(client.pid), `MCP process did not exit after ${label}.`);
       if (!(await waitForPidsExit(descendantPids, 8_000))) {
         const lingeringBrowsers = browserPids.filter(isPidAlive);
@@ -1540,6 +1662,7 @@ async function pairViaPopup(context, extId, expectedCode, client, deskTabId, sw,
 
 function setupProfile(userDataDir, asideHome, cli = cliPath) {
   mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
+  if (windows) return installWindows(cli, asideHome, extractPairingCode);
   const setupRes = spawnSync(process.execPath, [cli, "setup", "--user-data-dir", userDataDir], {
     cwd: repoRoot,
     env: { ...process.env, ASIDE_HOME: asideHome, ASIDE_CHROMIUM_EXECUTABLE: chromiumExecutable },
@@ -1582,9 +1705,10 @@ async function launchProfile(tracker, fixture, { userDataDir, asideHome, headed,
     viewport,
     deviceScaleFactor: process.env.ASIDE_PANEL_EVIDENCE && viewport !== null ? 2 : undefined,
     headless: false,
+    ...(windows && { chromiumSandbox: true }),
     ignoreDefaultArgs: ["--disable-extensions"],
     args: chromeArgs,
-    env: { ...process.env, ASIDE_HOME: asideHome, ASIDE_CHROMIUM_EXECUTABLE: chromiumExecutable },
+    env: { ...process.env, ASIDE_HOME: stateHome(asideHome), ASIDE_CHROMIUM_EXECUTABLE: chromiumExecutable },
   });
   tracker.trackContext(context);
   const browser = listDescendantProcesses(process.pid).find(p =>
@@ -1613,6 +1737,8 @@ async function runAttachedSuite(tracker, fixture, { headed, watch, core, extra }
   const asideHome = makeAsideHome(scratch, "aside-home");
   const userDataDir = join(scratch, "chrome-profile");
   const { pairingCode, hostManifest } = setupProfile(userDataDir, asideHome);
+  if (!selectedCase || selectedCase === "attached-complete-discovery")
+    await checkWire(hostManifest, pairingCode, tracker, waitUntil);
   const profile = await launchProfile(tracker, fixture, { userDataDir, asideHome, headed });
   const { sw, extId, context, deskTabId, deskWindowId } = profile;
   verify(hostManifest.allowed_origins.length === 1 && hostManifest.allowed_origins[0] === "chrome-extension://" + extId + "/",
@@ -1637,7 +1763,7 @@ async function runAttachedSuite(tracker, fixture, { headed, watch, core, extra }
   verify(tabsAfterLegacy === tabsBeforeLegacy, "Rejected legacy aside_open opened a tab in attached Chrome.");
 
   const scenarios = {
-    ...profile, headed, profileId, fixture, tracker, asideHome, scratch, watch,
+    ...profile, headed, profileId, listDescendantProcesses, fixture, tracker, asideHome, scratch, watch,
     launchProfile, setupProfile, pairViaPopup, capturePanel, McpClient,
     runCase, verify, sleep, waitUntil, findAll, nextOp, extractRef, getTabInfo, getGroupInfo,
     getWindowInfo, openTrackedTab, readPageState,
@@ -2463,11 +2589,14 @@ async function runDoctor({ attached, all }) {
   if (!ok) return false;
   const tracker = new CleanupTracker();
   try {
+    if (windows) checkNativeBuild(cliPath, chromiumExecutable);
     verifyResponseChecks();
     const client = new McpClient(makeTempRoot(tracker), tracker);
     const init = await client.initialize();
     assert.equal(init.instructions, catalog().instructions);
     assert.deepEqual(await client.listTools(), catalog().tools);
+    verify(listDescendantProcesses(process.pid).some(p => p.pid === client.pid), "Observer missed stdio child");
+    assert.deepEqual(listDescendantProcesses(client.pid).filter(isBrowserProcess), []);
     console.log("ok stdio: v4 discovery pid=" + client.pid);
   } catch (error) {
     console.error("FAIL stdio: " + error.message);
@@ -2508,6 +2637,7 @@ async function main() {
 
   const tracker = new CleanupTracker();
   process.env.TMPDIR = makeTempRoot(tracker);
+  if (windows) process.env.TMP = process.env.TEMP = process.env.TMPDIR;
   const onSignal = async (signal) => {
     await tracker.cleanup();
     process.exit(signal === "SIGINT" ? 130 : 143);
@@ -2519,6 +2649,7 @@ async function main() {
   try {
     const fixture = await startFixtureServer();
     tracker.trackServer(fixture);
+    if (windows && (headed || screenshots)) await desktopEvents(tracker, waitUntil);
     console.log(`fixture pid=${process.pid} loopback port=${fixture.port}`);
 
     const harness = () => ({
@@ -2527,16 +2658,25 @@ async function main() {
       pairViaPopup, openTrackedTab, findAll, nextOp, headed, listDescendantProcesses,
       isBrowserProcess, waitForPidsExit, waitUntil, sleep,
     });
+    async function standalone(fn) {
+      try { return await fn(); }
+      finally {
+        if (windows) {
+          for (const client of tracker.clients) await client.close();
+          await tracker.closeWindowsContexts();
+        }
+      }
+    }
     if (parity) {
       const { runParity } = await import("./parity.mjs");
       for (const mode of ["catalog", "upstream", "isolated", "attached", "popup", "context-stop", "indexed-close"]) {
-        ok = (await runCase("parity-" + mode, () => runParity(harness(), mode))) && ok;
+        ok = (await runCase("parity-" + mode, () => standalone(() => runParity(harness(), mode)))) && ok;
       }
     }
     if (journeys) {
       const { runJourney } = await import("./journeys.mjs");
       for (const mode of ["ssh", "h5", "h5-samples"]) {
-        ok = (await runCase("journey-" + mode, () => runJourney(harness(), mode))) && ok;
+        ok = (await runCase("journey-" + mode, () => standalone(() => runJourney(harness(), mode)))) && ok;
       }
     }
     if (benchmark) {
@@ -2567,7 +2707,7 @@ async function main() {
       ok = (await runDefaultSuite(tracker, fixture)) && ok;
     }
     if (runAttached) {
-      ok = (await runAttachedSuite(tracker, fixture, { headed, watch: watch && !all, core, extra })) && ok;
+      ok = (await standalone(() => runAttachedSuite(tracker, fixture, { headed, watch: watch && !all, core, extra }))) && ok;
     }
     if (watch && all) {
       ok = (await runAttachedSuite(tracker, fixture, { headed, watch })) && ok;
@@ -2593,4 +2733,9 @@ async function main() {
   process.exit(ok ? 0 : 1);
 }
 
+if (windows) {
+  const observerDir = mkdtempSync(join(tempBase, "aside-observer-"));
+  process.once("exit", () => rmSync(observerDir, { recursive: true, force: true, maxRetries: 4 }));
+  compileObserver(observerDir);
+}
 await main();

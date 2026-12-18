@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { within } from "./windows.mjs";
 import { installProbe } from "./attached.mjs";
 
 const contracts = JSON.parse(readFileSync(new URL("./contracts.json", import.meta.url), "utf8"));
@@ -34,6 +36,19 @@ function checkUpstream(tools) {
     checkShape(actual.get(name), schema, name);
 }
 
+// Run in the fixture's capture phase. Any extra start or delivery is terminal.
+export function parcelPhase(phase, event) {
+  if (!["idle", "started", "delivered"].includes(phase)) return phase;
+  if (!event.isTrusted) return "untrusted";
+  if (event.type === "dragstart") {
+    if (phase !== "idle") return "unexpected-start";
+    return event.target.id === "from" ? "started" : "wrong-source";
+  }
+  if (event.type !== "drop" || phase !== "started") return "unexpected-drop";
+  if (event.target.id !== "to") return "wrong-target";
+  return event.dataTransfer?.getData("text/plain") === "parcel" ? "delivered" : "wrong-payload";
+}
+
 export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch board</title>
 <style>h1{margin:0;height:50px} section{height:40px} button {width:130px;height:40px} body{min-height:1100px}</style>
 <h1>Dispatch board</h1>
@@ -63,9 +78,16 @@ export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch 
 <section id="batch" hidden></section>
 <script>
   window.events = [];
+  window.parcel = "idle";
+  const observeParcel = event => { window.parcel = (${parcelPhase})(window.parcel, event); };
+  for (const type of ["dragstart", "drop"]) window.addEventListener(type, observeParcel, true);
   window.modifiers = [];
   mark.onauxclick = e => { if (e.button === 1) events.push('middle') };
-  mark.onmousedown = e => modifiers.push([e.altKey, e.ctrlKey, e.metaKey, e.shiftKey]);
+  mark.onmousedown = e => {
+    // Windows autoscroll can consume the middle button before auxclick.
+    if (e.button === 1) e.preventDefault();
+    modifiers.push([e.altKey, e.ctrlKey, e.metaKey, e.shiftKey]);
+  };
   window.token = crypto.randomUUID();
   bulk.onclick = () => {
     batch.hidden = !batch.hidden;
@@ -113,10 +135,118 @@ export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch 
   }
 </script>`;
 
+async function beforeDrag(evaluate) {
+  assert.deepEqual(await evaluate("() => [events, window.parcel]"),
+    [["mark", "mark", "twice:true", "menu", "hover"], "idle"]);
+}
+
+// These functions run in the temporary worker and page. Retain only stage
+// names, never command arguments, return values or event objects.
+export function observeDragCommands(id) {
+  const api = chrome.debugger;
+  const send = api.sendCommand;
+  const cdp = new Set();
+  const input = [];
+  const pending = new Set();
+  const intercepted = (source, method) => {
+    if (source.tabId === id && method === "Input.dragIntercepted") cdp.add(method);
+  };
+  api.onEvent.addListener(intercepted);
+  api.sendCommand = function (...args) {
+    const [source, method, params = {}] = args;
+    if (source.tabId !== id) return send.apply(this, args);
+    if (method === "Input.setInterceptDrags" || method === "Input.dispatchDragEvent") cdp.add(method);
+    if (method === "Runtime.callFunctionOn" && params?.awaitPromise) {
+      // A checked hover may still be waiting before or after mouse dispatch.
+      const fn = typeof params.functionDeclaration === "string" ? params.functionDeclaration : "";
+      const call = { stage: fn.includes(".checkElementStates(") ? "stable" :
+        fn.includes(".setupHitTargetInterceptor(") ? "setup" : fn.includes("h.stop()") ? "stop" : "runtime" };
+      const reply = send.apply(this, args);
+      pending.add(call);
+      const done = () => pending.delete(call);
+      reply.then(done, done);
+      return reply;
+    }
+    if (method !== "Input.dispatchMouseEvent" && method !== "Input.cancelDragging")
+      return send.apply(this, args);
+    const stage = method === "Input.cancelDragging" ? "cancel" :
+      params.type === "mouseMoved" && params.buttons === 1 ? "move" :
+      params.type === "mouseMoved" && !params.buttons ? "hover" :
+      params.type === "mousePressed" && params.button === "left" ? "down" :
+      params.type === "mouseReleased" && params.button === "left" ? "up" : "other";
+    const step = { stage, state: "throw" };
+    if (input.length < 6) input.push(step);
+    else if (input.length === 6) input.push({ stage: "more" });
+    const reply = send.apply(this, args);
+    step.state = "sent";
+    reply.then(() => { step.state = "ok"; }, () => { step.state = "error"; });
+    return reply;
+  };
+  globalThis.__asideProbe.finishDrag = () => {
+    api.sendCommand = send;
+    api.onEvent.removeListener(intercepted);
+    delete globalThis.__asideProbe.finishDrag;
+    return { cdp: [...cdp], input: input.map(step => step.state ? step.stage + "." + step.state : step.stage),
+      pending: pending.values().next().value?.stage };
+  };
+}
+
+export function observeDragEvents() {
+  const controller = new AbortController();
+  const dom = new Set();
+  const events = { mousedown: "down", mouseup: "up", dragstart: "start", dragover: "over", drop: "drop", dragend: "end" };
+  const listen = event => {
+    if (!event.isTrusted || dom.size >= 8) return;
+    if ((event.type === "mousedown" || event.type === "mouseup") && event.button !== 0) return;
+    const stage = event.type === "mousemove" ? (event.buttons & 1 ? "move" : "hover") : events[event.type];
+    const target = event.target.id;
+    dom.add(stage + "." + (target === "from" || target === "to" ? target : "other"));
+  };
+  for (const type of ["mousemove", ...Object.keys(events)])
+    window.addEventListener(type, listen, { capture: true, passive: true, signal: controller.signal });
+  window.__finishDrag = () => {
+    controller.abort();
+    delete window.__finishDrag;
+    return [...dom];
+  };
+}
+
+async function verifyDrag(evaluate, drag, daily) {
+  if (daily) await Promise.all([
+    daily.sw.evaluate(observeDragCommands, daily.target.tabId),
+    daily.target.page.evaluate(observeDragEvents),
+  ]);
+  const finishPage = () => daily.target.page.evaluate(() => ({ phase: window.parcel, dom: window.__finishDrag?.() }));
+  let confirmed = false;
+  let page;
+  try {
+    await drag();
+    confirmed = true;
+    assert.deepEqual(await evaluate("() => [window.parcel, events.at(-1) === 'drop:parcel']"), ["delivered", true]);
+    if (daily) {
+      page = await finishPage();
+      assert.equal(page.phase, "delivered");
+    }
+  } catch (error) {
+    // An issued action can have an unknown outcome. Never retry or send another MCP write.
+    if (daily) {
+      const observe = promise => Promise.race([promise.catch(() => undefined), delay(500, undefined, { ref: false })]);
+      const [observed, commands] = await Promise.all([
+        page ?? observe(finishPage()),
+        observe(daily.sw.evaluate(() => globalThis.__asideProbe.finishDrag())),
+      ]);
+      error.drag = { phase: observed?.phase ?? "unavailable", confirmed, dom: observed?.dom, ...commands };
+    }
+    throw error;
+  }
+  if (daily) await daily.sw.evaluate(() => globalThis.__asideProbe.finishDrag());
+}
+
 // Input dispatch can finish before the page has read the files. Compare the
 // entire new event sequence so an earlier delivery cannot satisfy a later one.
 async function trackFileEvents(evaluate) {
-  let offset = await evaluate("() => events.length");
+  let [offset, phase] = await evaluate("() => [events.length, window.parcel]");
+  assert.equal(phase, "delivered", "Unexpected drag event before file transfers");
   return async (...expected) => {
     const actual = await evaluate(`async () => { await window.fileReads; return events.slice(${offset}); }`);
     assert.deepEqual(actual, expected);
@@ -171,12 +301,11 @@ async function exerciseUpstreamPage(d, extractRef) {
   await call("browser_click", { element: "Record", target: mark, button: "left", doubleClick: true, modifiers: ["Shift"] });
   await call("browser_click", { target: "#mark", button: "right" });
   await call("browser_hover", { target: ref("button", "Pickup"), element: "Pickup" });
-  assert.deepEqual(await evaluate("() => events"), ["mark", "mark", "twice:true", "menu", "hover"]);
-  await call("browser_drag", {
+  await beforeDrag(evaluate);
+  await verifyDrag(evaluate, () => call("browser_drag", {
     startElement: "Pickup", startTarget: ref("button", "Pickup"),
     endElement: "Delivery", endTarget: ref("button", "Delivery"),
-  });
-  assert.equal(await evaluate("() => events.at(-1)"), "drop:parcel");
+  }));
   const fields = [
     ["textbox", "Note", "mail"],
     ["checkbox", "Send", "true"],
@@ -256,7 +385,7 @@ async function exerciseUpstreamPage(d, extractRef) {
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [130, 40]);
   const autoFile = /\[Screenshot[^\]]*\]\(([^)]+\.png)\)/.exec(shot.text);
   assert.ok(autoFile, "Missing auto-generated screenshot link");
-  assert.deepEqual(readFileSync(resolve(cwd, autoFile[1])), png);
+  assert.deepEqual(readFileSync(within(cwd, resolve(cwd, autoFile[1]))), png);
   const viewport = await raw("browser_take_screenshot");
   const bytes = Buffer.from(viewport.content.find(block => block.type === "image").data, "base64");
   assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [831, 612]);
@@ -422,8 +551,9 @@ async function prepareDaily(s, mode, url) {
   const { tracker, fixture, scratch, headed, McpClient, cliPath } = h;
   const userDataDir = join(scratch, "chrome");
   const { pairingCode } = h.setupProfile(userDataDir, scratch);
+  // A borrowed tab must start at the native window size so clearing emulation restores it.
   const { context, sw, extId, deskTabId, deskWindowId, browser } =
-    await h.launchProfile(tracker, fixture, { userDataDir, asideHome: scratch, headed });
+    await h.launchProfile(tracker, fixture, { userDataDir, asideHome: scratch, headed, viewport: null });
   console.log("  chrome=" + browser.pid);
   await h.pairViaPopup(context, extId, pairingCode, client, deskTabId, sw);
   const target = await h.openTrackedTab(context, sw, url, { activateDeskId: deskTabId });
@@ -431,6 +561,7 @@ async function prepareDaily(s, mode, url) {
   const tabs = () => sw.evaluate(async () => (await chrome.tabs.query({})).map(({ id, url, active }) => ({ id, url, active })));
   const before = await tabs();
   await installProbe(sw);
+  s.dailyWorker = sw;
   const daily = { target, tabs, context, sw, deskTabId };
   if (mode === "popup" || mode === "indexed-close") return daily;
   const fresh = new McpClient(scratch, tracker, cliPath, { cwd: scratch, trace });
@@ -472,8 +603,11 @@ async function prepareDaily(s, mode, url) {
 }
 
 async function claim(s, tabId, task) {
+  // DOMContentLoaded can precede the tab's transition out of "loading".
+  await s.h.waitUntil(() => s.dailyWorker.evaluate(async id => (await chrome.tabs.get(id)).status === "complete", tabId),
+    5000, 25, "Chrome did not finish loading the candidate " + tabId);
   const row = (await s.h.findAll(s.client)).tabs.find(t => t.tabId === tabId);
-  assert.ok(row?.tab && row.control, "Missing control candidate " + tabId);
+  assert.ok(row?.tab && row.control, "Missing control candidate " + tabId + " reason=" + (row?.reason ?? "absent"));
   const lease = await s.bind({ kind: "tab", task, tab: row.tab });
   assert.equal(lease.tabId, tabId);
   return lease;
@@ -503,7 +637,8 @@ async function guards(s, p) {
   assert.ok(s.client.rootRequests > 0, "Ignored the advertised root");
 }
 
-async function actions(s, p, observer) {
+async function actions(s, p, daily) {
+  const observer = daily?.target.page;
   const { snapshot, write, pointer, evaluate } = p;
   const read = file => readFileSync(join(s.root, file), "utf8");
   const save = path => ({ op: s.op(), path });
@@ -524,10 +659,10 @@ async function actions(s, p, observer) {
   await pointer(selector("#mark"), { kind: "click", button: "right" });
   const buttons = await snapshot();
   await pointer(ref(buttons, "button", "Pickup"), { kind: "hover" }, buttons);
-  assert.deepEqual(await evaluate("() => events"), ["mark", "mark", "twice:true", "menu", "hover"]);
+  await beforeDrag(evaluate);
   const drag = await snapshot();
-  await pointer(ref(drag, "button", "Pickup"), { kind: "drag", to: ref(drag, "button", "Delivery") }, drag);
-  assert.equal(await evaluate("() => events.at(-1)"), "drop:parcel");
+  const from = ref(drag, "button", "Pickup"), to = ref(drag, "button", "Delivery");
+  await verifyDrag(evaluate, () => pointer(from, { kind: "drag", to }, drag), daily);
   await pointer(selector("#mark"), { kind: "click", button: "middle", modifiers: ["Alt", "Control", "Meta"] });
   assert.deepEqual(await evaluate("() => [events.at(-1),modifiers.at(-1)]"), ["middle", [true, true, true, false]]);
   await pointer(selector("#mark"), { kind: "click", modifiers: ["ControlOrMeta"] });
@@ -709,7 +844,7 @@ async function mediaAndFiles(s, p, observer) {
     if (args.file) {
       assert.ok(file && file !== "auto");
       const path = resolve(s.root, file);
-      assert.ok(path.startsWith(s.root + "/"), "Screenshot is outside root");
+      within(s.root, path);
       if (args.file !== "auto") assert.equal(path, resolve(s.root, args.file));
       assert.deepEqual(readFileSync(path), bytes);
       files.set(path, bytes);
@@ -920,6 +1055,8 @@ async function popup(s, p, daily) {
   const before = await again.snapshot();
   await page.evaluate(() => window.close());
   await h.waitUntil(() => page.isClosed(), 5000, 50, "Receipt failed to close itself");
+  await h.waitUntil(() => daily.sw.evaluate(id => globalThis.__asideProbe.events.some(
+    e => e.method === "removed" && e.tabId === id), lease.tabId), 5000, 25, "Missing popup removal");
   await s.fail("snapshot", { tab: again.tab }, "TARGET_CLOSED");
   await rejectEdit(before);
   assert.ok(!(await s.status(next.task)).some(t => t.tab === again.tab));
@@ -1049,7 +1186,7 @@ export async function runParity(h, mode) {
       assert.equal(await page.evaluate("() => token"), await daily.target.page.evaluate(() => window.token));
     }
     await guards(s, page);
-    await actions(s, page, daily?.target.page);
+    await actions(s, page, daily);
     await prompts(s, page);
     await diagnostics(s, page);
     const artifacts = await mediaAndFiles(s, page, daily?.target.page);

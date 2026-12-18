@@ -25,7 +25,8 @@ const icons = Object.fromEntries([16, 20, 24, 32, 48, 128].map((size) => [size, 
 const manifest = {
   manifest_version: 3,
   name: 'Aside',
-  version,
+  version: version.split('-')[0],
+  ...(version.includes('-') ? { version_name: version.replace('-', ' ') } : {}),
   icons,
   description:
     'Let local agents organize tasks and work in your Chrome tabs. Stop or revoke access at any time.',

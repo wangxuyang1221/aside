@@ -1,0 +1,1008 @@
+{
+  "platforms": [
+    "windows",
+    "macos"
+  ],
+  "prerequisites": "锁版 Node、pnpm、完整 CfT 与独立 Profile。Windows 使用全新一次性 runner、空登记和候选包解压目录。桌面另用独占普通账户。",
+  "cleanup": "退出码为零，进程、监听端口、登记和私有状态残留为零。保留首轮结果。",
+  "suites": [
+    {
+      "mode": "doctor",
+      "args": [
+        "--doctor",
+        "--all"
+      ],
+      "cases": [
+        "stdio"
+      ]
+    },
+    {
+      "mode": "all",
+      "args": [
+        "--all"
+      ],
+      "cases": [
+        "stdio-tools-and-legacy-reject",
+        "isolated-context-boundaries",
+        "isolated-race-replay",
+        "isolated-parallel-and-cancel",
+        "isolated-policy-and-files",
+        "isolated-large-evaluate",
+        "isolated-large-trace",
+        "isolated-dialog-fill",
+        "isolated-dialog-evaluate",
+        "isolated-url-grant-bind",
+        "isolated-url-grant-navigate",
+        "isolated-grant-duplicate",
+        "isolated-sensitive-input",
+        "isolated-lifecycle-and-ref-guards",
+        "isolated-stop-during-follow",
+        "isolated-redirect-and-spa",
+        "isolated-wait-structured-role",
+        "isolated-stop-during-sync-code",
+        "isolated-sigkill-during-sync-code",
+        "isolated-disconnect-cleanup",
+        "attached-complete-discovery",
+        "attached-read-frozen-pages",
+        "attached-open-logged-in-result",
+        "attached-mixed-group-and-layout",
+        "attached-cross-connection-mutex-and-return",
+        "attached-redirect-spa-and-ref-guards",
+        "attached-beforeunload-draft-protection",
+        "attached-explicit-isolation",
+        "attached-direct-show",
+        "attached-show-user-interruption",
+        "attached-debugger-busy",
+        "attached-acquire-failure",
+        "attached-shared-foreground",
+        "attached-existing-group-and-continuation",
+        "attached-partial-seal",
+        "attached-partial-finish",
+        "attached-favorites-reorder-and-show-once",
+        "attached-shared-pending-action",
+        "attached-unknown-navigation-finish",
+        "attached-stop-inflight-retry",
+        "attached-stop-during-attach",
+        "attached-stop-during-getAll",
+        "attached-stop-during-create",
+        "attached-stop-during-follow-ready",
+        "attached-stop-during-follow-attach",
+        "attached-stop-after-follow-delivery",
+        "attached-concurrent-same-page",
+        "attached-closed-and-stale-candidate",
+        "attached-panel-page-task-and-pause",
+        "attached-popup-and-native-click",
+        "attached-existing-group-boundaries",
+        "attached-manual-move-keeps-control",
+        "attached-two-profiles-and-revoke"
+      ]
+    },
+    {
+      "mode": "parity",
+      "args": [
+        "--parity"
+      ],
+      "cases": [
+        "parity-catalog",
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached",
+        "parity-popup",
+        "parity-context-stop",
+        "parity-indexed-close"
+      ]
+    },
+    {
+      "mode": "journeys",
+      "args": [
+        "--journeys"
+      ],
+      "cases": [
+        "journey-ssh",
+        "journey-h5",
+        "journey-h5-samples"
+      ]
+    },
+    {
+      "mode": "rollout",
+      "args": [
+        "--rollout"
+      ],
+      "candidate": "macos",
+      "cases": [
+        "generation-upgrade-worker-restart-and-rollback"
+      ]
+    },
+    {
+      "mode": "benchmark",
+      "args": [
+        "--benchmark"
+      ],
+      "candidate": "macos",
+      "cases": [
+        "benchmark-three-pages"
+      ]
+    }
+  ],
+  "rows": [
+    {
+      "id": "P01",
+      "promise": "browser_close → end",
+      "verdict": "结束所指任务，释放调试器、保留原页/成果，清空临时隔离进程，兄弟任务不动",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P02",
+      "promise": "browser_resize → emulate",
+      "verdict": "观察者读取 831×612 视口，null 解除模拟，后台不改宿主窗口",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P03",
+      "promise": "browser_console_messages → trace",
+      "verdict": "页面及关联 worker，四档阈值、当前导航/完整历史、导出文件",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P04",
+      "promise": "browser_handle_dialog → respond",
+      "verdict": "同页 prompt 接受并回填、取消，alert / confirm，错事件号不应答",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P05",
+      "promise": "browser_emulate_media → emulate",
+      "verdict": "颜色、动态效果、强制颜色、对比度和媒体类型分别设置，省略保留、null 单项清除",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P06",
+      "promise": "browser_evaluate → evaluate",
+      "verdict": "页或元素函数，ref/selector，一般值、JSON 和字符串格式，授权路径落盘",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P07",
+      "promise": "browser_file_upload → respond",
+      "verdict": "真实 chooser 的取消、单选与多选，验证文件名和内容",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P08",
+      "promise": "browser_drop → respond",
+      "verdict": "目标元素接收多文件、按 MIME 传文本及组合，比较 DataTransfer 内容",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P09",
+      "promise": "browser_find → snapshot",
+      "verdict": "字面和正则、命中上限、ref、路径、相邻上下文、导出，深层框架命中",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P10",
+      "promise": "browser_fill_form → fill",
+      "verdict": "同次有序填 textbox、checkbox、radio、按标签的 combobox、slider，检查五值及失败前缀，另测分段长表",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P11",
+      "promise": "browser_press_key → keys",
+      "verdict": "聚焦控件或终端，End、组合键与逐键事件，焦点已换拒绝",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P12",
+      "promise": "browser_type → fill",
+      "verdict": "清空、整填、逐键输入、提交 Enter，确认事件顺序及多行",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P13",
+      "promise": "browser_navigate → navigate",
+      "verdict": "绝对地址、裸主机和 localhost 归一后按原规则检查，导航并可读取落地页",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P14",
+      "promise": "browser_navigate_back → navigate",
+      "verdict": "原文档历史后退，取回前页内容，无历史有明确结果",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P15",
+      "promise": "browser_network_requests → trace",
+      "verdict": "页面及关联 worker，静态开关、过滤、当前/全部、分页和导出，详情可寻址",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P16",
+      "promise": "browser_network_request → trace",
+      "verdict": "用稳定请求标识读整条或请求/响应的头/体四部分，按授权核对正文与导出",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P17",
+      "promise": "browser_run_code_unsafe → run_local",
+      "verdict": "显式本机信任后同一真实 Page 执行内联或文件函数、读回结果，阻塞可强杀",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P18",
+      "promise": "browser_take_screenshot → screenshot",
+      "verdict": "视口、元素、整页，PNG/JPEG/WebP、CSS/设备、透明背景、内联和导出的真实字节",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P19",
+      "promise": "browser_snapshot → snapshot",
+      "verdict": "完整树、目标子树、深度、边界框、ref、选择器、文件，必要时分页还原全文",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P20",
+      "promise": "browser_click → pointer",
+      "verdict": "左中右、双击、全部修饰键含 ControlOrMeta，ref/selector，验证真实事件",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P21",
+      "promise": "browser_drag → pointer",
+      "verdict": "起止元素各自解析，核查拖动事件和实际投递载荷",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P22",
+      "promise": "browser_hover → pointer",
+      "verdict": "悬停揭示控件，跨 frame 校验实际命中",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P23",
+      "promise": "browser_select_option → fill",
+      "verdict": "单选与多选，检查 DOM 终值和事件",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P24",
+      "promise": "browser_tabs → end",
+      "verdict": "另用 status 列出、bind.tab 接管原弹页、bind.new 建空白或指定页，fresh/shared/same 核对存储。证明过期时不得关闭，刷新后指定借页和新页都能真实移除",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "P25",
+      "promise": "browser_wait_for → snapshot",
+      "verdict": "仅等待时长、文本出现/消失、两者先到即返回、有上限可打断",
+      "observe": "官方 MCP、独立 DOM 事件、回包与文件字节",
+      "cases": [
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "A01",
+      "promise": "aside_status → status",
+      "verdict": "无浏览器也能查版本、已配对端与在线状态，指定任务查页面/占用/处置",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "stdio-tools-and-legacy-reject",
+        "attached-two-profiles-and-revoke",
+        "isolated-lifecycle-and-ref-guards"
+      ]
+    },
+    {
+      "id": "A02",
+      "promise": "aside_find → tabs",
+      "verdict": "跨 Profile、窗口、原生组、查询、分页、精确总数和覆盖状态，游标失效要显式",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-complete-discovery",
+        "attached-two-profiles-and-revoke"
+      ]
+    },
+    {
+      "id": "A03",
+      "promise": "aside_read → read",
+      "verdict": "原页前后台只读、分片续读，不激活、不附着、无可写 ref",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-read-frozen-pages",
+        "attached-shared-foreground"
+      ]
+    },
+    {
+      "id": "A04",
+      "promise": "aside_begin → begin",
+      "verdict": "日用或显式隔离，指定 Profile、普通/获准隐身、窗口，沿用组或命名着色新组",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-mixed-group-and-layout",
+        "attached-existing-group-and-continuation",
+        "attached-explicit-isolation"
+      ]
+    },
+    {
+      "id": "A05",
+      "promise": "aside_group → group",
+      "verdict": "候选与已管成员加组、移出、改名/色，跨窗与最后一项永久变化显式确认",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-mixed-group-and-layout",
+        "attached-existing-group-boundaries",
+        "attached-manual-move-keeps-control"
+      ]
+    },
+    {
+      "id": "A06",
+      "promise": "aside_claim → bind",
+      "verdict": "候选原位控制、仅布局成员升级，前后台与用户切换保持正确页",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-shared-foreground",
+        "attached-acquire-failure",
+        "attached-debugger-busy",
+        "attached-closed-and-stale-candidate"
+      ]
+    },
+    {
+      "id": "A07",
+      "promise": "aside_open → bind",
+      "verdict": "按任务/窗口后台新建，成果与临时分别处置，隔离任务显式新建可独享",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-open-logged-in-result",
+        "isolated-context-boundaries"
+      ]
+    },
+    {
+      "id": "A08",
+      "promise": "aside_keep → group",
+      "verdict": "单页保留，按精确成员集合封组成品，可选纳入借页，集合漂移不封",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-existing-group-and-continuation",
+        "attached-partial-seal"
+      ]
+    },
+    {
+      "id": "A09",
+      "promise": "aside_show → show",
+      "verdict": "成员展示一次，回读激活和聚焦，不持续强抢",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-direct-show",
+        "attached-show-user-interruption",
+        "attached-favorites-reorder-and-show-once"
+      ]
+    },
+    {
+      "id": "A10",
+      "promise": "aside_select → snapshot",
+      "verdict": "直接按已绑定的 T 选择此次读取对象，以该次 view 决定写对象。两页交替和并发时不切真焦点，不需全局选页",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "isolated-lifecycle-and-ref-guards",
+        "isolated-parallel-and-cancel",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "A11",
+      "promise": "aside_stop → end",
+      "verdict": "单成员/整任务抢占，保留日用页与布局，禁止静默再借",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-panel-page-task-and-pause",
+        "attached-stop-inflight-retry",
+        "attached-stop-during-attach",
+        "attached-stop-during-getAll",
+        "attached-stop-during-create",
+        "attached-stop-during-follow-ready",
+        "attached-stop-during-follow-attach",
+        "attached-stop-after-follow-delivery",
+        "isolated-stop-during-follow"
+      ]
+    },
+    {
+      "id": "A12",
+      "promise": "aside_receipt → receipt",
+      "verdict": "按原键查询，丢回包、终态或未知均不重放，断连后无控制权复生",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "isolated-race-replay",
+        "attached-cross-connection-mutex-and-return",
+        "attached-unknown-navigation-finish"
+      ]
+    },
+    {
+      "id": "A13",
+      "promise": "aside_release → end",
+      "verdict": "释放单成员，借页还原、成果保留、临时页按人机干预处置",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-cross-connection-mutex-and-return",
+        "attached-open-logged-in-result",
+        "isolated-context-boundaries"
+      ]
+    },
+    {
+      "id": "A14",
+      "promise": "aside_finish → end",
+      "verdict": "仅结束目标任务，逐成员交代实际去留和失败，重入不重复清理",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-partial-finish",
+        "attached-unknown-navigation-finish",
+        "isolated-lifecycle-and-ref-guards"
+      ]
+    },
+    {
+      "id": "A15",
+      "promise": "browser_snapshot → snapshot",
+      "verdict": "结构树、目标引用和一次性写证据，换文档拒旧证据",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-redirect-spa-and-ref-guards",
+        "isolated-lifecycle-and-ref-guards"
+      ]
+    },
+    {
+      "id": "A16",
+      "promise": "browser_wait → snapshot",
+      "verdict": "同页 text、role、host、path、url 全部条件同时满足，毫秒超时，返回新观测",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "isolated-wait-structured-role",
+        "parity-attached",
+        "parity-isolated"
+      ]
+    },
+    {
+      "id": "A17",
+      "promise": "browser_click → pointer",
+      "verdict": "单次消费、幂等点击，脚本驱动 links 与真实 popup 可追踪",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-popup-and-native-click",
+        "isolated-race-replay",
+        "parity-popup"
+      ]
+    },
+    {
+      "id": "A18",
+      "promise": "browser_type → fill",
+      "verdict": "按新鲜目标填入最长 65,536 字符并验证，重复键不再填",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-shared-foreground",
+        "isolated-sensitive-input",
+        "isolated-dialog-fill",
+        "parity-isolated"
+      ]
+    },
+    {
+      "id": "A19",
+      "promise": "browser_hover → pointer",
+      "verdict": "核对 revision 并悬停，过期目标不派发",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-favorites-reorder-and-show-once",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "A20",
+      "promise": "browser_select_option → fill",
+      "verdict": "单次消费，多值选择，重复请求不重复触发",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-shared-foreground",
+        "parity-attached",
+        "parity-isolated"
+      ]
+    },
+    {
+      "id": "A21",
+      "promise": "browser_navigate → navigate",
+      "verdict": "受写证据约束的同页 HTTP(S) 导航，受限目标拒绝",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "isolated-redirect-and-spa",
+        "attached-redirect-spa-and-ref-guards",
+        "attached-beforeunload-draft-protection"
+      ]
+    },
+    {
+      "id": "A22",
+      "promise": "browser_follow → navigate",
+      "verdict": "再次核链接身份和地址，原页或新后台页，成果/临时处置均可验",
+      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "cases": [
+        "attached-favorites-reorder-and-show-once",
+        "isolated-stop-during-follow",
+        "attached-stop-after-follow-delivery"
+      ]
+    },
+    {
+      "id": "R1",
+      "promise": "Contract",
+      "verdict": "全部入口的输入与成功、失败分支，三种协商版本、旧名拒绝、工具互引和权限表。成功缺必填结果、错误带 tabs、双信号冲突、本地拒绝、未知结果、缺图及截断必须失败关闭。锁版 SDK 与独立验证器都通过。说明 ≤250 字符，Pi 定向查清点和展示 ≤4,500 字符且可见分页与计数，单项类型在 Codex 不退化 unknown，记录混合和延迟发现，不能只测工具数",
+      "observe": "MCP SDK、独立目录指纹与官方 MCP",
+      "cases": [
+        "stdio",
+        "stdio-tools-and-legacy-reject",
+        "parity-catalog",
+        "parity-upstream",
+        "parity-isolated",
+        "parity-attached"
+      ]
+    },
+    {
+      "id": "R2",
+      "promise": "Catalog and focus",
+      "verdict": "同编号不同 Profile、隐身、默认离线、目录分页中插入/移走、过期和精确计数。先 active 后切窗、激活后被用户切走、最小化、系统拒绝、重放。核对前台 PID、实际窗口、激活次数和调试事件。后台非预期激活、组变动、改变窗口尺寸均为 0",
+      "observe": "系统前台、窗口、标签与激活事件",
+      "cases": [
+        "attached-two-profiles-and-revoke",
+        "attached-complete-discovery",
+        "attached-direct-show",
+        "attached-show-user-interruption"
+      ]
+    },
+    {
+      "id": "R3",
+      "promise": "Acquire and collaboration",
+      "verdict": "在 reserve 到 commit 的每个 await 前后注入终止、换页和失败。分别模拟可选子帧探测失败与必要根失败。原页文档、手工输入复读、无关字段草稿、表单控件、SPA/片段/同址重载/302、换位链接、跨源 iframe、popup、复用布局与迟到 attach。待处理 beforeunload 和兄弟页快照各 ≤5 秒，真实导航只一次",
+      "observe": "原文档、输入事件、DOM 与服务端计数",
+      "cases": [
+        "attached-beforeunload-draft-protection",
+        "attached-shared-pending-action",
+        "attached-shared-foreground",
+        "journey-ssh"
+      ]
+    },
+    {
+      "id": "R4",
+      "promise": "Perception and gesture",
+      "verdict": "真实 macOS 有头屏幕采集，沿用 100%/110% 和屏内裁切阳性对照。1×/2× DPR、纵向滚动 1,000、区域与设备图、遮罩、稳定页面、悬停重排、同尺寸换内容、透明挡层、缩略图和敏感区。旧路径阳性必须命中，静态新视口与区域闪烁 0。换算中心误差 ≤1 CSS px 且事件落在预期元素。动态桌面另测误拒、漏拒、重采和多帧延迟，禁止绕过守卫",
+      "observe": "独立窗口采集、DOM 坐标与真实像素",
+      "cases": [
+        "parity-attached",
+        "parity-isolated",
+        "journey-h5",
+        "journey-h5-samples"
+      ]
+    },
+    {
+      "id": "R5",
+      "promise": "Races and recovery",
+      "verdict": "两连接抢页、同页两写、异页并行、跨窗反向移动、seal 与新建、finish 与 attach、父停与子页发布、滚轮/点击的移动与按下之间停止。重复、同号异参、乱序、丢 ack、session 满、脚本取消、worker 重启、旧 scope 查据、Profile 丢失。按最后派发日志与页面计数判定，至少 100 个可重放调度种子，保留最小失败序列",
+      "observe": "回执、最终派发日志与页面计数",
+      "cases": [
+        "isolated-race-replay",
+        "isolated-parallel-and-cancel",
+        "attached-concurrent-same-page",
+        "attached-stop-inflight-retry"
+      ]
+    },
+    {
+      "id": "R6",
+      "promise": "Delivery and cleanup",
+      "verdict": "905 秒无 MCP 心跳仍可继续，空任务回收。借入、临时、结果、接手、单成员组、跨窗、续加、外部成员、自定义组颜色和名称、封存后手动调整、滚动恢复。命名隔离共享与跨任务隔离，阻塞、EOF、父进程 SIGKILL 与进程树强停。无遗留租约、进程、文件和监听",
+      "observe": "进程树、监听端口、原生组和实际播放进度",
+      "cases": [
+        "isolated-disconnect-cleanup",
+        "isolated-stop-during-sync-code",
+        "isolated-sigkill-during-sync-code",
+        "attached-partial-finish",
+        "parity-context-stop",
+        "parity-indexed-close",
+        "benchmark-three-pages"
+      ]
+    },
+    {
+      "id": "R7",
+      "promise": "Privacy and policy",
+      "verdict": "认证 URL、输入、嵌套框架、日志、对话框、失败栈、截图遮蔽、跨任务访问、网页伪指令。明确授权后自动填入与人工流程都要跑。拒绝换字段、错源、过期、重放、已停后的填入，默认输出和中间缓存无合成秘密。分别查模型可见数据、宿主存档及服务端受控范围。不得上传真实浏览数据",
+      "observe": "合成哨兵、工作目录差分、客户端与服务端记录",
+      "cases": [
+        "isolated-policy-and-files",
+        "isolated-sensitive-input",
+        "isolated-dialog-evaluate",
+        "isolated-grant-duplicate",
+        "isolated-url-grant-bind",
+        "isolated-url-grant-navigate",
+        "isolated-large-evaluate",
+        "isolated-large-trace"
+      ]
+    },
+    {
+      "id": "R8",
+      "promise": "Migration",
+      "verdict": "当前协议、历史基线和官方对照独立运行。覆盖清洁安装、旧登记缺失、版本混装、换发断点、撤销优先、暂停、离线端重连、整套退回。旧签名有拒绝或迁移断言，47 份行为逐项按独立真值核验",
+      "observe": "宿主登记、扩展面板、客户端重连和历史版本",
+      "cases": [
+        "stdio",
+        "attached-two-profiles-and-revoke",
+        "parity-catalog",
+        "generation-upgrade-worker-restart-and-rollback"
+      ]
+    }
+  ],
+  "lab": [
+    {
+      "id": "R1",
+      "tier": "preview",
+      "platform": "windows",
+      "browser": "stable",
+      "procedure": "真实客户端工具发现、安装、同名页原位点击、停止与重连",
+      "variants": [
+        "powershell-stdio",
+        "cmd-stdio",
+        "codex",
+        "pi"
+      ]
+    },
+    {
+      "id": "R3",
+      "tier": "preview",
+      "platform": "windows",
+      "browser": "stable",
+      "procedure": "无探针、无调试端口，真实面板手动配对，原文档协作、跨站、草稿与输入交接",
+      "variants": [
+        "stable-pair-bind-stop-revoke",
+        "ime-ctrl"
+      ]
+    },
+    {
+      "id": "R7",
+      "tier": "preview",
+      "platform": "windows",
+      "browser": "stable",
+      "procedure": "普通账户与文件隔离、授权管道、合成哨兵零泄漏，拒绝不明归属或外来登记",
+      "variants": [
+        "second-account",
+        "same-account-other-logon",
+        "registration-conflict",
+        "junction",
+        "symlink",
+        "defender-lock",
+        "fd3-41",
+        "fd3-65537",
+        "fd3-262143",
+        "fd3-rejections"
+      ]
+    },
+    {
+      "id": "R8",
+      "tier": "preview",
+      "platform": "windows",
+      "browser": "stable",
+      "procedure": "两份独立 v4 包升级、混装拒绝、重载与整套回退，卸载后无残留",
+      "variants": [
+        "clean-install",
+        "upgrade-interruption",
+        "rollback",
+        "offline-revoke",
+        "uninstall"
+      ]
+    },
+    {
+      "id": "R8",
+      "tier": "preview",
+      "platform": "windows",
+      "browser": "cft",
+      "procedure": "--rollout，ASIDE_WINDOWS_BASELINE 指向独立验过的另一份 v4 制品解压目录",
+      "variants": [
+        "v4-upgrade-rollback"
+      ]
+    },
+    {
+      "id": "R5",
+      "tier": "preview",
+      "platform": "windows",
+      "browser": "cft",
+      "procedure": "至少 100 种调度，停止受理至少 60 次且 P95 ≤250 ms，错页、重放和停止后新增写为零",
+      "variants": [
+        "stop-latency",
+        "schedule-seeds"
+      ]
+    },
+    {
+      "id": "R6",
+      "tier": "preview",
+      "platform": "windows",
+      "browser": "cft",
+      "procedure": "核验进程与目录归属，强停后 4 秒目标树退出、独立任务可用",
+      "variants": [
+        "job-before-assign",
+        "job-after-assign",
+        "helper-first",
+        "parent-kill",
+        "nested-job"
+      ]
+    },
+    {
+      "id": "R2",
+      "tier": "supported",
+      "platform": "windows",
+      "browser": "cft",
+      "procedure": "--attached --headed",
+      "variants": [
+        "foreground-interrupted",
+        "minimized",
+        "multiple-windows",
+        "incognito"
+      ]
+    },
+    {
+      "id": "R4",
+      "tier": "supported",
+      "platform": "windows",
+      "browser": "cft",
+      "procedure": "--screenshots",
+      "variants": [
+        "dpi-100-zoom-100",
+        "dpi-100-zoom-110",
+        "dpi-125-zoom-100",
+        "dpi-125-zoom-110",
+        "dpi-150-zoom-100",
+        "dpi-150-zoom-110",
+        "dpi-200-zoom-100",
+        "dpi-200-zoom-110"
+      ]
+    },
+    {
+      "id": "R4",
+      "tier": "supported",
+      "platform": "windows",
+      "browser": "cft",
+      "procedure": "--journeys，首轮至少 95/100，最多两次只读重观后 100/100，负样本误派发 0/100",
+      "variants": [
+        "h5-positive",
+        "h5-negative",
+        "continuous-change"
+      ]
+    },
+    {
+      "id": "R6",
+      "tier": "supported",
+      "platform": "windows",
+      "browser": "cft",
+      "procedure": "--watch",
+      "variants": [
+        "905s"
+      ]
+    },
+    {
+      "id": "R6",
+      "tier": "supported",
+      "platform": "windows",
+      "browser": "cft",
+      "procedure": "--benchmark，AB/BA 每项 30 轮，P95 与内存增量 ≤1.25 倍，首个 Windows 合格包需冻结绝对数据",
+      "variants": [
+        "ab-single",
+        "ba-single",
+        "ab-triple",
+        "ba-triple",
+        "parallel-500ms",
+        "blocked-5s"
+      ]
+    },
+    {
+      "id": "R5",
+      "tier": "preview",
+      "platform": "macos",
+      "browser": "cft",
+      "procedure": "至少 100 种调度，停止受理至少 60 次且 P95 ≤250 ms，错页、重放和停止后新增写为零",
+      "variants": [
+        "stop-latency",
+        "schedule-seeds"
+      ]
+    },
+    {
+      "id": "R6",
+      "tier": "preview",
+      "platform": "macos",
+      "browser": "cft",
+      "procedure": "核验进程与目录归属，强停后 4 秒目标树退出、独立任务可用",
+      "variants": [
+        "parent-kill"
+      ]
+    },
+    {
+      "id": "R2",
+      "tier": "supported",
+      "platform": "macos",
+      "browser": "cft",
+      "procedure": "--attached --headed",
+      "variants": [
+        "foreground-interrupted",
+        "minimized",
+        "multiple-windows",
+        "incognito"
+      ]
+    },
+    {
+      "id": "R4",
+      "tier": "supported",
+      "platform": "macos",
+      "browser": "cft",
+      "procedure": "--screenshots",
+      "variants": [
+        "dpi-200-zoom-100",
+        "dpi-200-zoom-110"
+      ]
+    },
+    {
+      "id": "R4",
+      "tier": "supported",
+      "platform": "macos",
+      "browser": "cft",
+      "procedure": "--journeys，首轮至少 95/100，最多两次只读重观后 100/100，负样本误派发 0/100",
+      "variants": [
+        "h5-positive",
+        "h5-negative",
+        "continuous-change"
+      ]
+    },
+    {
+      "id": "R6",
+      "tier": "supported",
+      "platform": "macos",
+      "browser": "cft",
+      "procedure": "--watch",
+      "variants": [
+        "905s"
+      ]
+    },
+    {
+      "id": "R6",
+      "tier": "supported",
+      "platform": "macos",
+      "browser": "cft",
+      "procedure": "--benchmark，AB/BA 每项 30 轮，P95 与内存增量 ≤1.25 倍，首个 Windows 合格包需冻结绝对数据",
+      "variants": [
+        "ab-single",
+        "ba-single",
+        "ab-triple",
+        "ba-triple",
+        "parallel-500ms",
+        "blocked-5s"
+      ]
+    },
+    {
+      "id": "R2",
+      "tier": "supported",
+      "platform": "windows",
+      "browser": "stable",
+      "procedure": "Windows 11 实机或合格 VM，独立 HWND、PID、窗口激活与显示器迁移观察",
+      "variants": [
+        "console-flash",
+        "foreground-denied",
+        "mixed-dpi"
+      ]
+    }
+  ]
+}

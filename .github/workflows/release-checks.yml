@@ -1,0 +1,69 @@
+name: Check release evidence
+
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        type: choice
+        options: [preview, supported]
+        required: true
+      source_run:
+        description: Successful manual Verify Aside run on this main commit
+        type: string
+        required: true
+      windows_sha256:
+        description: Reviewed Windows candidate SHA-256
+        type: string
+        required: true
+      mac_build:
+        description: Reviewed macOS comparison build SHA-256
+        type: string
+        required: true
+      lab:
+        description: Reviewed compact lab JSON without raw observations
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    environment: windows-release-review
+    timeout-minutes: 10
+    env:
+      PROOF_DIR: ${{ github.workspace }}/candidate
+      SOURCE_RUN: ${{ inputs.source_run }}
+    steps:
+      - name: Require a successful trusted candidate at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$SOURCE_RUN" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              .event == "workflow_dispatch" and .path == ".github/workflows/verify.yml" and
+              .head_branch == "main" and .head_sha == $sha and .run_attempt == 1 and
+              .conclusion == "success"' >/dev/null
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.22.2'
+          package-manager-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run }}
+          path: ${{ env.PROOF_DIR }}
+      - name: Match the exact candidate, independent builds and desktop observations
+        env:
+          TIER: ${{ inputs.tier }}
+          MAC_BUILD: ${{ inputs.mac_build }}
+          WINDOWS_SHA256: ${{ inputs.windows_sha256 }}
+          LAB_JSON: ${{ inputs.lab }}
+        run: node .agents/skills/verify-aside/ci/release.mjs

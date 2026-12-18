@@ -1,0 +1,89 @@
+name: Verify Aside
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      node:
+        type: string
+        required: true
+      channel:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aside-${{ github.event.pull_request.number || github.run_id }}-${{ inputs.node || 'locked' }}-${{ inputs.channel || 'locked' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    env:
+      CHANNEL: ${{ inputs.channel || 'locked' }}
+      ASIDE_CANDIDATE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.channel }}
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ env.ASIDE_CANDIDATE == 'true' && '0' || '1' }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ inputs.node || '22.22.2' }}
+          package-manager-cache: false
+      - name: Check the reviewed matrix and release controls
+        run: node --test .agents/skills/verify-aside/ci/controls.test.mjs
+      - name: Install the pinned package manager
+        shell: bash
+        run: |
+          npm install --global --ignore-scripts pnpm@11.9.0
+          test "$(pnpm --version)" = "11.9.0"
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: pnpm build
+      - name: Check the independent process, file and protocol controls
+        run: node --test .agents/skills/verify-aside/controls.test.mjs
+      - if: runner.os == 'Windows'
+        run: pnpm package:windows
+      - name: Install full Chrome for Testing
+        shell: bash
+        run: node .agents/skills/verify-aside/ci/browser.mjs "$CHANNEL"
+      - name: Verify discovery, pairing, policy, cleanup, parity and journeys
+        env:
+          ASIDE_DISPOSABLE_WINDOWS: ${{ runner.os == 'Windows' && '1' || '0' }}
+          ASIDE_RUNNER_TYPE: ${{ runner.environment }}
+        run: node .agents/skills/verify-aside/ci/run.mjs
+      - name: Record an incomplete run if preparation failed
+        if: failure() || cancelled()
+        shell: bash
+        run: |
+          node -e 'const fs = require("node:fs"), file = require("node:path").join(process.env.RUNNER_TEMP, "aside-proof.json")
+            if (!fs.existsSync(file)) fs.writeFileSync(file, JSON.stringify({result:"fail", phase:"preparation", commit:process.env.GITHUB_SHA}))'
+      - name: Retain only the sanitized verification summary
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: proof-${{ matrix.os }}-${{ env.CHANNEL }}-${{ inputs.node == 'lts/*' && 'lts' || inputs.node || 'locked' }}
+          path: ${{ runner.temp }}/aside-proof.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain the exact candidate for independent desktop acceptance
+        if: env.ASIDE_CANDIDATE == 'true' && runner.os == 'Windows'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-candidate
+          path: dist/aside-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14

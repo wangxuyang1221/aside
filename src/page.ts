@@ -272,7 +272,7 @@ export class Engine {
         const to = await this.obs.resolve(gesture.to)
         await validate()
         action.issue()
-        await locator.dragTo(to)
+        await locator.dragTo(to, { signal })
         return
       }
       guard(signal)

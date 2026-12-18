@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { foreground, nativeHosts, observe, verifyDoctor, windows } from "./windows.mjs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { readdirSync, statSync } from "node:fs";
@@ -50,6 +51,7 @@ export async function installProbe(sw) {
     const targets = chrome.debugger.getTargets.bind(chrome.debugger);
     chrome.debugger.getTargets = async () => (await targets()).map(target =>
       probe.failure && target.tabId === probe.failure.tabId ? { ...target, attached: probe.failure.busy } : target);
+    chrome.tabs.onRemoved.addListener(id => record("removed", id));
     chrome.tabs.onCreated.addListener(tab => record("created", tab.id));
     chrome.tabs.onActivated.addListener(info => record("active", info.tabId));
     chrome.windows.onFocusChanged.addListener(id => record("focus", null, id));
@@ -92,6 +94,7 @@ export async function installProbe(sw) {
 }
 
 export function foregroundApp(pid, activate) {
+  if (windows) return foreground().pid === pid;
   const script = `ObjC.import("AppKit");
     const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid});
     ${activate ? "app.activateWithOptions(2);" : ""}
@@ -108,7 +111,7 @@ export async function runScenarios(h) {
   const { baseUrl } = fixture;
   const mac = headed && process.platform === "darwin";
   const { browser } = h;
-  const front = () => !mac || (browser && foregroundApp(browser.pid, false));
+  const front = () => !headed || (browser && foregroundApp(browser.pid, false));
   async function focus(id) {
     if (mac) {
       verify(browser, "Could not identify this run's Chrome for Testing PID.");
@@ -124,7 +127,11 @@ export async function runScenarios(h) {
   const row = async (tabId, c = client, profile = profileId) => {
     const inventory = await findAll(c);
     const found = inventory.tabs.find(r => r.profile === profile && r.tabId === tabId);
-    verify(found, "Missing original tab " + tabId);
+    if (!found) {
+      const coverage = inventory.coverage.find(p => p.profile === profile);
+      const state = !coverage ? "absent" : coverage.online ? "online" : coverage.reason;
+      verify(false, "Missing original tab (profile=" + state + ", tabs=" + inventory.tabs.length + ")");
+    }
     return found;
   };
   const begin = async (args = {}, c = client) => (await c.callToolOk("begin", {
@@ -171,7 +178,7 @@ export async function runScenarios(h) {
   const noFocusChange = async id => {
     assert.equal((await getTabInfo(sw, id)).active, true, "Chrome activated a different tab");
     assert.equal((await getWindowInfo(sw, deskWindowId)).focused, true, "Window lost focus");
-    assert.ok(front(), "macOS switched away from Chrome for Testing");
+    assert.ok(front(), "The desktop switched away from Chrome for Testing");
     assert.deepEqual((await events()).filter(e => e.method === "active" && e.tabId !== id ||
       e.method === "focus" && e.detail !== deskWindowId), [], "Unexpected Chrome activation");
   };
@@ -268,6 +275,28 @@ export async function runScenarios(h) {
     verify(typeof ref === "string" && ref, "Missing groupRef for existing group.");
     return ref;
   };
+  if (windows && headed) await scenario("attached-windows-minimized", async () => {
+    const page = await open("/same");
+    await focus(deskTabId);
+    const { pid, hwnd } = foreground();
+    assert.equal(pid, browser.pid);
+    const set = state => sw.evaluate(([id, state]) => chrome.windows.update(id, { state }), [deskWindowId, state]);
+    const original = await sw.evaluate(async id => (await chrome.windows.get(id)).state, deskWindowId);
+    try {
+      await set("minimized");
+      observe("minimized", hwnd, pid);
+      await reset();
+      const task = await begin();
+      const lease = await claim(task, page.tabId);
+      await click(lease.tab);
+      await end(task);
+      assert.equal((await readPageState(page.page)).clickCount, 1);
+      assert.equal((await getTabInfo(sw, deskTabId)).active, true);
+      observe("minimized", hwnd, pid);
+      assert.deepEqual((await events()).filter(e => e.method === "focus" && e.detail === deskWindowId), []);
+    } finally { await set(original); }
+  });
+
   await scenario("attached-direct-show", async () => {
     const original = await open("/home");
     const id = original.tabId;
@@ -857,7 +886,10 @@ export async function runScenarios(h) {
       await peer.initialize();
       const clients = [client, peer];
       const tasks = await Promise.all(clients.map(c => begin({}, c)));
-      const candidates = await Promise.all(clients.map(c => row(tab.tabId, c)));
+      const candidates = await Promise.all(clients.map(async (c, i) => {
+        try { return await row(tab.tabId, c); }
+        catch (error) { throw new Error("Concurrent discovery " + (i + 1) + ": " + error.message); }
+      }));
       await peer.callToolError("bind", bindArgs(tasks[1], candidates[0].tab));
       await reset();
       const results = await Promise.all(clients.map((c, i) => c.callToolRaw("bind",
@@ -892,6 +924,8 @@ export async function runScenarios(h) {
     const old = target(await snap(original.tab));
     await reset();
     await a.page.close();
+    await waitUntil(async () => (await events()).some(e => e.method === "removed" && e.tabId === a.tabId),
+      5000, 25, "Chrome has not delivered the original tab removal");
     await client.callToolError("pointer", old, "TARGET_CLOSED");
     assert.equal((await readPageState(b.page)).clickCount, 0);
     await click(other.tab);
@@ -1078,9 +1112,29 @@ export async function runScenarios(h) {
       const b = await openTrackedTab(other.context, other.sw, baseUrl + "/same");
       const all = await findAll(peer, { limit: 2 });
       assert.deepEqual(all.coverage.filter(p => p.online).map(p => p.profile).sort(), [profileId, second].sort());
-      const sockets = readdirSync(asideHome).filter(f => f.endsWith(".sock")).map(f => statSync(join(asideHome, f)));
-      verify(sockets.length === 2 && sockets.every(s => s.isSocket() && !(s.mode & 0o077)), "Private per-profile socket missing.");
+      // Include a live executor so its cleanup helper is present in a standalone run too.
       const firstTask = await begin({}, peer);
+      if (windows) {
+        verifyDoctor([profileId, second]);
+        const hosts = nativeHosts(tracker.clients);
+        const pids = new Set(hosts.map(host => host.pid));
+        verify(pids.size === 2, "Missing native host processes for two profiles");
+        const pipes = readdirSync("\\\\.\\pipe\\").filter(name => /^aside-[a-f0-9]{64}$/i.test(name));
+        assert.equal(pipes.length, 2, "Expected one opaque named pipe per profile");
+        const pipeServers = observe("pipes", ...pipes).map(Number);
+        assert.equal(new Set(pipeServers).size, 2, "Expected two private named pipe servers");
+        for (const profile of [browser, other.browser]) {
+          const tree = h.listDescendantProcesses(profile.pid);
+          const launchers = tree.filter(row => hosts.some(host => row.pid === host.pid && row.birth === host.birth));
+          const servers = tree.filter(row => pipeServers.includes(row.pid));
+          assert.equal(launchers.length, 1, "Expected one host per Chrome instance");
+          assert.equal(servers.length, 1, "Missing named pipe in Chrome tree");
+          assert.equal(servers[0].ppid, launchers[0].pid, "Named pipe server is not a child of the registered host");
+        }
+      } else {
+        const sockets = readdirSync(asideHome).filter(f => f.endsWith(".sock")).map(f => statSync(join(asideHome, f)));
+        verify(sockets.length === 2 && sockets.every(s => s.isSocket() && !(s.mode & 0o077)), "Private per-profile socket missing.");
+      }
       const secondTask = await begin({ profile: second, window: other.deskWindowId }, peer);
       const wrong = await row(b.tabId, peer, second);
       await peer.callToolError("bind", bindArgs(firstTask, wrong.tab), "WRONG_PROFILE");
@@ -1122,7 +1176,7 @@ export async function runScenarios(h) {
       for (const args of [old, otherOld]) await peer.callToolError("pointer", args);
       assert.equal((await readPageState(a.page)).clickCount, 0);
       assert.equal((await readPageState(b.page)).clickCount, 1);
-      return "profiles=2, private sockets=2, clicks=0/1, revoked=2";
+      return "profiles=2, " + (windows ? "hosts=2" : "private sockets=2") + ", clicks=0/1, revoked=2";
     } finally {
       await peer.close();
       await other.context.close();

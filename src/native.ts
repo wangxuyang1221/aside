@@ -1,6 +1,5 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -10,7 +9,10 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { connect, createServer, type Socket } from 'node:net'
+import type { Duplex } from 'node:stream'
+import { home, win, windows, writeState } from './platform/windows.js'
+import { install, diagnose, uninstall as removeRegistration } from './platform/registration.js'
+import { openEndpoint, serveEndpoint } from './platform/transport.js'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -18,8 +20,15 @@ import { fileURLToPath } from 'node:url'
 
 import { Receiver, transmit } from './frames.js'
 
-const home = process.env.ASIDE_HOME || join(homedir(), '.aside')
-const endpoint = (profile: string) => join(home, profile.slice(0, 20) + '.sock')
+const endpoint = (profile: string) => windows
+  ? '\\\\.\\pipe\\aside-' + identity().mac('pipe', win().session(), profile)
+  : join(home, profile.slice(0, 20) + '.sock')
+function locked<T>(fn: () => T) {
+  return windows ? win().lock(fn) : fn()
+}
+function stateFile(path: string) {
+  return windows ? win().read(path, true) : readFileSync(path)
+}
 const keyPath = join(home, 'pair-v2')
 const hostName = 'dev.aside.bridge'
 const maxMessage = 16 * 1024 * 1024
@@ -33,6 +42,7 @@ function extensionOrigin() {
   return 'chrome-extension://' + id + '/'
 }
 function checkHome() {
+  if (windows) return win().home(home, false)
   const stat = lstatSync(home)
   if (!isAbsolute(home) || !stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o077)
     throw new Error('Aside requires a private, user-owned state directory (0700).')
@@ -40,6 +50,15 @@ function checkHome() {
 }
 
 export function setup(userData?: string) {
+  if (windows) {
+    if (userData !== undefined)
+      throw new Error('Windows registration belongs to the current user. Omit --user-data-dir.')
+    return locked(() => {
+      install(extensionOrigin())
+      if (!existsSync(keyPath)) writeState(keyPath, randomBytes(32), false)
+      return invite()
+    })
+  }
   const chrome = userData ?? join(homedir(), 'Library/Application Support/Google/Chrome')
   if (!isAbsolute(chrome) || !isAbsolute(home)) throw new Error('Use absolute paths.')
   const hosts = join(chrome, 'NativeMessagingHosts')
@@ -77,9 +96,37 @@ export function setup(userData?: string) {
     ) + '\n',
     { mode: 0o600 },
   )
+  return invite()
+}
+
+function invite() {
   const code = String(randomInt(100000, 1000000))
   put('pairing', { install: identity().install, code, expires: Date.now() + 900000 })
   return code
+}
+
+export function uninstall() {
+  removeRegistration(extensionOrigin())
+}
+export async function doctor() {
+  const report = diagnose(extensionOrigin())
+  try {
+    const { profiles, preferred } = registry()
+    report.paired = profiles.length
+    report.default = preferred
+    report.connections = await Promise.all(profiles.map(async (profile) => {
+      try {
+        const bridge = await connectBridge(profile, () => {}, () => {})
+        bridge.close()
+        return { profile, connected: true }
+      } catch {
+        return { profile, connected: false }
+      }
+    }))
+  } catch {
+    report.paired = 'unavailable — check state permissions and run setup'
+  }
+  return report
 }
 
 type Wire = Record<string, unknown>
@@ -92,6 +139,7 @@ export type Event = {
   result?: Wire
 }
 function put(name: string, data: unknown) {
+  if (windows) return writeState(join(home, name), JSON.stringify(data))
   const tmp = join(home, randomUUID())
   writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx' })
   renameSync(tmp, join(home, name))
@@ -99,14 +147,22 @@ function put(name: string, data: unknown) {
 
 function get(name: string) {
   const path = join(home, name)
-  if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf8'))
+  if (existsSync(path)) return JSON.parse(stateFile(path).toString())
 }
-function identity() {
-  checkHome()
-  const key = readFileSync(keyPath)
+type Identity = { install: string; mac: (...values: string[]) => string }
+let previous: { key: Buffer; identity: Identity } | undefined
+let hostHome: object | undefined
+function identity(): Identity {
+  if (!windows) checkHome()
+  const key = hostHome ? win().readKey(hostHome) : stateFile(keyPath)
   if (key.length !== 32) throw new Error('Invalid pairing data.')
+  // Recheck the protected file on every packet. Reuse derived values only
+  // while its bytes still match, including during a live key rotation.
+  if (previous?.key.equals(key)) return previous.identity
   const mac = (...values: string[]) => createHmac('sha256', key).update(JSON.stringify(values)).digest('hex')
-  return { mac, install: mac('installation').slice(0, 24) }
+  const identity = { mac, install: mac('installation').slice(0, 24) }
+  previous = { key, identity }
+  return identity
 }
 
 function preferredProfile(install: string): string | undefined {
@@ -134,6 +190,10 @@ export function setDefault(profile: string) {
 }
 
 export function revoke() {
+  if (windows) return locked(() => {
+    identity()
+    writeState(keyPath, randomBytes(32))
+  })
   checkHome()
   // Atomic key replacement invalidates every grant, including offline profiles.
   const temp = keyPath + '.' + randomUUID()
@@ -141,7 +201,7 @@ export function revoke() {
   renameSync(temp, keyPath)
 }
 
-function listen(socket: Socket, receive: (data: Record<string, any>) => void) {
+function listen(socket: Duplex, receive: (data: Record<string, any>) => void) {
   socket.on('error', () => socket.destroy())
   createInterface({ input: socket })
     .on('error', () => socket.destroy())
@@ -173,8 +233,9 @@ function writeNative(message: Wire) {
 
 export function host(origin: string) {
   if (origin !== extensionOrigin()) throw new Error('Invalid extension origin.')
+  if (windows) hostHome = win().pinHome(home)
   const { install, mac } = identity()
-  const peers = new Map<string, { send: (data: Wire) => void; socket: Socket }>()
+  const peers = new Map<string, { send: (data: Wire) => void; socket: Duplex }>()
   let profile = ''
   let approved = false
   let bound = false
@@ -197,7 +258,7 @@ export function host(origin: string) {
     const info = get('pairing')
     return info?.install === install && info.expires > Date.now() ? info.code : undefined
   }
-  const server = createServer((socket) => {
+  const server = serveEndpoint((socket) => {
     current()
     if (incompatible) {
       socket.end(JSON.stringify({ error: 'UPGRADE_REQUIRED' }) + '\n')
@@ -237,9 +298,7 @@ export function host(origin: string) {
       }
     })
     send({ challenge, version: 4 })
-  })
-  server.on('listening', () => {
-    chmodSync(endpoint(profile), 0o600)
+  }, () => {
     if (incompatible) return
     put('profile-' + install + '-' + profile, { profile, protocol: 4, state: 'confirmed' })
     bound = true
@@ -250,20 +309,6 @@ export function host(origin: string) {
       install,
       grant: mac('grant', accessScope, profile),
       isDefault,
-    })
-  })
-  // Probe a stale socket once. A live endpoint always wins.
-  let retried = false
-  server.on('error', (e: NodeJS.ErrnoException) => {
-    if (e.code !== 'EADDRINUSE' || retried) process.exit(1)
-    retried = true
-    const path = endpoint(profile)
-    const probe = connect(path, () => process.exit(1))
-    probe.on('error', (error) => {
-      if ((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED' || !lstatSync(path).isSocket())
-        process.exit(1)
-      unlinkSync(path)
-      server.listen(path)
     })
   })
   const receiver = new Receiver()
@@ -306,10 +351,14 @@ export function host(origin: string) {
       staged = false
       approved = true
     } else if (profile && !staged && !incompatible && !approved && packet.control === 'pair') {
-      if (!packet.code || packet.code !== invitation())
-        return writeNative({ control: 'invite', code: invitation() })
-      unlinkSync(join(home, 'pairing'))
-      approved = true
+      approved = locked(() => {
+        if (!packet.code || packet.code !== invitation()) return false
+        const path = join(home, 'pairing')
+        if (windows) win().remove(path)
+        else unlinkSync(path)
+        return true
+      })
+      if (!approved) return writeNative({ control: 'invite', code: invitation() })
     } else if (bound && packet.control === 'revoke') {
       revoke()
       return current()
@@ -349,7 +398,7 @@ export function host(origin: string) {
     }
   })
   process.stdin.on('end', () => {
-    if (server.listening) server.close()
+    server.close()
     process.exit()
   })
   process.stdout.on('error', () => process.exit(1))
@@ -367,7 +416,7 @@ export async function connectBridge(
 ): Promise<Bridge> {
   const { mac, install } = identity()
   const nonce = randomUUID()
-  const socket = connect(endpoint(profile))
+  const socket = await openEndpoint(endpoint(profile))
   const pending = new Map<string, (data: Wire) => void>()
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => socket.destroy(), 4000)

@@ -1,0 +1,35 @@
+name: Weekly compatibility
+
+on:
+  schedule:
+    - cron: '19 3 * * 2'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'pnpm-lock.yaml'
+      - 'package.json'
+      - 'native/**'
+      - 'src/platform/**'
+      - 'scripts/build-windows.*'
+      - 'scripts/package-windows.mjs'
+      - 'scripts/build-tool-catalog.mjs'
+      - 'src/tools.ts'
+      - 'src/catalog.ts'
+      - '.agents/skills/verify-aside/contracts.json'
+      - '.agents/skills/verify-aside/contract.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.13.0', 'lts/*']
+        channel: [Stable, Beta]
+    uses: ./.github/workflows/verify.yml
+    with:
+      node: ${{ matrix.node }}
+      channel: ${{ matrix.channel }}

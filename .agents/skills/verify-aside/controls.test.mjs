@@ -1,0 +1,204 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { aliveWindows, compileObserver, recordTree, registration, requireDisposable, windows, within } from "./windows.mjs";
+import { verifyResponseChecks } from "./contract.mjs";
+import { observeDragCommands, observeDragEvents, parcelPhase } from "./parity.mjs";
+
+test("P21 requires one trusted pickup and one correctly addressed, trusted parcel drop", () => {
+  const start = { type: "dragstart", target: { id: "from" }, isTrusted: true };
+  const drop = { type: "drop", target: { id: "to" }, isTrusted: true,
+    dataTransfer: { getData: type => type === "text/plain" ? "parcel" : "" } };
+  const phase = (...events) => events.reduce(parcelPhase, "idle");
+  assert.equal(phase(start), "started");
+  assert.equal(phase(start, drop), "delivered");
+  for (const sequence of [
+    [drop], [drop, start, drop], [start, start, drop], [start, drop, drop], [start, drop, start, drop],
+    [{ ...start, isTrusted: false }, drop], [start, { ...drop, isTrusted: false }],
+    [{ ...start, target: drop.target }, drop], [start, { ...drop, target: start.target }],
+    [start, { ...drop, dataTransfer: { getData: () => "other" } }],
+  ]) assert.notEqual(phase(...sequence), "delivered");
+});
+
+test("P21 tracks same-tab sends and independent replies without replacing or retrying commands", async () => {
+  const probe = {};
+  const listeners = new Set();
+  const replies = [];
+  function sendCommand() {
+    const reply = Promise.withResolvers();
+    replies.push(reply);
+    return reply.promise;
+  }
+  const api = { sendCommand, onEvent: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) } };
+  runInNewContext(`(${observeDragCommands})(7)`, { chrome: { debugger: api }, __asideProbe: probe });
+  function mouse(type, buttons, tabId = 7) {
+    const params = Object.freeze({ type, button: "left", buttons, x: 12345, y: 56789, detail: "secret" });
+    const result = api.sendCommand({ tabId }, "Input.dispatchMouseEvent", params);
+    assert.equal(result, replies.at(-1).promise);
+  }
+  mouse("mousePressed", 1, 8);
+  for (const fn of listeners) fn({ tabId: 8 }, "Input.dragIntercepted");
+  mouse("mouseMoved", 0);
+  mouse("mousePressed", 1);
+  mouse("mouseMoved", 1);
+  mouse("mouseReleased", 0);
+  api.sendCommand({ tabId: 7 }, "Runtime.callFunctionOn", { awaitPromise: true, functionDeclaration: "h.stop() /* secret */" });
+  api.sendCommand({ tabId: 7 }, "Input.cancelDragging");
+  replies[2].resolve("secret");
+  replies[1].resolve();
+  replies[4].reject(Error("secret"));
+  replies[6].resolve();
+  await Promise.resolve();
+  const snapshot = structuredClone(probe.finishDrag());
+  assert.deepEqual(snapshot, { cdp: [], input: ["hover.ok", "down.ok", "move.sent", "up.error", "cancel.ok"], pending: "stop" });
+  assert.equal(api.sendCommand, sendCommand);
+  assert.equal(listeners.size, 0);
+  assert.equal(replies.length, 7);
+});
+
+test("P21 observes only trusted DOM stages, including off-target presses and held moves", () => {
+  const handlers = {};
+  const window = { parcel: "idle", addEventListener(type, fn, options) {
+    assert.ok(options.capture && options.passive);
+    handlers[type] = fn;
+    options.signal.addEventListener("abort", () => delete handlers[type]);
+  } };
+  runInNewContext(`(${observeDragEvents})()`, { window, AbortController });
+  const emit = (type, id, buttons = 0, isTrusted = true) =>
+    handlers[type]({ type, target: { id }, buttons, isTrusted, button: 0 });
+  emit("mousedown", "from", 1, false);
+  emit("mousedown", "secret", 1);
+  emit("mousemove", "to");
+  emit("mousemove", "to", 1);
+  emit("dragstart", "from", 1);
+  emit("drop", "to", 0, false);
+  emit("mouseup", "to");
+  assert.deepEqual(structuredClone(window.__finishDrag()), ["down.other", "hover.to", "move.to", "start.from", "up.to"]);
+  assert.equal(window.parcel, "idle");
+  assert.deepEqual(handlers, {});
+});
+
+test("the disposable-account declaration is explicit", () => {
+  for (const value of [undefined, "", "true", "0", "1 "])
+    assert.throws(() => requireDisposable({ ASIDE_DISPOSABLE_WINDOWS: value }));
+  requireDisposable({ ASIDE_DISPOSABLE_WINDOWS: "1" });
+});
+
+test("a recycled PID must belong to separate samples and the previous process must have exited", () => {
+  const history = new Map();
+  const row = birth => [42, 1, birth, 1024, "chrome.exe"].join("\t");
+  const first = "134100000000000001", second = "134100000000000002";
+  recordTree([row(first)], history);
+  assert.throws(() => recordTree([row(first), row(second)], history), /Duplicate PID/);
+  assert.throws(() => recordTree([row(second)], history, () => [42]), /Conflicting live/);
+  assert.equal(history.get(42), first);
+  recordTree([row(second)], history, (pids, prior) => {
+    assert.deepEqual(pids, [42]);
+    assert.equal(prior.get(42), first);
+    return [];
+  });
+  assert.equal(history.get(42), second);
+});
+
+test("an inaccessible PID requires a verified later creation time", { skip: !windows }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "aside-identity-"));
+  try {
+    compileObserver(dir, { restrictedControl: true });
+    // Keep one live process across both the readable and denied probes.
+    writeFileSync(join(dir, "Restricted.cs"), `
+using System;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+class Restricted {
+    [DllImport("advapi32", SetLastError = true)]
+    static extern bool SetKernelObjectSecurity(IntPtr handle, int info, byte[] descriptor);
+    [DllImport("kernel32")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool GetProcessTimes(IntPtr handle, out long created, out long end, out long kernel, out long user);
+    static string ReadCommand() {
+        var command = System.Threading.Tasks.Task.Factory.StartNew(() => Console.ReadLine());
+        if (!command.Wait(30000)) throw new TimeoutException();
+        return command.Result;
+    }
+    static void Main() {
+        long birth, end, kernel, user;
+        if (!GetProcessTimes(GetCurrentProcess(), out birth, out end, out kernel, out user))
+            throw new System.ComponentModel.Win32Exception();
+        Console.WriteLine(birth);
+        if (ReadCommand() != "restrict") return;
+        var sd = new RawSecurityDescriptor("D:(D;;0x00101001;;;WD)(A;;GA;;;OW)");
+        var bytes = new byte[sd.BinaryLength];
+        sd.GetBinaryForm(bytes, 0);
+        if (!SetKernelObjectSecurity(GetCurrentProcess(), 4, bytes)) throw new System.ComponentModel.Win32Exception();
+        Console.WriteLine("restricted");
+        ReadCommand();
+    }
+}`);
+    const compiler = join(process.env.SystemRoot, "Microsoft.NET/Framework64/v4.0.30319/csc.exe");
+    const build = spawnSync(compiler, ["/nologo", "/platform:x64", "Restricted.cs"],
+      { cwd: dir, windowsHide: true, encoding: "utf8", timeout: 30000 });
+    assert.equal(build.status, 0, build.error?.message || build.stdout || build.stderr);
+    const child = spawn(join(dir, "Restricted.exe"), [], { windowsHide: true, stdio: ["pipe", "pipe", "inherit"] });
+    const done = once(child, "close");
+    try {
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const { value: line } = await lines.next();
+      assert.match(line, /^\d+$/);
+      const birth = BigInt(line);
+      const probe = time => aliveWindows([child.pid], new Map([[child.pid, String(time)]]));
+      assert.deepEqual(probe(birth), [child.pid]);
+      child.stdin.write("restrict\n");
+      assert.equal((await lines.next()).value, "restricted");
+      const denied = time => assert.throws(() => probe(time),
+        new RegExp(`cannot confirm PID reuse: ${child.pid}:${time} observed=${birth}\\b`));
+      denied(birth);
+      denied(birth + 1n);
+      const warning = t.mock.method(console, "warn");
+      assert.deepEqual(probe(birth - 1n), []);
+      assert.deepEqual(warning.mock.calls.map(call => call.arguments), [
+        [`Confirmed PID reuse after access denial: ${child.pid}:${birth - 1n} -> ${birth}`],
+      ]);
+      denied(birth);
+    } finally {
+      child.stdin.end();
+      assert.equal((await done)[0], 0);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("registry observations require four views and one consistent user path", () => {
+  const entries = (...values) => ["CurrentUser/Registry32", "CurrentUser/Registry64",
+    "LocalMachine/Registry32", "LocalMachine/Registry64"].map((name, i) =>
+      name + " " + (values[i] === undefined ? "-" : Buffer.from(values[i]).toString("base64")));
+  assert.equal(registration(entries()), undefined);
+  assert.equal(registration(entries("owned", "owned")), "owned");
+  assert.equal(registration(entries(undefined, "owned")), "owned");
+  assert.throws(() => registration(entries().slice(1)));
+  assert.throws(() => registration(entries("owned", "other")));
+  assert.throws(() => registration(entries("")));
+  assert.throws(() => registration(entries(undefined, undefined, "foreign")));
+});
+
+test("exports must resolve inside the actual root", () => {
+  const dir = mkdtempSync(join(windows ? tmpdir() : "/tmp", "aside-control-"));
+  try {
+    const root = join(dir, "root"), sibling = root + "-other";
+    for (const d of [root, sibling]) {
+      mkdirSync(d);
+      writeFileSync(join(d, "字.txt"), "fixture");
+    }
+    symlinkSync(sibling, join(root, "link"), windows ? "junction" : "dir");
+    within(root, join(root, "字.txt"));
+    assert.throws(() => within(root, join(sibling, "字.txt")));
+    assert.throws(() => within(root, join(root, "link", "字.txt")));
+    assert.throws(() => within(root, root));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the pinned v4 oracle rejects malformed successes and errors", verifyResponseChecks);
