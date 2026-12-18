@@ -140,40 +140,102 @@ async function beforeDrag(evaluate) {
     [["mark", "mark", "twice:true", "menu", "hover"], "idle"]);
 }
 
+// These functions run in the temporary worker and page. Retain only stage
+// names, never command arguments, return values or event objects.
+export function observeDragCommands(id) {
+  const api = chrome.debugger;
+  const send = api.sendCommand;
+  const cdp = new Set();
+  const input = [];
+  const pending = new Set();
+  const intercepted = (source, method) => {
+    if (source.tabId === id && method === "Input.dragIntercepted") cdp.add(method);
+  };
+  api.onEvent.addListener(intercepted);
+  api.sendCommand = function (...args) {
+    const [source, method, params = {}] = args;
+    if (source.tabId !== id) return send.apply(this, args);
+    if (method === "Input.setInterceptDrags" || method === "Input.dispatchDragEvent") cdp.add(method);
+    if (method === "Runtime.callFunctionOn" && params?.awaitPromise) {
+      // A checked hover may still be waiting before or after mouse dispatch.
+      const fn = typeof params.functionDeclaration === "string" ? params.functionDeclaration : "";
+      const call = { stage: fn.includes(".checkElementStates(") ? "stable" :
+        fn.includes(".setupHitTargetInterceptor(") ? "setup" : fn.includes("h.stop()") ? "stop" : "runtime" };
+      const reply = send.apply(this, args);
+      pending.add(call);
+      const done = () => pending.delete(call);
+      reply.then(done, done);
+      return reply;
+    }
+    if (method !== "Input.dispatchMouseEvent" && method !== "Input.cancelDragging")
+      return send.apply(this, args);
+    const stage = method === "Input.cancelDragging" ? "cancel" :
+      params.type === "mouseMoved" && params.buttons === 1 ? "move" :
+      params.type === "mouseMoved" && !params.buttons ? "hover" :
+      params.type === "mousePressed" && params.button === "left" ? "down" :
+      params.type === "mouseReleased" && params.button === "left" ? "up" : "other";
+    const step = { stage, state: "throw" };
+    if (input.length < 6) input.push(step);
+    else if (input.length === 6) input.push({ stage: "more" });
+    const reply = send.apply(this, args);
+    step.state = "sent";
+    reply.then(() => { step.state = "ok"; }, () => { step.state = "error"; });
+    return reply;
+  };
+  globalThis.__asideProbe.finishDrag = () => {
+    api.sendCommand = send;
+    api.onEvent.removeListener(intercepted);
+    delete globalThis.__asideProbe.finishDrag;
+    return { cdp: [...cdp], input: input.map(step => step.state ? step.stage + "." + step.state : step.stage),
+      pending: pending.values().next().value?.stage };
+  };
+}
+
+export function observeDragEvents() {
+  const controller = new AbortController();
+  const dom = new Set();
+  const events = { mousedown: "down", mouseup: "up", dragstart: "start", dragover: "over", drop: "drop", dragend: "end" };
+  const listen = event => {
+    if (!event.isTrusted || dom.size >= 8) return;
+    if ((event.type === "mousedown" || event.type === "mouseup") && event.button !== 0) return;
+    const stage = event.type === "mousemove" ? (event.buttons & 1 ? "move" : "hover") : events[event.type];
+    const target = event.target.id;
+    dom.add(stage + "." + (target === "from" || target === "to" ? target : "other"));
+  };
+  for (const type of ["mousemove", ...Object.keys(events)])
+    window.addEventListener(type, listen, { capture: true, passive: true, signal: controller.signal });
+  window.__finishDrag = () => {
+    controller.abort();
+    delete window.__finishDrag;
+    return [...dom];
+  };
+}
+
 async function verifyDrag(evaluate, drag, daily) {
-  // Use the existing command probe and a passive listener on the same tab.
-  if (daily) await daily.sw.evaluate(id => {
-    const probe = globalThis.__asideProbe;
-    const offset = probe.events.length;
-    const intercepted = (source, method) => {
-      if (source.tabId === id && method === "Input.dragIntercepted")
-        probe.events.push({ method, tabId: id });
-    };
-    chrome.debugger.onEvent.addListener(intercepted);
-    probe.finishDrag = () => {
-      chrome.debugger.onEvent.removeListener(intercepted);
-      delete probe.finishDrag;
-      const names = probe.events.slice(offset).filter(e => e.tabId === id)
-        .map(e => e.method === "sendCommand" ? e.detail : e.method)
-        .filter(name => ["Input.setInterceptDrags", "Input.dragIntercepted", "Input.dispatchDragEvent"].includes(name));
-      return [...new Set(names)];
-    };
-  }, daily.target.tabId);
+  if (daily) await Promise.all([
+    daily.sw.evaluate(observeDragCommands, daily.target.tabId),
+    daily.target.page.evaluate(observeDragEvents),
+  ]);
+  const finishPage = () => daily.target.page.evaluate(() => ({ phase: window.parcel, dom: window.__finishDrag?.() }));
   let confirmed = false;
+  let page;
   try {
     await drag();
     confirmed = true;
     assert.deepEqual(await evaluate("() => [window.parcel, events.at(-1) === 'drop:parcel']"), ["delivered", true]);
-    if (daily) assert.equal(await daily.target.page.evaluate(() => window.parcel), "delivered");
+    if (daily) {
+      page = await finishPage();
+      assert.equal(page.phase, "delivered");
+    }
   } catch (error) {
     // An issued action can have an unknown outcome. Never retry or send another MCP write.
     if (daily) {
       const observe = promise => Promise.race([promise.catch(() => undefined), delay(500, undefined, { ref: false })]);
-      const [phase, cdp] = await Promise.all([
-        observe(daily.target.page.evaluate(() => window.parcel)),
+      const [observed, commands] = await Promise.all([
+        page ?? observe(finishPage()),
         observe(daily.sw.evaluate(() => globalThis.__asideProbe.finishDrag())),
       ]);
-      error.drag = { phase: phase ?? "unavailable", confirmed, cdp };
+      error.drag = { phase: observed?.phase ?? "unavailable", confirmed, dom: observed?.dom, ...commands };
     }
     throw error;
   }

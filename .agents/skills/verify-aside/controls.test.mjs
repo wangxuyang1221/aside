@@ -3,12 +3,13 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { aliveWindows, compileObserver, recordTree, registration, requireDisposable, windows, within } from "./windows.mjs";
 import { verifyResponseChecks } from "./contract.mjs";
-import { parcelPhase } from "./parity.mjs";
+import { observeDragCommands, observeDragEvents, parcelPhase } from "./parity.mjs";
 
 test("P21 requires one trusted pickup and one correctly addressed, trusted parcel drop", () => {
   const start = { type: "dragstart", target: { id: "from" }, isTrusted: true };
@@ -23,6 +24,64 @@ test("P21 requires one trusted pickup and one correctly addressed, trusted parce
     [{ ...start, target: drop.target }, drop], [start, { ...drop, target: start.target }],
     [start, { ...drop, dataTransfer: { getData: () => "other" } }],
   ]) assert.notEqual(phase(...sequence), "delivered");
+});
+
+test("P21 tracks same-tab sends and independent replies without replacing or retrying commands", async () => {
+  const probe = {};
+  const listeners = new Set();
+  const replies = [];
+  function sendCommand() {
+    const reply = Promise.withResolvers();
+    replies.push(reply);
+    return reply.promise;
+  }
+  const api = { sendCommand, onEvent: { addListener: fn => listeners.add(fn), removeListener: fn => listeners.delete(fn) } };
+  runInNewContext(`(${observeDragCommands})(7)`, { chrome: { debugger: api }, __asideProbe: probe });
+  function mouse(type, buttons, tabId = 7) {
+    const params = Object.freeze({ type, button: "left", buttons, x: 12345, y: 56789, detail: "secret" });
+    const result = api.sendCommand({ tabId }, "Input.dispatchMouseEvent", params);
+    assert.equal(result, replies.at(-1).promise);
+  }
+  mouse("mousePressed", 1, 8);
+  for (const fn of listeners) fn({ tabId: 8 }, "Input.dragIntercepted");
+  mouse("mouseMoved", 0);
+  mouse("mousePressed", 1);
+  mouse("mouseMoved", 1);
+  mouse("mouseReleased", 0);
+  api.sendCommand({ tabId: 7 }, "Runtime.callFunctionOn", { awaitPromise: true, functionDeclaration: "h.stop() /* secret */" });
+  api.sendCommand({ tabId: 7 }, "Input.cancelDragging");
+  replies[2].resolve("secret");
+  replies[1].resolve();
+  replies[4].reject(Error("secret"));
+  replies[6].resolve();
+  await Promise.resolve();
+  const snapshot = structuredClone(probe.finishDrag());
+  assert.deepEqual(snapshot, { cdp: [], input: ["hover.ok", "down.ok", "move.sent", "up.error", "cancel.ok"], pending: "stop" });
+  assert.equal(api.sendCommand, sendCommand);
+  assert.equal(listeners.size, 0);
+  assert.equal(replies.length, 7);
+});
+
+test("P21 observes only trusted DOM stages, including off-target presses and held moves", () => {
+  const handlers = {};
+  const window = { parcel: "idle", addEventListener(type, fn, options) {
+    assert.ok(options.capture && options.passive);
+    handlers[type] = fn;
+    options.signal.addEventListener("abort", () => delete handlers[type]);
+  } };
+  runInNewContext(`(${observeDragEvents})()`, { window, AbortController });
+  const emit = (type, id, buttons = 0, isTrusted = true) =>
+    handlers[type]({ type, target: { id }, buttons, isTrusted, button: 0 });
+  emit("mousedown", "from", 1, false);
+  emit("mousedown", "secret", 1);
+  emit("mousemove", "to");
+  emit("mousemove", "to", 1);
+  emit("dragstart", "from", 1);
+  emit("drop", "to", 0, false);
+  emit("mouseup", "to");
+  assert.deepEqual(structuredClone(window.__finishDrag()), ["down.other", "hover.to", "move.to", "start.from", "up.to"]);
+  assert.equal(window.parcel, "idle");
+  assert.deepEqual(handlers, {});
 });
 
 test("the disposable-account declaration is explicit", () => {

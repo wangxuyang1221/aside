@@ -74,7 +74,7 @@ function diagnostic(data, allowDrag) {
   }
   if (Array.isArray(frames))
     result.frames = frames.filter(value => typeof value === "string" && frame.test(value)).slice(0, 10);
-  const { phase, confirmed, cdp } = data?.drag ?? {};
+  const { phase, confirmed, cdp, input, dom, pending } = data?.drag ?? {};
   if (allowDrag && typeof confirmed === "boolean" && [
     "idle", "started", "delivered", "untrusted", "wrong-source", "wrong-target",
     "wrong-payload", "unexpected-start", "unexpected-drop", "unavailable",
@@ -82,7 +82,16 @@ function diagnostic(data, allowDrag) {
     result.drag = { phase, confirmed };
     const names = ["Input.setInterceptDrags", "Input.dragIntercepted", "Input.dispatchDragEvent"];
     if (Array.isArray(cdp) && cdp.length <= names.length && cdp.every(name => names.includes(name)))
-      result.drag.cdp = cdp;
+      result.drag.cdp = [...cdp];
+    if (Array.isArray(input) && input.length <= 7 && input.every((step, index) => index === 6 ?
+      step === "more" : typeof step === "string" && /^(hover|down|move|up|cancel|other)\.(sent|ok|error|throw)$/.test(step)))
+      result.drag.input = [...input];
+    if (Array.isArray(dom) && dom.length <= 8 && dom.every(step =>
+      typeof step === "string" && /^(hover|down|move|up|start|over|drop|end)\.(from|to|other)$/.test(step)))
+      result.drag.dom = [...dom];
+    if (["stable", "setup", "stop", "runtime"].includes(pending)) result.drag.pending = pending;
+    // Keep the stage evidence inside the existing child diagnostic limit.
+    while (result.frames?.length && JSON.stringify(result).length + 5 > 512) result.frames.pop();
   }
   return result;
 }

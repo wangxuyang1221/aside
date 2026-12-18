@@ -223,7 +223,8 @@ test("P21 evidence is bounded, attached-only and never turns an unconfirmed deli
     "DIAG " + JSON.stringify(data) + "\nFAIL parity-" + arm + " (5000ms): P21 drag failed", 1);
   const cdp = ["Input.setInterceptDrags", "Input.dragIntercepted", "Input.dispatchDragEvent"];
   for (const phase of ["idle", "started", "delivered", "unavailable"]) {
-    const drag = { phase, confirmed: false, cdp };
+    const drag = { phase, confirmed: false, cdp, input: ["hover.ok", "down.ok", "move.sent", "cancel.error"],
+      dom: ["hover.from", "down.from", "move.to"], pending: "stable" };
     const data = caseDiagnostic({ drag: { ...drag, args: "secret" },
       message: 'Expected pointer to succeed, got error: {"code":"WAIT_TIMEOUT","stage":"secret","effect":"unknown"}' });
     assert.deepEqual(data, { kind: "product-error", code: "WAIT_TIMEOUT", frames: [], drag });
@@ -231,10 +232,23 @@ test("P21 evidence is bounded, attached-only and never turns an unconfirmed deli
     assert.equal(report(data).result, "fail");
     assert.equal(report(data, "isolated").diagnostics[0].drag, undefined);
   }
+  const drag = { phase: "unexpected-start", confirmed: false, cdp, pending: "runtime",
+    input: [...Array(6).fill("cancel.throw"), "more"], dom: Array(8).fill("hover.other") };
+  const stack = Array.from({ length: 10 }, (_, i) =>
+    "    at " + new URL("../parity.mjs", import.meta.url).href + ":1000" + i + ":1").join("\n");
+  const longest = caseDiagnostic({ kind: "mcp-timeout", method: "tools/call", tool: "pointer", timeoutMs: 30000, stack, drag });
+  assert.ok(("DIAG " + JSON.stringify(longest)).length <= 512);
+  assert.deepEqual(report(longest).diagnostics[0].drag, drag);
   for (const invalid of [{ phase: "secret" }, { confirmed: "secret" }, { cdp: ["secret"] },
-    { cdp: [cdp, "secret"] }, { cdp: [...cdp, "secret"] }, { args: "secret" }]) {
+    { cdp: [cdp, "secret"] }, { cdp: [...cdp, "secret"] }, { args: "secret" },
+    { input: ["hover.secret"] }, { input: ["move.ok\nsecret"] }, { input: [["down.ok"]] },
+    { input: Array(7).fill("up.ok") }, { input: ["more"] }, { pending: "secret" },
+    { dom: ["down.secret"] }, { dom: [{ target: "secret" }] }, { dom: Array(9).fill("move.to") }]) {
     const data = { drag: { phase: "started", confirmed: false, ...invalid } };
-    assert.doesNotMatch(JSON.stringify([caseDiagnostic(data), report(data)]), /secret/);
+    for (const result of [caseDiagnostic(data), report(data).diagnostics[0]]) {
+      assert.doesNotMatch(JSON.stringify(result), /secret/);
+      assert.deepEqual(result.drag, invalid.phase || invalid.confirmed ? undefined : { phase: "started", confirmed: false });
+    }
   }
 });
 

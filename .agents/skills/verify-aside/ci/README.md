@@ -23,6 +23,12 @@
 
 `parity-attached` 的 P21 失败时，`drag.phase` 记录页面观察结果。技能将未见事件、可信起拖、可信投递和观察不可用分别记为 `idle`、`started`、`delivered`、`unavailable`，其余值表示事件顺序、可信度、端点或载荷异常。`confirmed` 表示 `pointer` 成功返回。可选的 `cdp` 仅列出目标标签上的拖动命令和拦截事件名，按首次出现顺序去重。命令出现不能证明页面收到投递，未确认时不得重试。
 
+以下字段只覆盖本次拖动的目标标签。空数组表示观察期间未见对应事件，字段缺失时不能据此判断事件未发生。
+
+- `input` 按调用顺序保留前六次鼠标或取消命令，超出时追加 `more`。`hover/down/move/up/cancel/other` 分别表示空手移动、左键按下、持左键移动、左键释放、取消和其他鼠标输入。后缀 `sent/ok/error/throw` 分别表示 Chrome API 已返回 Promise 但采样时尚未完成、成功、拒绝和同步抛错。
+- `dom` 只记录受信事件，按首次出现保留前八种阶段与目标组合。鼠标阶段沿用上述名称，`start/over/drop/end` 对应 HTML 拖放事件。后缀 `from/to/other` 标记起点、终点或其他元素。例如 `down.from` 后见到 `move.to` 表示页面收到在起点按下和持键移到终点的事件。
+- `pending` 记录最早尚未回执的异步 `Runtime.callFunctionOn`。按锁版 Playwright 的调用特征区分元素状态检查 `stable`、安装命中检查 `setup`、结束命中检查 `stop`，其余归为 `runtime`。例如 `move.ok` 配合 `pending=stop` 可定位到移动回执后的命中检查。此字段只反映采样时的状态。
+
 ## Release review
 
 1. 仓库维护者应在分支保护中要求双平台锁版回归，给 `windows-release-review` 环境限定 main 和独立审批人。审批人需要核对观察原件、签名清单及阻断项，尤其关注跨账户、焦点、停止与错误派发。工作流只读，不配置仓库权限、不签名、不发布。
