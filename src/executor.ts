@@ -2,7 +2,6 @@ import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { windows } from './platform/windows.js'
-import { AttachedDrag } from './platform/drag.js'
 import { Worker, isMainThread, workerData } from 'node:worker_threads'
 import {
   chromium,
@@ -26,7 +25,6 @@ const popups = new Map<
 >()
 let browser: Browser | undefined, context: Promise<BrowserContext> | undefined
 let transport: ConnectOverCDPTransport | undefined
-let drag: AttachedDrag | undefined
 let action: string | undefined
 let target: string | undefined, root: string | undefined, tabId: number | undefined
 let initializationError: string | undefined,
@@ -65,7 +63,6 @@ function control(tab: string, request: Control) {
 }
 function receive(body: CDP) {
   if (!transport) return
-  if (drag && body.id < 0) return drag.reply(body.id, body.sessionId, !!body.error)
   const req = commands.get(body.id)
   if (body.id !== undefined) commands.delete(body.id)
   if (!ready && body.error && req && startup.has(req.method) && (!req.sessionId || req.sessionId === root))
@@ -96,8 +93,6 @@ async function launch(tab: string, chromeTabId?: number) {
       send: (body: CDP) => {
         if (closed) return
         const { id, method, sessionId } = body
-        if (drag && sessionId === root && method === 'Input.dispatchMouseEvent' && body.params?.type === 'mouseMoved')
-          drag.moved(body.params)
         if (!ready) commands.set(id, { method, sessionId })
         send({ kind: 'cdp', tab, body: { ...body, action: setup.has(method) ? undefined : action } })
       },
@@ -116,7 +111,6 @@ async function launch(tab: string, chromeTabId?: number) {
     if (initializationError) fail(initializationError, 'cdpRoot')
     if (!target || browser.contexts().length !== 1 || browser.contexts()[0].pages().length !== 1)
       fail('ROOT_MISMATCH', 'cdpRoot')
-    if (windows && root) drag = new AttachedDrag(root, transport.send)
     ready = true
     return browser.contexts()[0]
   }
@@ -157,7 +151,6 @@ async function execute(req: Request, signal: AbortSignal) {
     popups.clear()
     commands.clear()
     transport = undefined
-    drag = undefined
     browser = undefined
     context = undefined
     initializationError = root = target = action = undefined
@@ -177,7 +170,6 @@ async function execute(req: Request, signal: AbortSignal) {
       (r) => control(req.tab, r),
       req.document ?? popup?.document,
       req.confidential,
-      drag?.perform,
     )
     engines.set(req.tab, engine)
     if (req.tabId === undefined) {
