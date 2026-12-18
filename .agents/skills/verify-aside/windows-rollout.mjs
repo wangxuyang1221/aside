@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { copyTree } from "./copy-tree.mjs";
 import { stateHome, registration, verifyDoctor } from "./windows.mjs";
 
 function buildId(root) {
@@ -64,7 +65,7 @@ export async function windowsRollout(h) {
     const result = await p.client.callToolOk("tabs");
     return result.tabs.length === 0 && result.coverage.some(c => c.profile === profile && c.reason === "PAUSED");
   };
-  cpSync(ext, extension, { recursive: true });
+  copyTree(ext, extension);
   const initial = h.setupProfile(userDataDir, asideHome, cli);
   const manifest = registration();
   const first = await start(cli);
@@ -77,7 +78,7 @@ export async function windowsRollout(h) {
 
   // Interrupt staging before publication. Only the old, complete build can serve.
   const stage = join(scratch, "stage");
-  cpSync(h.extensionDir, stage, { recursive: true });
+  copyTree(h.extensionDir, stage);
   rmSync(join(stage, "worker.js"));
   const interrupted = await start(cli);
   assert.equal(interrupted.extId, first.extId);
@@ -86,7 +87,7 @@ export async function windowsRollout(h) {
   rmSync(stage, { recursive: true });
 
   const backup = join(scratch, "previous");
-  cpSync(h.extensionDir, stage, { recursive: true });
+  copyTree(h.extensionDir, stage);
   renameSync(extension, backup);
   renameSync(stage, extension);
   h.setupProfile(userDataDir, asideHome);

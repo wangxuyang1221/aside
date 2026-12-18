@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { locked, windowsTar } from "./browser.mjs";
-import { extractCandidate, failureDetail } from "./candidate.mjs";
+import { copyVerifier, extractCandidate, failureDetail, skill } from "./candidate.mjs";
 import { labRequirements, matrix, parseSuite, suitesFor, validate } from "./matrix.mjs";
 import { checkRelease } from "./release.mjs";
 
@@ -97,6 +97,46 @@ test("candidate extraction preserves literal Unicode paths and refuses overwrite
   assert.equal(readFileSync(file, "utf8"), "keep");
 });
 
+test("candidate runs an independent verifier copied between literal Unicode paths", t => {
+  const root = mkdtempSync(join(tmpdir(), "aside-copy-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const checkout = join(root, "源 [文件]");
+  const candidate = join(root, "Aside 测试 '1'");
+  const source = join(checkout, skill);
+  const target = join(candidate, skill);
+  mkdirSync(join(source, "ci"), { recursive: true });
+  mkdirSync(candidate);
+  writeFileSync(join(source, "ci/package.mjs"), 'console.log("package-platform")');
+  writeFileSync(join(source, "verify.mjs"), 'console.log("suite")');
+  writeFileSync(join(source, "文件.bin"), Buffer.from([0, 255]));
+  copyVerifier(checkout, candidate);
+  assert.deepEqual(readdirSync(root).sort(), ["Aside 测试 '1'", "源 [文件]"]);
+  assert.deepEqual(readdirSync(candidate), [".agents"]);
+  assert.throws(() => copyVerifier(checkout, candidate), { code: "EEXIST" });
+  rmSync(checkout, { recursive: true });
+  assert.deepEqual(readFileSync(join(target, "文件.bin")), Buffer.from([0, 255]));
+  const run = entry => execFileSync(process.execPath, [join(target, entry)],
+    { cwd: candidate, encoding: "utf8", stdio: "pipe" }).trim();
+  assert.equal(run("ci/package.mjs"), "package-platform");
+  assert.equal(run("verify.mjs"), "suite");
+  assert.throws(() => run("secret.mjs"), error =>
+    failureDetail("package-launch", error).failure === "MODULE_NOT_FOUND");
+});
+
+test("verifier staging rejects missing entry points and linked directories", t => {
+  const root = mkdtempSync(join(tmpdir(), "aside-stage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, skill);
+  mkdirSync(join(source, "ci"), { recursive: true });
+  const stage = () => copyVerifier(root, mkdtempSync(join(root, "candidate-")));
+  assert.throws(stage, { code: "ENOENT" });
+  writeFileSync(join(source, "ci/package.mjs"), "");
+  assert.throws(stage, { code: "ENOENT" });
+  writeFileSync(join(source, "verify.mjs"), "");
+  symlinkSync(join(source, "ci"), join(source, "linked"), process.platform === "win32" ? "junction" : "dir");
+  assert.throws(stage, { code: "ERR_ASSERTION" });
+});
+
 test("preparation failures expose only exact phase markers and safe codes", () => {
   const error = { code: "secret", status: 1, stderr: "secret", message: "secret",
     stdout: Buffer.from("package-inventory\r\npackage-addon\r\npackage-host secret\r\nInvalidDataException\r\nsecret") };
@@ -106,6 +146,14 @@ test("preparation failures expose only exact phase markers and safe codes", () =
     { phase: "extract-copy-skill", failure: "EPERM" });
   assert.deepEqual(failureDetail("package-launch", { stdout: "package-sharp secret", code: "secret" }),
     { phase: "package-launch", failure: undefined });
+  const stderr = Buffer.from("secret\r\n  code: 'ERR_MODULE_NOT_FOUND',\r\nsecret");
+  assert.deepEqual(failureDetail("package-launch", { ...error, stderr }), { phase: "package-addon", failure: 1 });
+  assert.deepEqual(failureDetail("package-launch", { stderr, status: 1 }),
+    { phase: "package-launch", failure: "ERR_MODULE_NOT_FOUND" });
+  for (const invalid of ["MODULE_NOT_FOUND", "  code: 'MODULE_NOT_FOUND', secret", "  code: 'secret',"]) {
+    assert.deepEqual(failureDetail("package-launch", { stderr: invalid, status: 1 }),
+      { phase: "package-launch", failure: 1 });
+  }
 });
 
 test("the reviewed ledger binds all 55 promises to known cases", () => {

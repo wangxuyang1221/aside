@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { release } from "node:os";
 import { join, resolve } from "node:path";
 import { matrix, parseSuite, suitesFor } from "./matrix.mjs";
 import { sha256 } from "./browser.mjs";
-import { extractCandidate, failureDetail } from "./candidate.mjs";
+import { copyVerifier, extractCandidate, failureDetail, skill } from "./candidate.mjs";
 
 const windows = process.platform === "win32";
 const env = process.env;
 const runner = env.RUNNER_TEMP;
-const skill = ".agents/skills/verify-aside";
 const platform = windows ? "windows" : "macos";
 const suites = suitesFor(platform, env.ASIDE_CANDIDATE === "true");
 const proof = join(runner, "aside-proof.json");
@@ -85,19 +84,21 @@ try {
     assert.equal(readFileSync(zip + ".sha256", "utf8").split(/\s+/)[0], summary.artifact);
     summary.phase = "local-ntfs";
     work = windowsWorkspace();
-    const options = { env: tempEnv(work), stdio: "pipe" };
+    const options = { env: { ...tempEnv(work), NODE_PATH: "" }, stdio: "pipe" };
     summary.phase = "extract-mkdir";
     cwd = join(work, "Aside 测试");
     mkdirSync(cwd);
     summary.phase = "extract-zip";
     extractCandidate(zip, cwd, options.env);
     summary.phase = "extract-agents-guard";
-    assert.ok(!existsSync(join(cwd, ".agents")));
+    assert.equal(lstatSync(join(cwd, ".agents"), { throwIfNoEntry: false }), undefined);
     summary.phase = "extract-copy-skill";
-    cpSync(skill, join(cwd, skill), { recursive: true });
+    const siblings = readdirSync(work).sort();
+    copyVerifier(process.cwd(), cwd);
+    assert.deepEqual(readdirSync(work).sort(), siblings);
     summary.phase = "package-launch";
     save();
-    execFileSync(process.execPath, [join(skill, "ci/package.mjs")], { ...options, cwd });
+    execFileSync(process.execPath, [join(cwd, skill, "ci/package.mjs")], { ...options, cwd });
   } else {
     summary.artifact = await fingerprint(["dist", "extension"]);
   }
@@ -109,7 +110,7 @@ try {
     // Keep macOS socket paths short and never attribute another run's files to this suite.
     const temp = mkdtempSync(windows ? join(work, "s-") : "/tmp/a-");
     const started = Date.now();
-    const child = spawnSync(process.execPath, [join(skill, "verify.mjs"), ...suite.args], {
+    const child = spawnSync(process.execPath, [join(cwd, skill, "verify.mjs"), ...suite.args], {
       cwd, encoding: "utf8", timeout: 25 * 60_000, maxBuffer: 8 * 1024 * 1024,
       env: { ...tempEnv(temp), NODE_PATH: "",
         ASIDE_REFERENCE_MCP: resolve("node_modules/@playwright/mcp/cli.js") },

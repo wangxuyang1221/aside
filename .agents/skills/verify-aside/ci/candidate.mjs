@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
+import { lstatSync, mkdirSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { copyTree } from "../copy-tree.mjs";
+
+export const skill = ".agents/skills/verify-aside";
 
 export function extractCandidate(zip, destination, env) {
   assert.equal(resolve(zip), zip);
@@ -17,12 +21,32 @@ export function extractCandidate(zip, destination, env) {
   `], { env: { ...env, ASIDE_ZIP: zip, ASIDE_DESTINATION: destination }, stdio: "pipe" });
 }
 
+export function copyVerifier(checkout, candidate) {
+  const contents = readdirSync(candidate);
+  const agents = join(candidate, ".agents");
+  const skills = join(agents, "skills");
+  const target = resolve(candidate, skill);
+  mkdirSync(agents);
+  mkdirSync(skills);
+  copyTree(resolve(checkout, skill), target);
+  assert.deepEqual(readdirSync(candidate).sort(), [...contents, ".agents"].sort());
+  assert.deepEqual(readdirSync(agents), ["skills"]);
+  assert.deepEqual(readdirSync(skills), ["verify-aside"]);
+  for (const entry of ["ci/package.mjs", "verify.mjs"]) {
+    assert.ok(lstatSync(join(target, entry)).isFile());
+  }
+}
+
 export function failureDetail(phase, error) {
   // Only accept exact markers from the relevant child. Never forward its diagnostics.
   const output = error.stdout?.toString().split(/\r?\n/) ?? [];
   if (phase === "package-launch") {
     const check = output.findLast(line => /^package-(platform|inventory|addon-pe|host-pe|addon|host|sharp|png|jpeg|webp)$/.test(line));
     if (check) phase = check;
+    else {
+      const code = error.stderr?.toString().match(/^  code: '(MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND)',?$/m);
+      if (code) return { phase, failure: code[1] };
+    }
   }
   const codes = ["ENOENT", "EACCES", "EPERM", "EEXIST", "ENAMETOOLONG", "ENOSPC", "EBUSY", "ERR_ASSERTION"];
   const exceptions = ["InvalidDataException", "IOException", "PathTooLongException", "UnauthorizedAccessException",
