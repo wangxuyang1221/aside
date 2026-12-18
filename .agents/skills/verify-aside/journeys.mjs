@@ -96,6 +96,16 @@ async function desktop(h, w, browser, samples) {
   const { baseUrl } = h.fixture;
   const neighbor = await h.openTrackedTab(context, sw, baseUrl + "/journey/neighbor");
   assert.equal(await neighbor.page.locator("h1").innerText(), "Hosts 1");
+  if (!samples) {
+    // Size the native window for the canvas and debugger notice before opening the borrowed tab.
+    const cdp = await context.newCDPSession(neighbor.page);
+    try {
+      const { windowId } = await cdp.send("Browser.getWindowForTarget");
+      await cdp.send("Browser.setWindowBounds", { windowId, bounds: { width: 1280, height: 820 } });
+    } finally {
+      await cdp.detach();
+    }
+  }
   const target = await h.openTrackedTab(context, sw, baseUrl + "/journey/h5");
   const token = await target.page.evaluate(() => window.docToken);
   assert.ok(token);
@@ -425,7 +435,10 @@ export async function runJourney(h, mode) {
   const { tracker, fixture, scratch, headed, McpClient, cliPath } = h;
   const userDataDir = join(scratch, "chrome");
   const { pairingCode } = h.setupProfile(userDataDir, scratch);
-  const profile = await h.launchProfile(tracker, fixture, { userDataDir, asideHome: scratch, headed });
+  // The restoration check needs the native viewport before debugger attachment.
+  const profile = await h.launchProfile(tracker, fixture, {
+    userDataDir, asideHome: scratch, headed, viewport: mode === "h5" ? null : undefined,
+  });
   const { context, sw, deskTabId, extId } = profile;
   const pairing = new McpClient(scratch, tracker, cliPath, { cwd: scratch });
   await pairing.initialize();
