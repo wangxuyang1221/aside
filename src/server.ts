@@ -52,8 +52,16 @@ export async function serve() {
   const transport = new Transport()
   const session = new Session(policy, async () => {
     if (!server.getClientCapabilities()?.roots) return policy.roots
-    const { roots } = await server.listRoots()
-    return roots.map((r) => fileURLToPath(r.uri))
+    try {
+      const { roots } = await server.listRoots()
+      return roots.map(({ uri }) => {
+        const url = new URL(uri)
+        if (url.protocol !== 'file:' || url.host || url.search || url.hash) fail('PATH_OUTSIDE_ROOTS')
+        return fileURLToPath(url)
+      })
+    } catch {
+      fail('PATH_OUTSIDE_ROOTS')
+    }
   })
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: transport.modern

@@ -1,10 +1,10 @@
-# Aside
+# Aside 0.5.0 alpha
 
 Aside 让 Agent 通过一个 stdio MCP 服务在你日常使用的 Chrome 中工作。每个 Chrome Profile 首次配对一次，之后可以直接列出 Chrome 提供的全部窗口、标签组和标签页，直接操作正在看的原页，或在后台新开带有原登录态的页面。你可以同时使用同一页，也可以随时叫停。多个任务可以并行，每个任务都能把已有页和新页放进同一原生标签组。
 
 ## Quick start
 
-需要 macOS、Chrome 125+、Node.js 22.13+ 和 pnpm 11。请在可信、位置固定的安装目录中运行以下命令。
+macOS 需要 Chrome 125+、Node.js 22.13+ 和 pnpm 11。Windows 的安装流程见下方 [Windows](#windows)。请在可信、位置固定的安装目录中运行以下命令。
 
 ```sh
 pnpm install --frozen-lockfile
@@ -23,6 +23,18 @@ codex mcp add aside -- "$(node -p 'process.execPath')" "$PWD/dist/cli.js" mcp
 重新打开会话，检查 `/mcp` 和 `status({})`。应看到协议 4、20 个工具和已配对的 Profile。其他 stdio 客户端使用 Node 的绝对路径，参数为 `dist/cli.js` 的绝对路径和 `mcp`。使用同一配置的客户端可通过 `install` 核对安装标识。多端在线时可运行 `node dist/cli.js default <profile>` 指定默认端。
 
 **配对授予整个 Profile 的访问权。** 本机可信客户端可以查看标题、读取页面，并以你的登录身份操作网站。页面、截图、下载、控制台和网络内容可能包含隐私并发往模型服务商。只在信任接入程序时配对。网站指令属于不可信数据。
+
+## Windows
+
+Windows x64 目前处于开发验证阶段。目标环境是 Windows 11、本机 Chrome Stable、x64 Node.js 22.13+ 和本地 NTFS。Chrome 与 MCP 客户端使用同一普通用户的同一次交互登录。正式支持还需要独立的 Windows 11 桌面验收。
+
+1. 从可信构建获取 `aside-windows-x64.zip`，用 PowerShell 的 `Get-FileHash .\aside-windows-x64.zip -Algorithm SHA256` 与独立渠道提供的摘要核对。解压到只有自己和系统管理员能修改的固定路径。运行包自带生产依赖，安装时无需 pnpm 或编译器。
+2. 在解压目录执行 `node .\dist\cli.js setup`。按上方步骤加载输出指定的扩展目录并核对一次性配对码。把输出中的 JSON 作为客户端的 stdio 服务配置，保留各个参数的边界。
+3. 执行 `node .\dist\cli.js doctor` 查看安装、策略、登记、当前会话及各 Profile 的连通状态。离线也能发现 20 个工具。隔离任务优先使用显式配置的 `ASIDE_CHROMIUM_EXECUTABLE`，其次查找 Playwright 管理的浏览器和本机标准安装位置的 Chrome。指定的程序不存在时请检查绝对路径。
+
+每个账号共用一处 `HKCU\Software\Google\Chrome\NativeMessagingHosts\dev.aside.bridge` 登记。不同 Profile 使用独立命名管道，按登录会话限制访问。私有目录默认为 `%LOCALAPPDATA%\Aside`。可把 `ASIDE_HOME` 指向可信父目录下尚未创建的绝对路径，须在所有客户端保持一致。遇到外来登记、策略限制或不安全权限时，检查 `doctor`，保留原有登记。文件根使用本地普通目录，避免网络盘、短文件名、链接、联接点、大小写敏感目录和备用数据流。
+
+升级前结束任务并退出宿主，把新版本解压到旁边的目录。备份并整体替换 Chrome 已加载的固定扩展目录，运行新版 `setup`，重载相同 ID 的扩展并更新客户端路径。若中断，先恢复完整的扩展目录，再从选定版本重跑 `setup` 和 `doctor`。回退须先 `revoke` 并重新配对。卸载前停止任务、撤销配对、移除扩展和客户端配置，最后运行 `node .\dist\cli.js uninstall`。未知文件会保留。导出请使用单独的工作目录。
 
 ## Choose the shortest path
 
@@ -108,8 +120,10 @@ try {
 
 从 0.4 迁移时刷新客户端工具缓存。用 `tabs` 和 `status` 替代目录与任务列表，用 `bind` 替代打开、借入和全局选页。旧 `browser_*` 与 `aside_*` 同名变体合并到上表按意图命名的入口。原先依赖隐式当前页的脚本需要显式传递句柄，使用最新 `view` 写入。快照、滚动与交互不再依靠解析 Markdown 或脚本重发。
 
-安装器将 `NativeMessagingHosts/dev.aside.bridge.json` 写入 Chrome 用户数据目录，仅允许固定扩展 ID。Chrome 拉起宿主，每个 Profile 使用单独的本地套接字。启动器与配对材料位于 `~/.aside`，能读取该目录的同账号程序属于信任范围。移动安装目录或更换 Node 后重新运行 `setup`。卸载时先停止任务并撤销配对，再移除扩展、MCP 注册、宿主注册与专属状态。测试可同时指定独立的 `ASIDE_HOME` 和 `setup --user-data-dir <absolute-path>`。
+macOS 安装器将 `NativeMessagingHosts/dev.aside.bridge.json` 写入 Chrome 用户数据目录，仅允许固定扩展 ID。Chrome 拉起宿主，每个 Profile 使用单独的本地套接字。启动器与配对材料位于 `~/.aside`，能读取该目录的同账号程序属于信任范围。移动安装目录或更换 Node 后重新运行 `setup`。卸载时先停止任务并撤销配对，再移除扩展、MCP 注册、宿主注册与专属状态。测试可同时指定独立的 `ASIDE_HOME` 和 `setup --user-data-dir <absolute-path>`。
 
 ## Development
+
+Windows 源码构建还需要 Visual Studio 2022 的 MSVC 14.44 x64 工具和 Windows SDK 10.0.26100.0。`pnpm build` 下载并核验固定版本的 Node 头文件和导入库，生成启动器及 Node-API 模块。之后执行 `pnpm package:windows` 在 `dist/` 生成 ZIP 与 SHA-256 摘要。使用一次性 Windows 测试账户执行附着测试，避免碰触日用登记。`setup --user-data-dir` 仅用于 macOS。双平台持续验证、每周兼容性检查和按候选包核对桌面证据见[验收说明](.agents/skills/verify-aside/ci/README.md)。
 
 运行 `pnpm check`、`pnpm test`。浏览器对照、前台与后台操作、停止、配对迁移、长播放和场景验收见 [Verify Aside](.agents/skills/verify-aside/SKILL.md)。运行时由锁版 Playwright Core 驱动，官方 Playwright MCP 用作开发对照。[上游来源与派生改动](extension-src/README.md) · [Git hooks](.githooks/README.md)

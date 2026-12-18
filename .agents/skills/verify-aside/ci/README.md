@@ -1,0 +1,51 @@
+# Windows acceptance
+
+## Reviewed scope
+
+[windows-matrix.json](../features/windows-matrix.json) 是预期集合。每行通过 `cases` 关联 `suites` 中的执行模式和 `verify.mjs` 参数，继承顶层平台、预置条件和清理要求。单个用例可以支撑多项承诺。R 组的实验室复核通过 `lab[].id` 补充，自动化场景通过只说明完成了对应的自动化部分。维护公开能力时一起评审承诺、用例和变体。禁止用通过日志生成清单。
+
+在仓库根运行 `node --test .agents/skills/verify-aside/ci/controls.test.mjs` 可独立检查映射与判定的正负样本。常规回归使用 [技能入口](../SKILL.md) 的四个独立命令，顺序为 `--doctor --all`、`--all`、`--parity`、`--journeys`。Windows 必须使用空登记的一次性账户。解包后只复制验证技能，在包外的对照树以锁文件安装开发依赖，通过 `ASIDE_REFERENCE_MCP` 指向其官方 CLI。严禁在待测包内补装依赖。
+
+## Workflows
+
+- [Verify Aside](../../../../.github/workflows/verify.yml) 在 PR 和 main 使用独立托管机。Windows 先检查 ZIP、两件 x64 二进制、接口版本、非法启动、图像合成与三种格式，再从新目录实跑。仅在 main 手动触发时保留原样候选 ZIP，Mac 同次拉取历史并增加 `--rollout`、`--benchmark`。按实际运行的摘要核对制品。
+- [Weekly compatibility](../../../../.github/workflows/compatibility.yml) 对 Node 下限和当前 LTS 分别运行最新 CfT Stable、Beta。锁文件、工具目录或原生代码变更时也运行。首次异常需登记实际版本、负责人和复测日期。影响当前支持范围的异常计入发布阻断项。
+- 回归摘要只记录版本、摘要、受审用例名、失败类别、计时和资源状态。原始回包、页面内容、配对码和用户目录禁止上传。失败后从摘要定位模式并用 `--case=<name>` 复现。首败须保留，修复后另开完整批次。
+
+## Release review
+
+1. 仓库维护者应在分支保护中要求双平台锁版回归，给 `windows-release-review` 环境限定 main 和独立审批人。审批人需要核对观察原件、签名清单及阻断项，尤其关注跨账户、焦点、停止与错误派发。工作流只读，不配置仓库权限、不签名、不发布。
+2. 从同一 main 提交手动执行 Verify Aside。取得成功首轮的 run ID、Windows 压缩包 SHA-256、Mac 摘要中的 `artifact` 和验证器目录的 Git 树标识 `verifier`。在受信环境复核压缩包签名与哈希，按实验清单逐项运行。同一候选在 14 天留存期内汇总，更换提交或重打包须重新验收。
+3. 在根目录按目标列出必需记录。预览允许 Server 2025 普通账户，正式支持需 Windows 11 普通账户。正式集合包含全部预览项。托管机、模拟桌面或既有分辨率不能代替缺失记录。
+
+```sh
+node --input-type=module -e 'import {labRequirements} from "./.agents/skills/verify-aside/ci/matrix.mjs"; console.table(labRequirements("supported"))'
+```
+
+4. 将受审摘要压成一行 JSON，作为 [Check release evidence](../../../../.github/workflows/release-checks.yml) 的 `lab` 输入。只传脱敏字段，审批人须能从每条独立 SHA-256 回查原始观察。门禁从 GitHub 单独读取同一批次的双平台报告并重算 ZIP 摘要，不执行下载的程序。缺项、跳过、取消、非首轮通过、重复或失效记录一律阻断。
+
+## Lab record
+
+顶层必填 `run`（字符串）、`tier`（`preview` 或 `supported`）、`commit`、`verifier`、`stable`（本次验收的 Chrome Stable 四段版本）、`blockers`（未解决缺陷列表）、`records`。每条记录包含以下字段。仅提供摘要不能证明观察真实，审批前单独查验按变体存放的原始证据。
+
+| Fields | Meaning |
+| --- | --- |
+| `platform`, `browser`, `id`, `variant` | 与 `labRequirements` 逐字对应 |
+| `artifact`, `receipt` | 对应平台的制品摘要、该变体的独立观察记录摘要，均为小写 SHA-256 |
+| `system`, `arch`, `build`, `node`, `version` | `windows-11` 或 `server-2025` 的 x64，或 `macos` 的 arm64。系统构建数字、Node 补丁版、浏览器四段版本 |
+| `account`, `session`, `uninstrumented` | `standard`、`interactive`，Windows Stable 还要求无探针与调试端口 |
+| `first`, `result`, `exitCode`, `elapsedMs` | 首轮结论、最终结论、进程退出码、实际毫秒数。通过值为 `pass` |
+| `portsReleased`, `lingering`, `registration`, `privateState` | 端口释放布尔值和进程、登记、状态残留计数 |
+| `dpiPercent`, `zoomPercent`, `capture`, `positiveControl`, `uninterrupted`, `flicker`, `centerError` | 缩放变体额外记录实际缩放、捕获方式（`WGC` 或 `ScreenCaptureKit`）、阳性对照命中、连续采样、突变次数及中心误差（CSS px） |
+
+计数和耗时都填实际测量值。以下变体还需提供相应的量化证据。
+
+| Variant | Measurements |
+| --- | --- |
+| `v4-upgrade-rollback` | `--rollout` 必须使用另一份受信 Windows v4 制品，将 `ASIDE_WINDOWS_BASELINE` 指向其独立解压目录，`baseline` 记录该制品的 SHA-256 |
+| `second-account`, `same-account-other-logon` | 账户数 `accounts`，后者加同账户会话数 `logons` |
+| `stop-latency`, `schedule-seeds` | 前者为 `samples`、`p95ms`，后者为 `seeds`、`invalidWrites` |
+| `905s` | MCP 心跳次数 `heartbeats` |
+| `h5-positive`, `h5-negative` | 样本数 `samples`，正例首轮及最终成功数 `initial`、`final`，负例误派发次数 `invalidWrites` |
+| `parallel-500ms`, `blocked-5s` | `p95ms`，前者另填 `serialP95ms` |
+| AB / BA | 各组 `samples`、`p95ms`、`peakMiB`、`baselineP95ms`、`baselinePeakMiB`。第一份合格 Windows 包以 `baseline` 为 `first-release` 代替两项历史基线值，冻结本次绝对值 |

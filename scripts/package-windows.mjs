@@ -1,0 +1,32 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+
+if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Package on Windows x64.')
+const stage = mkdtempSync(join(tmpdir(), 'aside-package-'))
+const zip = resolve('dist/aside-windows-x64.zip')
+try {
+  // Only package current modules. Incremental tsc leaves removed modules behind.
+  const modules = readdirSync('src', { recursive: true })
+    .filter((name) => name.endsWith('.ts'))
+    .flatMap((name) => ['.js', '.d.ts'].map((ext) => join('dist', name.slice(0, -3) + ext)))
+  for (const file of [
+    ...modules, 'dist/tools.json', 'dist/validators.cjs', 'dist/aside-host.exe', 'dist/aside-win.node',
+    'extension', 'README.md', 'package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml',
+  ]) {
+    cpSync(file, join(stage, file), { recursive: true })
+  }
+  // A hoisted production install has no symlinks into the developer's pnpm store.
+  execFileSync(process.execPath, [process.env.npm_execpath, 'install', '--prod', '--frozen-lockfile', '--ignore-scripts', '--node-linker=hoisted'], { cwd: stage, stdio: 'inherit' })
+  for (const name of readdirSync(join(stage, 'node_modules'))) {
+    if (name.startsWith('.')) rmSync(join(stage, 'node_modules', name), { recursive: true, force: true })
+  }
+  execFileSync('tar.exe', ['-acf', zip, 'dist', 'extension', 'README.md', 'package.json', 'node_modules'], { cwd: stage })
+  const checksum = createHash('sha256').update(readFileSync(zip)).digest('hex')
+  writeFileSync(zip + '.sha256', checksum + '  ' + basename(zip) + '\n')
+  console.log(checksum, basename(zip))
+} finally {
+  rmSync(stage, { recursive: true, force: true, maxRetries: 4 })
+}

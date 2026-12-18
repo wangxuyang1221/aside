@@ -258,6 +258,9 @@ async function ssh(h, w, browser, sentinel) {
   const portal = target.page;
   const docToken = await portal.evaluate(() => window.docToken);
   assert.ok(docToken);
+  // DOMContentLoaded can fire while Chrome is still loading the portal's frames.
+  await h.waitUntil(() => sw.evaluate(async id => (await chrome.tabs.get(id)).status === "complete", target.tabId),
+    5000, 25, "Chrome did not finish loading the workspace portal");
   await installProbe(sw);
   const found = await w.call("tabs", { query: "Workspace portal" });
   assert.equal(found.next, null);

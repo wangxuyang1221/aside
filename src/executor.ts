@@ -1,6 +1,7 @@
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
+import { windows } from './platform/windows.js'
 import { Worker, isMainThread, workerData } from 'node:worker_threads'
 import {
   chromium,
@@ -114,11 +115,19 @@ async function launch(tab: string, chromeTabId?: number) {
     return browser.contexts()[0]
   }
   const previous = process.env.TMPDIR
+  let executable = process.env.ASIDE_CHROMIUM_EXECUTABLE
+  if (windows) {
+    executable ??= [chromium.executablePath(), ...['PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA']
+      .map((key) => join(process.env[key] ?? '', 'Google/Chrome/Application/chrome.exe'))]
+      .find((file) => isAbsolute(file) && existsSync(file))
+    if (!executable || !isAbsolute(executable) || !existsSync(executable)) fail('BROWSER_UNAVAILABLE')
+  }
   process.env.TMPDIR = resources.directory
   try {
     browser = await chromium.launch({
       headless: true,
-      executablePath: process.env.ASIDE_CHROMIUM_EXECUTABLE,
+      executablePath: executable,
+      chromiumSandbox: windows || undefined,
       timeout: 15000,
     })
   } finally {
@@ -221,7 +230,7 @@ async function execute(req: Request, signal: AbortSignal) {
     return
   }
   if (!engine) fail('STALE_REF')
-  if (req.call.name === 'run_local' && !watch) {
+  if (!windows && req.call.name === 'run_local' && !watch) {
     watch = new Worker(new URL(import.meta.url), { workerData: { parentPid: process.ppid, resources } })
     watch.unref()
   }
@@ -241,8 +250,8 @@ if (!isMainThread) {
     }
   }, 500)
 } else {
-  process.umask(0o077)
-  resources = { directory: mkdtempSync(join(tmpdir(), 'aside-v4-page-' + process.pid + '-')) }
+  if (!windows) process.umask(0o077)
+  resources = { directory: windows ? process.cwd() : mkdtempSync(join(tmpdir(), 'aside-v4-page-' + process.pid + '-')) }
   writeFileSync(join(resources.directory, '.aside-output'), '', { flag: 'wx', mode: 0o600 })
   process.chdir(resources.directory)
   send({ kind: 'signal', resources })
@@ -268,7 +277,7 @@ if (!isMainThread) {
     transport?.close()
     await context?.catch(() => {})
     await browser?.close().catch(() => {})
-    rmSync(resources.directory, { recursive: true, force: true })
+    if (!windows) rmSync(resources.directory, { recursive: true, force: true })
     process.exit(0)
   })
 }

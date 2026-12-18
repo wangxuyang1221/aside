@@ -91,7 +91,11 @@ export async function verifyStdio(h) {
   assert.ok(instructions.length <= 250);
   for (const version of ["2025-11-25", "2025-06-18", "2024-11-05"]) {
     const client = new McpClient(home, tracker);
-    const checkIdle = () => assert.equal(listDescendantProcesses(client.pid).filter(isBrowserProcess).length, 0);
+    const checkIdle = () => {
+      const children = listDescendantProcesses(client.pid);
+      assert.ok(!children.some(isBrowserProcess), "Discovery started a browser");
+      if (process.platform === "win32") assert.deepEqual(children, [], "Discovery started a helper");
+    };
     try {
       const init = await client.initialize(version);
       assert.equal(init.protocolVersion, version);

@@ -4,6 +4,7 @@ import { appendFileSync, mkdtempSync, readFileSync, realpathSync, writeFileSync 
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { foreground, observeChild, windows, within } from "./windows.mjs";
 import { foregroundApp } from "./attached.mjs";
 
 const corners = ["#e02020", "#20d040", "#2040e0", "#f0d020"];
@@ -49,9 +50,13 @@ async function inspect(page, bytes, format, size, center) {
 
 export async function runScreenshots(h) {
   const { tracker, fixture, scratch, waitUntil, sleep } = h;
-  assert.equal(process.platform, "darwin", "Window capture requires macOS");
-  const binary = join(scratch, "observe");
-  execFileSync("swiftc", ["-O", "-parse-as-library", "-module-cache-path", join(scratch, "modules"),
+  assert.ok(windows || process.platform === "darwin", "Unsupported capture platform");
+  const binary = join(scratch, windows ? "observe.exe" : "observe");
+  if (windows) {
+    execFileSync("cl.exe", ["/nologo", "/std:c++20", "/EHsc", "/O2", "/Fe:" + binary,
+      fileURLToPath(new URL("./window.cpp", import.meta.url)), "windowsapp.lib", "d3d11.lib", "user32.lib"],
+      { cwd: scratch, timeout: 120000, windowsHide: true, stdio: "inherit" });
+  } else execFileSync("swiftc", ["-O", "-parse-as-library", "-module-cache-path", join(scratch, "modules"),
     fileURLToPath(new URL("./window.swift", import.meta.url)), "-o", binary], { timeout: 120_000 });
   const proof = mkdtempSync(join(dirname(scratch), "aside-screenshots-"));
   console.log("  evidence=" + proof);
@@ -85,9 +90,9 @@ export async function runScreenshots(h) {
     const bytes = Buffer.from(image.data, "base64");
     if (args.file) {
       if (args.file === "auto") {
-        assert.ok(shot.file && shot.file !== "auto" && realpathSync(resolve(root, shot.file)).startsWith(realpathSync(root) + "/"));
+        assert.ok(shot.file && shot.file !== "auto");
       } else assert.equal(realpathSync(resolve(root, shot.file)), realpathSync(resolve(root, args.file)));
-      assert.ok(bytes.equals(readFileSync(resolve(root, shot.file))), "Exported file differs from image");
+      assert.ok(bytes.equals(readFileSync(within(root, resolve(root, shot.file)))), "Exported file differs from image");
     } else assert.equal(shot.file, undefined, "Unexpected export");
     return { shot, bytes };
   };
@@ -95,7 +100,26 @@ export async function runScreenshots(h) {
   const cdp = await context.newCDPSession(page);
   await sw.evaluate(id => chrome.windows.update(id, { focused: true, left: 0, top: 32, width: 1200, height: 960 }), deskWindowId);
   await sleep(800);
-  const capture = spawn(binary, [String(browser.pid)], { cwd: proof, stdio: ["ignore", "pipe", "inherit"] });
+  const window = windows ? foreground() : null;
+  const scaleFactor = windows ? window.dpi / 96 : 2;
+  if (windows) {
+    assert.equal(window.pid, browser.pid);
+    assert.ok([1, 1.25, 1.5, 2].includes(scaleFactor));
+    assert.equal(Number(process.env.ASIDE_EXPECT_DPI), window.dpi, "Set ASIDE_EXPECT_DPI to the actual trial DPI");
+    console.log("  desktop", JSON.stringify(window));
+    // WGC emits changed frames. Keep a tiny corner ticking outside sample targets.
+    await page.evaluate(() => {
+      const pixel = document.createElement("div");
+      pixel.style.cssText = "position:fixed;left:50%;top:0;width:2px;height:2px;pointer-events:none";
+      document.body.append(pixel);
+      requestAnimationFrame(function tick(t) {
+        pixel.style.background = "hsl(" + Math.floor(t % 360) + " 100% 50%)";
+        requestAnimationFrame(tick);
+      });
+    });
+  }
+  const capture = spawn(binary, windows ? [String(window.hwnd), String(browser.pid)] : [String(browser.pid)],
+    { cwd: proof, windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });
   tracker.trackPid(capture.pid);
   console.log(`  chrome=${browser.pid} capture=${capture.pid} mcp=${client.pid}`);
   const exit = new Promise(done => capture.once("exit", done));
@@ -107,6 +131,7 @@ export async function runScreenshots(h) {
   const failures = [];
   let captureExitCode;
   try {
+    if (windows) observeChild(capture.pid);
     await waitUntil(() => frames.length, 8000, 100, "No window frames. Check Screen Recording permission");
     foregroundApp(browser.pid, true);
     await waitUntil(() => foregroundApp(browser.pid, false), 5000, 100, "Test Chrome is not in front");
@@ -116,7 +141,7 @@ export async function runScreenshots(h) {
       await sleep(1400);
       const m = await metrics(page);
       console.log("  zoom", zoom, JSON.stringify(m));
-      assert.ok(Math.abs(m.dpr - 2 * zoom) < 0.01, "Expected native Retina density at the requested zoom");
+      assert.ok(Math.abs(m.dpr - scaleFactor * zoom) < 0.01, "Unexpected native density at the requested zoom");
       assert.ok(m.scrollY > 900 && m.box[1] > 0 && m.box[1] + m.box[3] < m.css[1]);
       assert.ok(Math.abs(m.box[0] + m.box[2] - m.css[0]) < 1, "Target must touch the right edge");
       const trial = async (name, action, positive = false) => {
@@ -126,7 +151,16 @@ export async function runScreenshots(h) {
         await sleep(260);
         const samples = frames.filter(([t]) => t >= start - 8 && t <= end + 150);
         const peak = Math.max(...samples.map(([, delta]) => delta));
-        const row = { zoom, name, start, end, frames: samples.length, peak };
+        const times = [start - 8, ...samples.map(([t]) => t), end + 150];
+        const gapMs = Math.max(...times.slice(1).map((t, i) => t - times[i]));
+        const row = { zoom, name, start, end, frames: samples.length, peak, gapMs };
+        if (windows) {
+          assert.ok(gapMs <= 80 && samples.length >= 2, "Window sample gap");
+          assert.deepEqual(foreground(), window, "Captured window changed");
+          assert.ok(samples.every(([t, d, w, h, dpi], i) =>
+            t >= times[i] && d >= 0 && d <= 100 && w > 0 && h > 0 && dpi === window.dpi));
+          assert.ok(Math.abs(frames.at(-1)[0] - Date.now()) < 500, "Capture timeline is out of sync");
+        }
         console.log("  trial", JSON.stringify(row));
         appendFileSync(join(proof, "trials.jsonl"), JSON.stringify(row) + "\n");
         assert.ok(samples.length && frames.at(-1)[0] >= end + 100, "Missing live window samples");
@@ -136,7 +170,13 @@ export async function runScreenshots(h) {
       await trial("legacy-clip", () => cdp.send("Page.captureScreenshot", {
         format: "png", captureBeyondViewport: false,
         clip: { x: 0, y: m.scrollY, width: m.css[0], height: m.css[1], scale: 1 / m.dpr },
-      }), true);
+      }), Math.abs(m.dpr - 1) > 0.001);
+      if (windows && Math.abs(m.dpr - 1) <= 0.001) {
+        await trial("forced-scale", () => cdp.send("Page.captureScreenshot", {
+          format: "png", captureBeyondViewport: false,
+          clip: { x: 0, y: m.scrollY, width: m.css[0], height: m.css[1], scale: 0.5 },
+        }), true);
+      }
       await trial("snapshot", snapshot);
       const native = await trial("native-surface", () => cdp.send("Page.captureScreenshot", {
         format: "png", captureBeyondViewport: false, fromSurface: true,
@@ -223,7 +263,7 @@ export async function runScreenshots(h) {
   assert.equal(captureExitCode, 0, "Window capture failed");
   // Native fallback paths may scroll or resize the page. Check them outside the visual trials.
   await sw.evaluate(id => chrome.tabs.setZoom(id, 1), deskTabId);
-  await waitUntil(async () => (await metrics(page)).dpr === 2, 3000, 100, "Could not reset zoom");
+  await waitUntil(async () => (await metrics(page)).dpr === scaleFactor, 3000, 100, "Could not reset zoom");
   assert.ok(await page.locator("#far").evaluate(el => el.getBoundingClientRect().top > innerHeight));
   const auto = await screenshot({ file: "auto" });
   await inspect(page, auto.bytes, "png", (await metrics(page)).css);

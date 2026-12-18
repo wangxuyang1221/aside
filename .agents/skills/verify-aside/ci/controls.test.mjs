@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { locked } from "./browser.mjs";
+import { labRequirements, matrix, parseSuite, suitesFor, validate } from "./matrix.mjs";
+import { checkRelease } from "./release.mjs";
+
+const digest = value => createHash("sha256").update(value).digest("hex");
+const pass = { result: "pass", exitCode: 0, portsReleased: true, lingering: 0, registration: 0,
+  privateState: 0, elapsedMs: 1 };
+
+function example(tier) {
+  const source = { run: "123", commit: "a".repeat(40), verifier: "b".repeat(40) };
+  const candidate = { ...source, tier, windows: digest("windows"), macos: digest("macos"), core: "1.66.0" };
+  const reports = matrix.platforms.map(platform => ({
+    ...source, attempt: "1", phase: "complete", platform, artifact: candidate[platform],
+    core: candidate.core, browser: locked.version, browserSha256: locked[platform], node: "22.22.2",
+    arch: platform === "windows" ? "x64" : "arm64", image: "image", os: "build", result: "pass",
+    expected: matrix.rows.map(row => row.id),
+    suites: suitesFor(platform, true).map(({ mode, cases }) => ({ ...pass, mode, cases: [...cases], failures: [], schedules: 100 })),
+  }));
+  const records = labRequirements(tier).map(key => {
+    const windows = key.platform === "windows";
+    const scale = key.variant.match(/^dpi-(\d+)-zoom-(\d+)$/);
+    const metrics = {
+      "v4-upgrade-rollback": { baseline: digest("different v4") },
+      "second-account": { accounts: 2 },
+      "same-account-other-logon": { accounts: 1, logons: 2 },
+      "stop-latency": { samples: 60, p95ms: 250 },
+      "schedule-seeds": { seeds: 100, invalidWrites: 0 },
+      "905s": { elapsedMs: 905000, heartbeats: 0 },
+      "h5-positive": { samples: 100, initial: 95, final: 100 },
+      "h5-negative": { samples: 100, invalidWrites: 0 },
+      "parallel-500ms": { p95ms: 700, serialP95ms: 1000 },
+      "blocked-5s": { p95ms: 999 },
+    };
+    return { ...key, ...pass, first: "pass", receipt: digest(JSON.stringify(key)),
+      artifact: candidate[key.platform], version: locked.version, account: "standard",
+      session: "interactive", node: "22.22.2", build: windows ? "10.0.26100" : "15.5",
+      arch: windows ? "x64" : "arm64", uninstrumented: true,
+      system: windows ? (tier === "supported" ? "windows-11" : "server-2025") : "macos",
+      ...metrics[key.variant],
+      ...(/^(ab|ba)-/.test(key.variant) && {
+        samples: 30, p95ms: 125, peakMiB: 125, baselineP95ms: 100, baselinePeakMiB: 100,
+      }),
+      ...(scale && { dpiPercent: +scale[1], zoomPercent: +scale[2], capture: windows ? "WGC" : "ScreenCaptureKit",
+        positiveControl: true, uninterrupted: true, flicker: 0, centerError: 1 }),
+    };
+  });
+  return { candidate, reports, lab: { ...source, tier, stable: locked.version, blockers: [], records } };
+}
+
+test("the reviewed ledger binds all 55 promises to known cases", () => {
+  validate(matrix);
+  const changed = structuredClone(matrix);
+  changed.rows.pop();
+  assert.throws(() => validate(changed));
+  assert.equal(matrix.rows.length, 55);
+  const supported = labRequirements("supported");
+  assert.equal(supported.filter(row => row.platform === "windows" && row.variant.startsWith("dpi-")).length, 8);
+});
+
+test("only known case names and numeric cleanup facts survive the log filter", () => {
+  const suite = matrix.suites.find(s => s.mode === "journeys");
+  const log = ["fixture pid=123 loopback port=31337",
+    ...suite.cases.map(name => "ok " + name + " (34ms) [synthetic-secret]"),
+    "fixture released port=31337", "cleanup ok (tracked_pids=8, lingering=0) pids=123", ""].join("\r\n");
+  const report = parseSuite(suite, log, 0);
+  assert.equal(report.result, "pass");
+  assert.doesNotMatch(JSON.stringify(report), /synthetic-secret/);
+  assert.equal(parseSuite(suite, log, null).result, "fail");
+  for (const invalid of [log.replace("lingering=0", "lingering=1"), log.replace("released port=31337", "released port=1"),
+    log.replace(suite.cases[0], "unknown"), log + "FAIL setup: synthetic-secret"]) {
+    const bad = parseSuite(suite, invalid, 0);
+    assert.equal(bad.result, "fail");
+    assert.doesNotMatch(JSON.stringify(bad), /synthetic-secret/);
+  }
+});
+
+for (const tier of ["preview", "supported"]) {
+  test("accept a complete " + tier + " evidence set", () => {
+    const { candidate, reports, lab } = example(tier);
+    assert.equal(checkRelease(candidate, reports, lab).tier, tier);
+    assert.ok(Buffer.byteLength(JSON.stringify(lab)) < 64000);
+  });
+}
+
+for (const [reason, mutate] of Object.entries({
+  "unknown release tier": ({ candidate }) => candidate.tier = "development",
+  "wrong candidate": ({ reports }) => reports[0].artifact = digest("rebuilt"),
+  "wrong commit": ({ reports }) => reports[1].commit = "c".repeat(40),
+  "floating browser": ({ reports }) => reports[0].browserSha256 = digest("floating"),
+  "replaced first attempt": ({ reports }) => reports[0].attempt = "2",
+  "missing auto case": ({ reports }) => reports[1].suites[1].cases.pop(),
+  "skipped parity": ({ reports }) => reports[0].suites[2].result = "skipped",
+  "single seed": ({ reports }) => reports[1].suites[1].schedules = 1,
+  "missing evidence": ({ lab }) => lab.records.pop(),
+  "duplicate variant": ({ lab }) => lab.records[0] = lab.records[1],
+  "duplicate receipt": ({ lab }) => lab.records[0].receipt = lab.records[1].receipt,
+  "other package": ({ lab }) => lab.records[0].artifact = digest("rebuilt"),
+  "same build as baseline": ({ candidate, lab }) =>
+    lab.records.find(row => row.variant === "v4-upgrade-rollback").baseline = candidate.windows,
+  "missing DPI": ({ lab }) => lab.records.find(row => row.variant === "dpi-125-zoom-110").dpiPercent = 150,
+  "missing login": ({ lab }) => lab.records.find(row => row.variant === "second-account").variant = "same-account-other-logon",
+  "insufficient accounts": ({ lab }) => lab.records.find(row => row.variant === "second-account").accounts = 1,
+  "wrong stable version": ({ lab }) => lab.stable = "100.0.0.1",
+  "short watch": ({ lab }) => lab.records.find(row => row.variant === "905s").elapsedMs = 1,
+  "stop delay": ({ lab }) => lab.records.find(row => row.variant === "stop-latency").p95ms = 251,
+  "smoke benchmark": ({ lab }) => lab.records.find(row => row.variant === "ba-triple").samples = 1,
+  "invalid memory baseline": ({ lab }) => lab.records.find(row => row.variant === "ab-single").baselinePeakMiB = 0,
+  "wrong visual dispatch": ({ lab }) => lab.records.find(row => row.variant === "h5-negative").invalidWrites = 1,
+  "admin runner": ({ lab }) => lab.records[0].account = "admin",
+  "server as Win11": ({ lab }) => lab.records[0].system = "server-2025",
+  "first failure": ({ lab }) => lab.records[0].first = "fail",
+  "known blocker": ({ lab }) => lab.blockers.push("wrong-page"),
+  "residual registration": ({ lab }) => lab.records[0].registration = 1,
+  "unverified cleanup": ({ reports }) => delete reports[0].suites[0].privateState,
+  "lost observer": ({ lab }) => lab.records.find(row => row.capture).positiveControl = false,
+})) {
+  test("reject " + reason, () => {
+    const item = example("supported");
+    mutate(item);
+    assert.throws(() => checkRelease(item.candidate, item.reports, item.lab));
+  });
+}

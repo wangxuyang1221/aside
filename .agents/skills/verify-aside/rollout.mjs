@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { windows, windowsTree } from "./windows.mjs";
+import { windowsRollout, previousBuild } from "./windows-rollout.mjs";
 import { spawnSync } from "node:child_process";
 
 // Rebuild just the baseline runtime in /tmp using already installed dependencies.
@@ -33,6 +35,7 @@ function baseline(h) {
 // Keep one Chrome process, profile, tab and group alive across both cutovers.
 // Swap only temporary unpacked copies. Never touch an installed extension.
 export async function runRollout(h) {
+  if (windows) return windowsRollout(h);
   const { scratch, asideHome, setupProfile, launchProfile, cliPath, extensionDir, fixture,
     tracker, McpClient, verify, waitUntil, nextOp } = h;
   const v3 = baseline(h);
@@ -274,6 +277,11 @@ export async function runRollout(h) {
 // Sample the Chrome/Native Host and stdio process trees at the same
 // checkpoints as the baseline. Exclude this test runner and the ps process.
 function residentMiB() {
+  if (windows) {
+    const rows = windowsTree();
+    assert.ok(rows.some(row => /chrome\.exe$/i.test(row.comm)), "Missing browser working set");
+    return rows.reduce((sum, row) => sum + row.bytes, 0) / 1048576;
+  }
   const ps = spawnSync("ps", ["-axo", "pid=,ppid=,rss="], { encoding: "utf8" });
   assert.equal(ps.status, 0);
   const rows = ps.stdout.trim().split("\n").map(line => line.trim().split(/\s+/).map(Number));
@@ -287,12 +295,14 @@ function residentMiB() {
     pid !== process.pid && pid !== ps.pid && ids.has(pid) ? sum + rss / 1024 : sum, 0);
 }
 
-async function measure(h, old, { v, batch, rounds, connections }) {
-  const root = join(h.scratch, "batch-" + batch + "-" + v + "-" + connections);
+async function measure(h, old, { arm, batch, rounds, connections }) {
+  const v = arm === "baseline" && !windows ? 3 : 4;
+  const root = join(h.scratch, "batch-" + batch + "-" + arm + "-" + connections);
   const asideHome = join(root, "home");
   const userDataDir = join(root, "profile");
-  const cli = v === 3 ? join(old, "dist", "cli.js") : h.cliPath;
-  const extension = v === 3 ? join(old, "extension") : h.extensionDir;
+  const cli = arm === "baseline" ? join(old, "dist", "cli.js") : h.cliPath;
+  const extension = arm === "baseline" ? join(old, "extension") : h.extensionDir;
+  if (windows) mkdirSync(asideHome, { recursive: true });
   const { pairingCode } = h.setupProfile(userDataDir, asideHome, cli);
   const { sw, context, extId, deskTabId } = await h.launchProfile(h.tracker, h.fixture,
     { userDataDir, asideHome, headed: false, extension });
@@ -345,35 +355,39 @@ async function measure(h, old, { v, batch, rounds, connections }) {
     await parallel((c, j) => v === 3
       ? c.callToolOk("aside_finish", { task: jobs[j].task, op: "done-" + j })
       : c.callToolOk("end", { task: jobs[j].task, op: "done-" + j, action: { kind: "finish" } }));
-    const stats = { v, batch, connections, durations, memoryMiB, peakMiB: Math.max(...memoryMiB),
+    const stats = { v, arm, batch, connections, durations, memoryMiB, peakMiB: Math.max(...memoryMiB),
       p95ms: [...durations].sort((a, b) => a - b)[Math.ceil(rounds * 0.95) - 1] };
     console.log("benchmark", JSON.stringify(stats));
     return stats;
   } finally {
     await all(c => c.close());
-    await context.close();
+    if (windows) await h.tracker.closeWindowsContexts();
+    else await context.close();
   }
 }
 
 export async function benchmark(h, smoke) {
-  const old = baseline(h);
+  const old = windows ? previousBuild(h, true) : baseline(h);
   const rounds = smoke ? 1 : 30;
   const failures = [];
   for (let batch = 1; batch <= (smoke ? 1 : 2); ++batch) {
     for (const connections of [3, 1]) {
       const stats = {};
-      for (const v of batch === 1 ? [3, 4] : [4, 3]) {
-        stats[v] = await measure(h, old, { batch, v, rounds, connections });
+      const order = old ? ["baseline", "candidate"] : ["candidate"];
+      for (const arm of batch === 1 ? order : order.reverse()) {
+        stats[arm] = await measure(h, old, { batch, arm, rounds, connections });
       }
       if (smoke) continue;
       for (const key of ["p95ms", "peakMiB"]) {
-        if (stats[3][key] <= 0 || stats[4][key] > 1.25 * stats[3][key]) {
-          failures.push(`batch=${batch} connections=${connections} ${key} v4=${stats[4][key]} v3=${stats[3][key]}`);
+        if (!(stats.candidate[key] > 0) || (old && (!(stats.baseline[key] > 0) ||
+          stats.candidate[key] > 1.25 * stats.baseline[key]))) {
+          failures.push(`batch=${batch} connections=${connections} ${key} candidate=${stats.candidate[key]} baseline=${stats.baseline?.[key]}`);
         }
       }
     }
   }
   if (smoke) return "smoke only, no budget decision";
   assert.equal(failures.length, 0, "Invalid baseline or exceeded 1.25× budget: " + failures.join(", "));
+  assert.ok(old, "Absolute measurements only. Set ASIDE_WINDOWS_BASELINE for the 1.25x decision.");
   return "two batches of 30 rounds per version with one and three connections";
 }

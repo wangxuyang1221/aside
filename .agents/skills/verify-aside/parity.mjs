@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { within } from "./windows.mjs";
 import { installProbe } from "./attached.mjs";
 
 const contracts = JSON.parse(readFileSync(new URL("./contracts.json", import.meta.url), "utf8"));
@@ -65,7 +66,11 @@ export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch 
   window.events = [];
   window.modifiers = [];
   mark.onauxclick = e => { if (e.button === 1) events.push('middle') };
-  mark.onmousedown = e => modifiers.push([e.altKey, e.ctrlKey, e.metaKey, e.shiftKey]);
+  mark.onmousedown = e => {
+    // Windows autoscroll can consume the middle button before auxclick.
+    if (e.button === 1) e.preventDefault();
+    modifiers.push([e.altKey, e.ctrlKey, e.metaKey, e.shiftKey]);
+  };
   window.token = crypto.randomUUID();
   bulk.onclick = () => {
     batch.hidden = !batch.hidden;
@@ -256,7 +261,7 @@ async function exerciseUpstreamPage(d, extractRef) {
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [130, 40]);
   const autoFile = /\[Screenshot[^\]]*\]\(([^)]+\.png)\)/.exec(shot.text);
   assert.ok(autoFile, "Missing auto-generated screenshot link");
-  assert.deepEqual(readFileSync(resolve(cwd, autoFile[1])), png);
+  assert.deepEqual(readFileSync(within(cwd, resolve(cwd, autoFile[1]))), png);
   const viewport = await raw("browser_take_screenshot");
   const bytes = Buffer.from(viewport.content.find(block => block.type === "image").data, "base64");
   assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [831, 612]);
@@ -422,8 +427,9 @@ async function prepareDaily(s, mode, url) {
   const { tracker, fixture, scratch, headed, McpClient, cliPath } = h;
   const userDataDir = join(scratch, "chrome");
   const { pairingCode } = h.setupProfile(userDataDir, scratch);
+  // A borrowed tab must start at the native window size so clearing emulation restores it.
   const { context, sw, extId, deskTabId, deskWindowId, browser } =
-    await h.launchProfile(tracker, fixture, { userDataDir, asideHome: scratch, headed });
+    await h.launchProfile(tracker, fixture, { userDataDir, asideHome: scratch, headed, viewport: null });
   console.log("  chrome=" + browser.pid);
   await h.pairViaPopup(context, extId, pairingCode, client, deskTabId, sw);
   const target = await h.openTrackedTab(context, sw, url, { activateDeskId: deskTabId });
@@ -431,6 +437,7 @@ async function prepareDaily(s, mode, url) {
   const tabs = () => sw.evaluate(async () => (await chrome.tabs.query({})).map(({ id, url, active }) => ({ id, url, active })));
   const before = await tabs();
   await installProbe(sw);
+  s.dailyWorker = sw;
   const daily = { target, tabs, context, sw, deskTabId };
   if (mode === "popup" || mode === "indexed-close") return daily;
   const fresh = new McpClient(scratch, tracker, cliPath, { cwd: scratch, trace });
@@ -472,8 +479,11 @@ async function prepareDaily(s, mode, url) {
 }
 
 async function claim(s, tabId, task) {
+  // DOMContentLoaded can precede the tab's transition out of "loading".
+  await s.h.waitUntil(() => s.dailyWorker.evaluate(async id => (await chrome.tabs.get(id)).status === "complete", tabId),
+    5000, 25, "Chrome did not finish loading the candidate " + tabId);
   const row = (await s.h.findAll(s.client)).tabs.find(t => t.tabId === tabId);
-  assert.ok(row?.tab && row.control, "Missing control candidate " + tabId);
+  assert.ok(row?.tab && row.control, "Missing control candidate " + tabId + " reason=" + (row?.reason ?? "absent"));
   const lease = await s.bind({ kind: "tab", task, tab: row.tab });
   assert.equal(lease.tabId, tabId);
   return lease;
@@ -709,7 +719,7 @@ async function mediaAndFiles(s, p, observer) {
     if (args.file) {
       assert.ok(file && file !== "auto");
       const path = resolve(s.root, file);
-      assert.ok(path.startsWith(s.root + "/"), "Screenshot is outside root");
+      within(s.root, path);
       if (args.file !== "auto") assert.equal(path, resolve(s.root, args.file));
       assert.deepEqual(readFileSync(path), bytes);
       files.set(path, bytes);
@@ -920,6 +930,8 @@ async function popup(s, p, daily) {
   const before = await again.snapshot();
   await page.evaluate(() => window.close());
   await h.waitUntil(() => page.isClosed(), 5000, 50, "Receipt failed to close itself");
+  await h.waitUntil(() => daily.sw.evaluate(id => globalThis.__asideProbe.events.some(
+    e => e.method === "removed" && e.tabId === id), lease.tabId), 5000, 25, "Missing popup removal");
   await s.fail("snapshot", { tab: again.tab }, "TARGET_CLOSED");
   await rejectEdit(before);
   assert.ok(!(await s.status(next.task)).some(t => t.tab === again.tab));

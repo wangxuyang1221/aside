@@ -11,10 +11,11 @@ import {
   writeFileSync,
   constants,
 } from 'node:fs'
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import { fail, token } from './errors.js'
+import { validWindowsPath, win, windows } from './platform/windows.js'
 
 const base = {
   alias: z.string().min(1),
@@ -59,7 +60,7 @@ export function loadPolicy(): Policy {
       len += n
     }
     if (!len || len === data.length) fail('INVALID_POLICY')
-    const config = policy.parse(JSON.parse(data.subarray(0, len).toString('utf8')))
+    const config = policy.parse(JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(data.subarray(0, len))))
     if (new Set(config.grants.map((g) => g.alias)).size !== config.grants.length) fail('INVALID_POLICY')
     data.fill(0)
     return config
@@ -80,13 +81,16 @@ export function authorize(policy: Policy, alias: string, profile: string, kind: 
 
 function within(root: string, file: string) {
   const path = relative(root, file)
-  return path !== '' && path !== '..' && !path.startsWith('../') && !isAbsolute(path)
+  return path !== '' && path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path)
 }
 function pathIn(roots: string[], name: string) {
   if (!name || name.includes('\0') || !roots.length || !roots.every(isAbsolute)) fail('PATH_OUTSIDE_ROOTS')
+  if (windows && (!validWindowsPath(name, true) || !roots.every((r) => validWindowsPath(r))))
+    fail('PATH_OUTSIDE_ROOTS')
   const file = resolve(roots[0], name)
   const root = roots.find((r) => within(r, file))
   if (!root) fail('PATH_OUTSIDE_ROOTS')
+  if (windows) return { path: file, name: relative(root, file) }
   const base = realpathSync(root)
   const path = resolve(base, relative(root, file))
   if (!within(base, path) || realpathSync(dirname(path)) !== dirname(path)) fail('PATH_OUTSIDE_ROOTS')
@@ -95,6 +99,7 @@ function pathIn(roots: string[], name: string) {
 export function readInput(roots: string[], name: string) {
   try {
     const { path } = pathIn(roots, name)
+    if (windows) return { name: basename(path), buffer: win().read(path, false) }
     if (!lstatSync(path).isFile()) fail('PATH_OUTSIDE_ROOTS')
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
@@ -118,7 +123,8 @@ export function checkOutput(roots: string[], name: string) {
   let exists: boolean
   try {
     const file = pathIn(roots, name === 'auto' ? 'aside' : name)
-    exists = name !== 'auto' && !!lstatSync(file.path, { throwIfNoEntry: false })
+    const found = windows ? !!win().exists(file.path) : !!lstatSync(file.path, { throwIfNoEntry: false })
+    exists = name !== 'auto' && found
   } catch {
     fail('PATH_OUTSIDE_ROOTS', 'publish')
   }
@@ -128,6 +134,10 @@ export function publish(roots: string[], input: string, extension: string, data:
   const name = input === 'auto' ? token('aside') + '.' + extension : input
   try {
     const file = pathIn(roots, name)
+    if (windows) {
+      win().write(file.path, token('.aside'), Buffer.from(data), false, false)
+      return { file: file.name, uri: pathToFileURL(file.path).href }
+    }
     const temp = join(dirname(file.path), token('.aside'))
     writeFileSync(temp, data, { mode: 0o600, flag: 'wx' })
     try {

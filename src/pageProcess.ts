@@ -1,4 +1,6 @@
 import { execFileSync, fork } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { basename, dirname, join } from 'node:path'
 import { existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -6,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { Failure, fail, token, errorCode, type Fault } from './errors.js'
 import type { Bridge, Event } from './native.js'
 import type { ActionReply, Control, PageCall, Settings, Engine } from './page.js'
+import { home, launcher, recoverExecutors, win, windows } from './platform/windows.js'
 
 export type Resources = { directory: string; browserPid?: number }
 export type PageState = ReturnType<Engine['status']> & { opener?: string; originOp?: string }
@@ -25,6 +28,8 @@ export type Request =
   | { kind: 'close'; tab: string }
   | { kind: 'run'; tab: string; call: PageCall; settings: Settings }
 type Incoming =
+  | { kind: 'boot'; birth: string }
+  | { kind: 'ready' }
   | { kind: 'response'; id: string; result: unknown; fault?: Fault }
   | { kind: 'signal'; resources: Resources }
   | { kind: 'cdp'; tab: string; body: object }
@@ -63,22 +68,38 @@ function minimalEnv() {
     'ASIDE_CHROMIUM_EXECUTABLE',
     'PLAYWRIGHT_BROWSERS_PATH',
     'SystemRoot',
+    ...(windows ? ['USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'WINDIR', 'PROGRAMFILES',
+      'PROGRAMFILES(X86)', 'PROGRAMDATA', 'COMSPEC', 'PATHEXT'] : []),
   ])
     if (process.env[key]) env[key] = process.env[key]
   return env
 }
+function startExecutor() {
+  if (windows) {
+    win().home(home, true)
+    recoverExecutors(true)
+  }
+  const entry = windows ? './platform/bootstrap.js' : './executor.js'
+  return fork(fileURLToPath(new URL(entry, import.meta.url)), [], {
+    execArgv: [],
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    ...(windows ? { windowsHide: true } : {}),
+    env: minimalEnv(),
+  })
+}
 // One process per acquired daily tab or isolated browser context. The parent owns
 // the browser kill deadline even when an authorized snippet blocks the event loop.
 export class PageProcess {
-  private child = fork(fileURLToPath(new URL('./executor.js', import.meta.url)), [], {
-    execArgv: [],
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    env: minimalEnv(),
-  })
+  private child = startExecutor()
+  private job?: object
+  private directory?: string
+  private starting: object[] | undefined = windows ? [] : undefined
+  private monitor?: NodeJS.Timeout
   private pending = new Map<string, (answer: Extract<Incoming, { kind: 'response' }>) => void>()
   private controls = new Map<string, (request: Control) => Promise<string>>()
   private resources?: Resources
   private closing?: Promise<void>
+  private runningLocal = 0
   private exited: Promise<void>
   private dailyTab?: string
   private bridge?: Bridge
@@ -86,7 +107,9 @@ export class PageProcess {
   private reusable = true
   constructor() {
     this.exited = new Promise((resolve) => {
-      const exit = () => {
+      const exit = async () => {
+        clearInterval(this.monitor)
+        if (this.job) win().stop(this.job)
         for (const [id, receive] of this.pending)
           receive({
             kind: 'response',
@@ -95,12 +118,37 @@ export class PageProcess {
             fault: { code: 'OUTCOME_UNKNOWN', effect: 'unknown', stage: 'executor' },
           })
         if (!this.closing) this.lost?.()
+        if (this.job) {
+          await this.finishCleanup(this.job)
+        }
         resolve()
       }
       this.child.once('exit', exit)
       this.child.once('error', () => (this.child.pid ? this.child.kill() : exit()))
     })
     this.child.on('message', (m: Incoming) => {
+      if (m.kind === 'boot') {
+        if (!windows || this.job || this.closing || !this.child.pid) return
+        const directory = join(home, 'aside-v4-page-' + this.child.pid + '-' + randomUUID())
+        try {
+          this.job = win().contain(this.child.pid, m.birth, launcher, directory)
+          this.directory = directory
+          this.monitor = setInterval(() => {
+            if (this.job && win().status(this.job) !== -1) win().stop(this.job)
+          }, 250)
+          this.child.send({ directory }, () => {})
+        } catch {
+          this.child.kill()
+        }
+        return
+      }
+      if (m.kind === 'ready') {
+        if (!this.job || !this.starting || this.closing) return
+        const queued = this.starting
+        this.starting = undefined
+        for (const packet of queued) this.send(packet)
+        return
+      }
       if (m.kind === 'response') return this.pending.get(m.id)?.(m)
       if (m.kind === 'signal') {
         this.resources = m.resources
@@ -118,6 +166,26 @@ export class PageProcess {
         (e) => this.send({ kind: 'reply', id: m.id, error: errorCode(e) }),
       )
     })
+  }
+  private async finishCleanup(job: object) {
+    const deadline = Date.now() + 8000
+    // The independent helper still owns cleanup after a stdio disconnect.
+    // Waiting for its exit must not keep an otherwise idle MCP process alive.
+    while (win().status(job) === -1 && Date.now() < deadline) await delay(25, undefined, { ref: false })
+    if (win().status(job) === 0 || !this.directory) return
+    console.error('Executor cleanup helper failed. Checking the owned directory.')
+    // On helper loss the worker may exit before the last Chromium file closes.
+    // Each retry checks the process identities, volume and directory ID anew.
+    do {
+      try {
+        win().recoverLease(this.directory)
+        if (!existsSync(this.directory)) return
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EBUSY') break
+      }
+      await delay(40)
+    } while (Date.now() < deadline)
+    console.error('Cannot verify cleanup. Check ASIDE_HOME before continuing.')
   }
   prepare() {
     return this.call({ kind: 'prepare' })
@@ -139,7 +207,8 @@ export class PageProcess {
     )
   }
   private send(m: object) {
-    if (this.child.connected) this.child.send(m, () => {})
+    if (this.starting) this.starting.push(m)
+    else if (this.child.connected) this.child.send(m, () => {})
   }
   receive(body: Event['body']) {
     this.send({ kind: 'cdp', body })
@@ -194,9 +263,11 @@ export class PageProcess {
     )
       this.reusable = false
     this.controls.set(tab, control)
+    if (call.name === 'run_local') this.runningLocal++
     try {
       return await this.call<ActionReply>({ kind: 'run', tab, call, settings }, signal)
     } finally {
+      if (call.name === 'run_local') this.runningLocal--
       this.controls.delete(tab)
     }
   }
@@ -205,10 +276,19 @@ export class PageProcess {
   }
   private async shutdown() {
     if (this.child.connected) this.child.disconnect()
+    // With stdin closed, the job and its independent helper can finish
+    // teardown even when a Chromium process is slow to release its files.
+    if (this.job && win().status(this.job) === -1) {
+      this.child.unref()
+      this.monitor?.unref()
+    }
+    if (this.job && this.runningLocal) win().stop(this.job)
     const timer = setTimeout(() => {
+      if (this.job) return win().stop(this.job)
       if (this.child.pid) reapBlocked(this.child.pid, this.resources)
       this.child.kill('SIGKILL')
     }, 1600)
+    if (windows) timer.unref()
     try {
       await this.exited
     } finally {
