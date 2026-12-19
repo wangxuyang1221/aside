@@ -7,6 +7,7 @@ import { runInNewContext } from "node:vm";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
+import { crc32, deflateRawSync } from "node:zlib";
 import { aliveWindows, compileObserver, recordTree, registration, requireDisposable, windows, within } from "./windows.mjs";
 import { checkResponse, verifyResponseChecks } from "./contract.mjs";
 import { startFixtureServer, diagnosticText } from "./verify.mjs";
@@ -239,7 +240,7 @@ import { lifecycleCheck } from "./oracle/lifecycle-check.mjs";
 import { closureCheck } from "./oracle/closure-check.mjs";
 import { deliveryCheck } from "./oracle/delivery-check.mjs";
 import { initial, step } from "./oracle/gesture.mjs";
-import { checkRecording } from "./optional.mjs";
+import { checkDefaultTrace, checkRecording } from "./optional.mjs";
 
 test("strict and wire schemas cover every registered union and reject invalid combinations", () => {
   assert.ok(check().violations > 0);
@@ -268,7 +269,7 @@ test("a sent click can neither become none nor dispatch a second press", () => {
     assert.equal(state.effect, "unknown");
   }
 });
-test("only successful modern file publications may return a single matching resource link", () => {
+test("successful modern file publications require exactly one matching resource link", () => {
   const artifact = { artifact: "A", mime: "text/plain", bytes: 7, uri: "file:///sample.txt" };
   const link = { type: "resource_link", uri: artifact.uri, name: "sample.txt" };
   const data = { ok: true, key: "op", receipt: "R", effect: "done", artifact };
@@ -280,12 +281,21 @@ test("only successful modern file publications may return a single matching reso
     ["export_file", { key: "op", artifact: "A" }]]) {
     for (const version of ["2025-06-18", "2025-11-25", "2024-11-05"]) {
       const check = (blocks, body = data) => checkResponse(name, args, wire(body, blocks, version), version);
-      check([]);
-      if (version === "2024-11-05") assert.throws(() => check([link]));
-      else check([link]);
+      if (version === "2024-11-05") {
+        check([]);
+        assert.throws(() => check([link]));
+      } else {
+        assert.throws(() => check([]));
+        check([link]);
+        check([{ ...link, mimeType: artifact.mime, title: "Sample", description: "Text file" }]);
+        for (const field of ["mimeType", "description", "title"])
+          for (const value of [1, "", "   ", null]) assert.throws(() => check([{ ...link, [field]: value }]));
+      }
       for (const bad of [[link, link], [{ ...link, type: "text" }], [{ ...link, uri: link.uri + "x" }],
-        [{ ...link, name: "" }], [{ ...link, name: 7 }]]) assert.throws(() => check(bad));
+        [{ ...link, name: "" }], [{ ...link, name: "   " }], [{ ...link, name: 7 }],
+        [{ ...link, unknown: "extra" }]]) assert.throws(() => check(bad));
       const { uri, ...cached } = artifact;
+      check([], { ...data, artifact: cached });
       assert.throws(() => check([link], { ...data, artifact: cached }));
       const failure = { ok: false, code: "DENIED", stage: "authorize", effect: "none", next: "allow", artifact };
       check([], failure);
@@ -301,6 +311,53 @@ test("only successful modern file publications may return a single matching reso
 test("a file signature alone cannot establish a playable recording or trace", () => {
   assert.throws(() => checkRecording("trace", Buffer.from("504b0506", "hex")));
   assert.throws(() => checkRecording("video", Buffer.from("1a45dfa37765626d", "hex")));
+});
+
+function traceZip(event, resource) {
+  const files = [["trace.trace", JSON.stringify(event) + '\n{"type":"after"}\n']];
+  if (resource) files.push([resource, "synthetic content"]);
+  const entries = [], directory = [];
+  let offset = 0;
+  for (const [name, text] of files) {
+    const data = Buffer.from(text);
+    const packed = deflateRawSync(data);
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(8, 8);
+    header.writeUInt32LE(crc32(data), 14);
+    header.writeUInt32LE(packed.length, 18);
+    header.writeUInt32LE(data.length, 22);
+    header.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50);
+    central.writeUInt16LE(20, 4);
+    header.copy(central, 6, 4);
+    central.writeUInt32LE(offset, 42);
+    entries.push(header, Buffer.from(name), packed);
+    directory.push(central, Buffer.from(name));
+    offset += header.length + name.length + packed.length;
+  }
+  const index = Buffer.concat(directory);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(index.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...entries, index, end]);
+}
+
+test("default trace ZIPs exclude screenshots, snapshots, sources and attachments", () => {
+  const event = { type: "context-options", options: { sources: false, screenshots: false, snapshots: false } };
+  checkDefaultTrace(traceZip(event));
+  for (const field of ["sources", "screenshots", "snapshots"])
+    assert.throws(() => checkRecording("trace", traceZip({ ...event, options: { [field]: true } })), /Unsafe default trace options/);
+  for (const name of ["resources/src@abc.txt", "sources/file", "src/hash.ts", "file.js", "attachments/opaque",
+    "resources/hash.png", "snapshots/frame"])
+    assert.throws(() => checkDefaultTrace(traceZip(event, name)), /Unexpected default trace resource/);
+  assert.throws(() => checkDefaultTrace(traceZip({ type: "after", attachments: [{ name: "code.ts" }] })),
+    /Unexpected default trace capture/);
 });
 
 test("a video block must carry frame data for the declared video track", () => {

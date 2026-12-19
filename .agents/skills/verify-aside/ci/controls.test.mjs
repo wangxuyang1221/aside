@@ -162,9 +162,14 @@ test("the reviewed ledger binds all 71 promises to known cases", () => {
   changed.rows.pop();
   assert.throws(() => validate(changed));
   assert.equal(matrix.rows.length, 71);
-  const incomplete = structuredClone(matrix);
-  incomplete.rows.find(r => r.id === "R5").cases = ["isolated-race-replay"];
-  assert.throws(() => validate(incomplete), /R5 missing/);
+  for (const id of ["A02", "A06", "A11", "R2", "R3", "R5", "R7"]) {
+    for (const name of matrix.rows.find(r => r.id === id).cases) {
+      const incomplete = structuredClone(matrix);
+      const row = incomplete.rows.find(r => r.id === id);
+      row.cases = row.cases.filter(c => c !== name);
+      assert.throws(() => validate(incomplete), new RegExp(id + " missing " + name));
+    }
+  }
   const supported = labRequirements("supported");
   assert.equal(supported.filter(row => row.platform === "windows" && row.variant.startsWith("dpi-")).length, 8);
 });

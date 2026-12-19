@@ -139,11 +139,11 @@ async function desktop(h, w, browser, samples) {
     await verifyPixels(observer, image, [["Remote workspace", 20, 36], ["Home", 280, 100], ["Hosts", 40, 112, 155]]);
     async function step(op, at, labels, gesture = { kind: "click" }) {
       assert.equal(image.pointable, true, "Expected pointable before " + op);
-      const target = { image: image.image, ...at };
+      const point = { image: image.image, ...at };
       const input = { page: image.page, key: op };
       const result = gesture.kind === "wheel"
-        ? await w.call("pointer", { ...input, gesture: { at: target, wheel: { dx: gesture.dx, dy: gesture.dy } } })
-        : await w.call("click", { ...input, target });
+        ? await w.call("pointer", { ...input, gesture: { at: point, wheel: { dx: gesture.dx, dy: gesture.dy } } })
+        : await w.call("click", { ...input, target: point });
       page.page = result.page;
       image = await w.screenshot(page, op + ".result", { receipt: result.receipt, region: panel, ms: 5000 });
       if (gesture.kind === "wheel") {

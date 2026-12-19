@@ -162,41 +162,47 @@ function checkWebM(bytes) {
   assert.ok(frames > 0, "No clustered WebM video frame");
 }
 
-export function checkRecording(tool, bytes) {
-  if (tool === "trace") {
-    assert.equal(bytes.readUInt32LE(0), 0x04034b50);
-    const end = bytes.lastIndexOf(Buffer.from("504b0506", "hex"));
-    assert.ok(end >= 0 && end + 22 + bytes.readUInt16LE(end + 20) === bytes.length);
-    const count = bytes.readUInt16LE(end + 10);
-    let cursor = bytes.readUInt32LE(end + 16);
-    assert.equal(cursor + bytes.readUInt32LE(end + 12), end);
-    let traceEvents = 0;
-    for (let i = 0; i < count; i++) {
-      assert.equal(bytes.readUInt32LE(cursor), 0x02014b50);
-      assert.equal(bytes.readUInt32LE(bytes.readUInt32LE(cursor + 42)), 0x04034b50);
-      const len = bytes.readUInt16LE(cursor + 28);
-      const name = bytes.toString("utf8", cursor + 46, cursor + 46 + len);
-      assert.doesNotMatch(name, /(?:^|\/)(?:screenshots?|snapshots?)(?:\/|\.)|\.(?:jpe?g|png|webp)$/i);
-      if (name.endsWith(".trace")) {
-        const header = bytes.readUInt32LE(cursor + 42);
-        const start = header + 30 + bytes.readUInt16LE(header + 26) + bytes.readUInt16LE(header + 28);
-        const stored = bytes.subarray(start, start + bytes.readUInt32LE(cursor + 20));
-        const data = bytes.readUInt16LE(cursor + 10) === 0 ? stored : inflateRawSync(stored, { maxOutputLength: 16 << 20 });
-        assert.equal(data.length, bytes.readUInt32LE(cursor + 24));
-        for (const line of data.toString().split("\n").filter(Boolean)) {
-          const event = JSON.parse(line);
-          assert.equal(typeof event.type, "string");
-          assert.ok(!["screencast-frame", "frame-snapshot", "resource-snapshot"].includes(event.type),
-            "Default trace captured a screenshot or snapshot");
-          assert.ok(!event.options?.screenshots && !event.options?.snapshots);
-          traceEvents++;
-        }
+export function checkDefaultTrace(bytes) {
+  assert.equal(bytes.readUInt32LE(0), 0x04034b50);
+  const end = bytes.lastIndexOf(Buffer.from("504b0506", "hex"));
+  assert.ok(end >= 0 && end + 22 + bytes.readUInt16LE(end + 20) === bytes.length);
+  const count = bytes.readUInt16LE(end + 10);
+  let cursor = bytes.readUInt32LE(end + 16);
+  assert.equal(cursor + bytes.readUInt32LE(end + 12), end);
+  let traceEvents = 0;
+  for (let i = 0; i < count; i++) {
+    assert.equal(bytes.readUInt32LE(cursor), 0x02014b50);
+    const header = bytes.readUInt32LE(cursor + 42);
+    assert.equal(bytes.readUInt32LE(header), 0x04034b50);
+    const len = bytes.readUInt16LE(cursor + 28);
+    const name = bytes.toString("utf8", cursor + 46, cursor + 46 + len);
+    assert.equal(bytes.toString("utf8", header + 30, header + 30 + bytes.readUInt16LE(header + 26)), name);
+    // This fixture only produces Playwright metadata. Even opaque resources can contain source files.
+    assert.match(name, /^trace\.(?:trace|network|stacks)$/, "Unexpected default trace resource");
+    if (name.endsWith(".trace") || name.endsWith(".network")) {
+      const start = header + 30 + bytes.readUInt16LE(header + 26) + bytes.readUInt16LE(header + 28);
+      const stored = bytes.subarray(start, start + bytes.readUInt32LE(cursor + 20));
+      const data = bytes.readUInt16LE(cursor + 10) === 0 ? stored : inflateRawSync(stored, { maxOutputLength: 16 << 20 });
+      assert.equal(data.length, bytes.readUInt32LE(cursor + 24));
+      for (const line of data.toString().split("\n").filter(Boolean)) {
+        const event = JSON.parse(line);
+        assert.equal(typeof event.type, "string");
+        assert.ok(!["screencast-frame", "frame-snapshot", "resource-snapshot", "source", "attachment"].includes(event.type)
+          && !event.attachments?.length, "Unexpected default trace capture");
+        const options = event.options;
+        assert.ok(!options?.screenshots && !options?.snapshots && !options?.sources, "Unsafe default trace options");
+        if (name.endsWith(".trace")) traceEvents++;
       }
-      cursor += 46 + len + bytes.readUInt16LE(cursor + 30) + bytes.readUInt16LE(cursor + 32);
     }
-    assert.equal(cursor, end);
-    assert.ok(traceEvents > 1, "Missing trace events");
-  } else checkWebM(bytes);
+    cursor += 46 + len + bytes.readUInt16LE(cursor + 30) + bytes.readUInt16LE(cursor + 32);
+  }
+  assert.equal(cursor, end);
+  assert.ok(traceEvents > 1, "Missing trace events");
+}
+
+export function checkRecording(tool, bytes) {
+  if (tool === "trace") checkDefaultTrace(bytes);
+  else checkWebM(bytes);
 }
 
 // Probe the same Playwright installation outside Aside. An arbitrary startup

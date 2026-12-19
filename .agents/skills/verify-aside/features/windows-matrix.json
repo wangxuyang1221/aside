@@ -379,8 +379,8 @@
     {
       "id": "A02",
       "promise": "aside_find → tabs",
-      "verdict": "按 Profile 和标签编号核对目录、分页总数、当前标签与在线覆盖状态",
-      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "verdict": "逐项比对单、双 Profile 的标签编号与在线覆盖。单 Profile 按每页一个标签核对总数、匹配数和当前标签",
+      "observe": "Chrome 标签查询、MCP 分页目录与覆盖状态",
       "cases": [
         "attached-complete-discovery",
         "attached-two-profiles-and-revoke"
@@ -417,8 +417,8 @@
     {
       "id": "A06",
       "promise": "aside_claim → attach",
-      "verdict": "候选原位控制和两连接互斥，切换前后台后保持正确页",
-      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "verdict": "原位借页保留文档标识，两连接同时借同一页仅一个成功，另一方返回 BUSY 且无效果。切换前后台并复核后仍在原页点击",
+      "observe": "Chrome 激活状态、原文档标识、输入事件、点击计数和 MCP 回执",
       "cases": [
         "attached-complete-discovery",
         "attached-cross-connection-and-review"
@@ -464,8 +464,8 @@
     {
       "id": "A11",
       "promise": "aside_stop → stop",
-      "verdict": "独立停止整任务和扩展停止单页，保留日用页并拒绝后续点击",
-      "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
+      "verdict": "导航未完成时停止隔离任务，两页均拒绝点击，其他任务仍可操作。日用页移动后分别经 MCP 停止任务和扩展停止单页，保留原文档，阻断按下与后续点击，单页停止不影响同任务另一页",
+      "observe": "回环导航请求、扩展面板、Chrome 输入命令、原文档事件与 MCP 回执",
       "cases": [
         "isolated-stop-fence",
         "attached-stop-in-flight"
@@ -593,8 +593,8 @@
     {
       "id": "R2",
       "promise": "Catalog and focus",
-      "verdict": "分页核对当前标签和总数，后台点击不激活，显式展示后核对激活状态，有界面模式另查前台 PID。两 Profile 分开配对、暂停其中一个并撤销全部配对",
-      "observe": "Chrome 标签、扩展面板、Profile 覆盖状态与前台进程",
+      "verdict": "单 Profile 分页核对当前标签和总数，后台点击后桌面标签仍激活，显式展示后目标标签激活。两 Profile 分开配对、暂停其中一个并撤销全部配对",
+      "observe": "Chrome 标签、扩展面板、Profile 覆盖状态与点击计数。仅 --headed 模式另查展示后的前台进程 PID",
       "cases": [
         "attached-complete-discovery",
         "attached-two-profiles-and-revoke"
@@ -603,8 +603,8 @@
     {
       "id": "R3",
       "promise": "Acquire and collaboration",
-      "verdict": "两连接同时借页仅一个成功，人工编辑后暂停，归还并重新观察后复核继续，保护原文档和草稿，未确认弹窗不得写入",
-      "observe": "原文档、输入事件、DOM 与服务端计数",
+      "verdict": "两连接同时借页仅一个成功。人工编辑后暂停，归还并重新观察后复核继续，保留原文档和草稿。未确认弹窗不发放可写页凭据，直接用候选标签点击被拒绝",
+      "observe": "原文档标识、输入事件、字段值、弹窗点击计数和 MCP 回执",
       "cases": [
         "attached-complete-discovery",
         "attached-edit-guards",
@@ -631,7 +631,7 @@
       "id": "R5",
       "promise": "Races and recovery",
       "verdict": "100 个可重放调度组合并发点击、过期填写、同键重放和异参冲突，其中移动后和按下后各停止 10 次。两连接抢页仅一个成功，独立停止及扩展停止阻断后续按下。核对未决回执、复核限制和 Profile 访问变化",
-      "observe": "回执、最终派发日志与页面计数",
+      "observe": "操作回执、回环手势请求、Chrome 输入命令、原文档事件与点击计数",
       "cases": [
         "isolated-race-replay",
         "isolated-intent-ownership",
@@ -656,8 +656,8 @@
     {
       "id": "R7",
       "promise": "Privacy and policy",
-      "verdict": "合成策略通过独立管道注入，验证人工编辑保护、保密页拒绝追踪及录像、默认追踪不含截图和快照，核对单个 Profile 暂停和全部撤销",
-      "observe": "合成哨兵、工作目录差分、客户端与服务端记录",
+      "verdict": "通过独立管道注入合成授权。错误字段拒写且无输入，指定字段仅确认一次。核对人工编辑保护、保密页拒绝追踪及录像、默认追踪不含截图、快照和源码，验证单个 Profile 暂停和全部撤销",
+      "observe": "字段输入和回环确认计数、标准输出与错误流中的哨兵检查、工作目录差分、追踪 ZIP 条目与事件、扩展覆盖状态和 MCP 回执",
       "cases": [
         "isolated-policy-and-files",
         "journey-ssh",

@@ -22,9 +22,18 @@ export function validate(plan) {
     for (const name of row.cases) assert.ok(names.includes(name), row.id + " has an unknown case");
   }
   for (const name of names) assert.ok(plan.rows.some(row => row.cases.includes(name)), "Unmapped case " + name);
+  const inventory = ["attached-complete-discovery", "attached-two-profiles-and-revoke"];
   const mandatory = {
-    R5: ["isolated-race-replay", "isolated-stop-fence", "attached-stop-in-flight",
+    A02: inventory,
+    A06: ["attached-complete-discovery", "attached-cross-connection-and-review"],
+    A11: ["isolated-stop-fence", "attached-stop-in-flight"],
+    R2: inventory,
+    R3: ["attached-complete-discovery", "attached-edit-guards", "attached-replace-and-focus",
+      "attached-popup-origin", "attached-cross-connection-and-review"],
+    R5: ["isolated-race-replay", "isolated-intent-ownership", "isolated-stop-fence", "attached-stop-in-flight",
       "attached-cross-connection-and-review", "attached-two-profiles-and-revoke"],
+    R7: ["isolated-policy-and-files", "attached-edit-guards", "optional-trace", "optional-video",
+      "attached-two-profiles-and-revoke"],
     G4: ["attached-stop-in-flight", "attached-cross-connection-and-review"],
     V1: ["optional-trace", "optional-video"],
     C2: ["optional-network-scopes"],
@@ -34,6 +43,10 @@ export function validate(plan) {
     const row = plan.rows.find(r => r.id === id);
     for (const name of cases) assert.ok(all.includes(name) && row.cases.includes(name), id + " missing " + name);
   }
+  const journeys = plan.suites.find(s => s.mode === "journeys").cases;
+  for (const id of ["R3", "R7"])
+    assert.ok(journeys.includes("journey-ssh") && plan.rows.find(r => r.id === id).cases.includes("journey-ssh"),
+      id + " missing journey-ssh");
   for (const group of plan.lab) {
     assert.ok(expected.includes(group.id) && plan.platforms.includes(group.platform));
     assert.ok(["stable", "cft"].includes(group.browser) && ["preview", "supported"].includes(group.tier));

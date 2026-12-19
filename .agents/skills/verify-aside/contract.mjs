@@ -63,11 +63,15 @@ export function checkResponse(name, args, result, version) {
   postconditions(name, args, body);
   reviewResponse(name, args, body);
   if (version !== "2024-11-05" && ["export_file", "download"].includes(name) && body.ok && body.artifact?.uri) {
-    assert.ok(blocks.length <= 1);
-    for (const block of blocks) {
-      assert.equal(block.type, "resource_link");
-      assert.equal(block.uri, body.artifact.uri);
-      assert.ok(typeof block.name === "string" && block.name.length > 0);
+    assert.equal(blocks.length, 1);
+    const [block] = blocks;
+    assert.equal(block.type, "resource_link");
+    assert.equal(block.uri, body.artifact.uri);
+    assert.ok(typeof block.name === "string" && block.name.trim().length > 0);
+    for (const [field, value] of Object.entries(block)) {
+      if (["type", "uri", "name"].includes(field)) continue;
+      assert.ok(["mimeType", "description", "title"].includes(field), "Unexpected resource link field");
+      assert.ok(typeof value === "string" && value.trim().length > 0, "Invalid resource link " + field);
     }
   } else if (!body.ok || name !== "screenshot" || args.inline === false) assert.equal(blocks.length, 0);
   else {

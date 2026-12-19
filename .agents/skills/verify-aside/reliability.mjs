@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { windows, terminateOwned } from "./windows.mjs";
-import { writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 export const grantFixture = `<!doctype html><title>Access check</title>
   <form action="/confirm" method="POST">
@@ -29,6 +29,37 @@ export const grantFixture = `<!doctype html><title>Access check</title>
   </script>`;
 
 export const sentinel = "aside-" + crypto.randomUUID();
+
+async function fieldGrant(h) {
+  const { fixture, tracker, cliPath } = h;
+  const home = h.makeAsideHome(h.scratch, "field");
+  const cwd = join(home, "workspace");
+  mkdirSync(cwd);
+  const grant = { alias: "test-field", kind: "field", origins: [fixture.baseUrl], profile: "isolated",
+    selector: "#secret", type: "password", action: fixture.baseUrl + "/confirm",
+    value: sentinel, expires: Date.now() + 60000 };
+  const client = new h.McpClient(home, tracker, cliPath, { cwd, markers: [sentinel], policy: { grants: [grant] } });
+  const before = fixture.confirmations();
+  try {
+    await client.initialize();
+    const s = session(client);
+    const lease = await s.open({ url: fixture.baseUrl + "/grant" });
+    const p = s.member(lease);
+    const value = { grant: grant.alias };
+    const denied = await s.error("fill", { key: key(), page: lease.page, target: "#other", value }, "DENIED");
+    assert.equal(denied.stage, "authorize");
+    assert.equal(denied.effect, "none");
+    assert.match((await p.read("inspect", { kind: "text" })).text, /\b0 changes\b/);
+    assert.equal(fixture.confirmations(), before);
+    await p.act("fill", { target: grant.selector, value });
+    await h.waitUntil(() => fixture.confirmations() > before, 3000, 20, "No authorized field confirmation");
+    await p.read("inspect", { values: true });
+    await s.finish(lease.task);
+  } finally { await client.close(); }
+  assert.equal(client.leaked, false, "Field value appeared on stdout or stderr");
+  assert.equal(fixture.confirmations(), before + 1);
+  assert.deepEqual(readdirSync(cwd), []);
+}
 
 // Exercise fd 3 over real child-process pipes. A successful initialize alone
 // does not prove that the policy reached the executor's admission boundary.
@@ -80,10 +111,11 @@ async function policyBoundary(h) {
     assert.equal(await result, "rejected");
   } finally { await pending.close({ force: true }); }
   console.log("  fd3 sizes=41,65537,262143 invalid=4 unclosed=terminated");
+  await fieldGrant(h);
 }
 
 import { packages } from "./contract.mjs";
-import { isolated, key } from "./session.mjs";
+import { isolated, key, session } from "./session.mjs";
 import { sameResponse } from "./oracle/lifecycle.mjs";
 import { optionalCases } from "./optional.mjs";
 
@@ -345,6 +377,7 @@ async function contexts(s, h) {
 
 async function stop(s, h) {
   const a = await s.open({ url: gates(h) });
+  const sibling = await s.write("open", { task: a.task, url: gates(h) });
   const peer = await s.open({ url: gates(h) });
   const hold = h.fixture.holdResponse("/same");
   const args = { key: key(), page: a.page, to: h.fixture.baseUrl + "/same" };
@@ -353,7 +386,10 @@ async function stop(s, h) {
   try {
     await h.waitUntil(hold.pending, 5000, 25, "Navigation never dispatched");
     await s.ok("stop", { task: a.task }, 3000);
-    await s.error("click", { key: key(), page: a.page, target: "#pay" });
+    for (const { page } of [a, sibling]) {
+      const refused = await s.error("click", { key: key(), page, target: "#pay" });
+      assert.equal(refused.effect, "none");
+    }
     await s.write("click", { page: peer.page, target: "#pay" });
   } finally { hold.resume(); }
   const result = await pending;

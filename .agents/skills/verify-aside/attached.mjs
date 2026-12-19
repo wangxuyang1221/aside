@@ -118,6 +118,19 @@ async function borrow(h, s, path = "/gates") {
   return { ...target, lease, ...s.member(lease) };
 }
 
+async function checkInventory(listing, profiles) {
+  const expected = [];
+  for (const { sw, profileId } of profiles) {
+    const ids = await sw.evaluate(async () => (await chrome.tabs.query({})).map(t => t.id));
+    expected.push(...ids.map(id => [profileId, id]));
+  }
+  assert.deepEqual(listing.tabs.map(t => [t.profile, t.tabId]).sort(), expected.sort());
+  assert.equal(listing.counts.tabs, expected.length);
+  assert.equal(listing.counts.matched, expected.length);
+  assert.deepEqual(listing.coverage.filter(p => p.online).map(p => p.profile).sort(),
+    profiles.map(p => p.profileId).sort());
+}
+
 async function discovery(h, s) {
   if (windows) verifyDoctor([h.profileId]);
   const page = await borrow(h, s);
@@ -127,7 +140,12 @@ async function discovery(h, s) {
   assert.ok((await h.getTabInfo(h.sw, h.deskTabId)).active);
   const release = await s.write("release", { task, item });
   assert.ok(release.report.pages.some(p => p.item === item && p.detached && p.retained));
-  const row = (await h.findAll(s.client)).tabs.find(t => t.tabId === page.tabId);
+  const listing = await h.findAll(s.client, { limit: 1 });
+  await checkInventory(listing, [h]);
+  assert.ok(listing.pages.length > 1 && listing.pages.every(p => p.tabs.length <= 1));
+  const desk = listing.tabs.find(t => t.tabId === h.deskTabId);
+  assert.ok(desk.active && desk.tab && listing.current === desk.tab);
+  const row = listing.tabs.find(t => t.tabId === page.tabId);
   assert.ok(!row.owner);
   const shown = await s.write("show", { tab: row.tab });
   assert.equal(shown.tabId, page.tabId);
@@ -335,15 +353,19 @@ async function popup(h, s) {
   const p = await borrow(h, s);
   const { task, item } = p.lease;
   const action = await p.act("click", { target: "#pay" });
-  await p.page.evaluate(() => { window.open("/doc", "_blank"); });
-  await h.waitUntil(async () => {
+  const [child] = await Promise.all([p.page.waitForEvent("popup", { timeout: 5000 }),
+    p.page.evaluate(() => { window.open("/doc", "_blank"); })]);
+  const tab = await h.waitUntil(async () => {
     const state = await s.ok("status", { task, from: action.key, opener: item });
     const candidate = state.members.find(m => m.access === "popup");
     if (!candidate) return false;
     assert.equal(candidate.reason, "ORIGIN_UNCONFIRMED");
     assert.ok(candidate.tab && !candidate.originKey && !candidate.page);
-    return true;
+    return candidate.tab;
   }, 5000, 100, "No unconfirmed popup candidate");
+  const refused = await s.error("click", { key: key(), page: tab, target: "#action" }, "STALE_PAGE");
+  assert.equal(refused.effect, "none");
+  assert.equal(await child.evaluate(() => window.__clickCount), 0);
   await s.finish(task);
 }
 
@@ -359,6 +381,7 @@ async function stopInFlight(h, s) {
     const p = await borrow(h, s);
     const { task, page } = p.lease;
     const original = await p.page.evaluate(() => documentToken);
+    const sibling = extension && await s.write("open", { task, url: h.fixture.baseUrl + "/gates", keep: "temporary" });
     const panel = extension && await panelFor(h);
     const stop = panel && panel.getByRole("button", { name: "Stop Tab " + p.tabId, exact: true });
     if (stop) await stop.waitFor({ timeout: 5000 });
@@ -402,6 +425,10 @@ async function stopInFlight(h, s) {
       assert.equal(outcome.operation.effect, "unknown");
       const refused = await s.error("click", { ...args, key: key() });
       assert.equal(refused.effect, "none");
+      if (sibling) {
+        await s.write("click", { page: sibling.page, target: "#pay" });
+        await s.finish(task);
+      }
       assert.deepEqual(await h.sw.evaluate(() => moveProbe.events), ["mouseMoved"]);
       assert.deepEqual(await p.page.evaluate(() => [documentToken, early, saved]), [original, [], 0]);
     } finally {
@@ -416,6 +443,7 @@ async function crossConnection(h, s) {
   try {
     await peer.initialize();
     const target = await h.openTrackedTab(h.context, h.sw, h.fixture.baseUrl + "/gates", { activateDeskId: h.deskTabId });
+    const original = await target.page.evaluate(() => documentToken);
     const clients = [s, session(peer)];
     const tabs = await Promise.all(clients.map(async c => (await h.findAll(c.client)).tabs
       .find(t => t.tabId === target.tabId && t.profile === h.profileId).tab));
@@ -423,6 +451,7 @@ async function crossConnection(h, s) {
     const win = claims.findIndex(r => r.ok);
     assert.ok(win >= 0);
     assert.equal(claims[1 - win].code, "BUSY");
+    assert.equal(claims[1 - win].effect, "none");
     const owner = clients[win];
     const { task, item, page } = claims[win];
     assert.equal(claims[win].tabId, target.tabId);
@@ -451,6 +480,7 @@ async function crossConnection(h, s) {
     await owner.error("review", review(), "UNRESOLVED");
     await owner.ok("stop", { task });
     await owner.error("review", review(), "STOPPED");
+    assert.equal(await target.page.evaluate(() => documentToken), original);
     assert.deepEqual(await target.page.evaluate(() => [draft.value, saved]), ["human", 1]);
   } finally { await peer.close(); }
 }
@@ -465,7 +495,7 @@ async function profiles(h, s) {
     const profileId = deskRow.profile;
     assert.notEqual(profileId, h.profileId);
     const inventory = await h.findAll(s.client);
-    assert.deepEqual(inventory.coverage.filter(p => p.online).map(p => p.profile).sort(), [profileId, h.profileId].sort());
+    await checkInventory(inventory, [h, { ...other, profileId }]);
     if (windows) verifyDoctor([h.profileId, profileId]);
     const a = await borrow(h, s);
     const b = await borrow({ ...h, ...other, profileId }, s);
