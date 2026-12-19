@@ -634,11 +634,12 @@ async function execute(req: Request, signal: AbortSignal): Promise<unknown> {
 
   if (req.kind === 'dispose') {
     if (!transport || !ready || watch || pending.size) fail('BUSY', 'reserve', 'none', 'wait')
+    // The pool has unbound the daily bridge. No further CDP command can
+    // receive a response here, including commands issued during disposal.
+    transport.close()
     for (const eng of engines.values()) {
-      await eng.restoreEmulation().catch(() => {})
       await eng.dispose().catch(() => {})
     }
-    transport.close()
     await dailyBrowser?.close().catch(() => {})
     engines.clear()
     engineMeta.clear()
@@ -776,6 +777,9 @@ async function execute(req: Request, signal: AbortSignal): Promise<unknown> {
   const engine = engines.get(req.tab)
   if (!engine) fail('STALE_PAGE', 'locate', 'none', 'inspect')
 
+  if (req.kind === 'commitInspect') return engine.obs.commitInspect(req.stage)
+  if (req.kind === 'discardInspect') return engine.obs.discardInspect(req.stage, req.page)
+
   if (!windows && req.call.name === 'run_local' && !watch) {
     watch = new Worker(new URL(import.meta.url), { workerData: { parentPid: process.ppid, resources } })
     watch.unref()
@@ -793,6 +797,7 @@ async function execute(req: Request, signal: AbortSignal): Promise<unknown> {
 }
 
 async function shutdownAll(): Promise<void> {
+  transport?.close()
   for (const entry of calls.values()) entry.controller.abort()
   for (const engine of engines.values()) {
     engine.fenceStop()
@@ -809,7 +814,6 @@ async function shutdownAll(): Promise<void> {
     managed.state.routes.clear()
     await managed.context.close().catch(() => {})
   }
-  transport?.close()
   await dailyContext?.catch(() => {})
   await dailyBrowser?.close().catch(() => {})
   if (isolatedBrowser) {

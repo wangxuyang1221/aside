@@ -31,6 +31,7 @@ function fields(tool,r,expected){
 export function reviewEntry(r,{redacted=false,count}={}){
  ensure(operation(r.tool),'NOT_AN_OPERATION')
  ensure(allowedEffect[r.state]?.includes(r.effect),'STATE_EFFECT')
+ if(r.batch)ensure(!redacted&&r.tool==='group'&&r.state==='settled'&&r.scope==='root','FOREIGN_BATCH')
  if(redacted)return // The preceding layer restricts conflicts to five fields.
  if(r.state==='expired'){
    ensure(Object.keys(r).every(k=>tombstone.includes(k))&&optional(r.code,['EXPIRED'])&&
@@ -46,8 +47,8 @@ export function reviewEntry(r,{redacted=false,count}={}){
    ensure(optional(r.next,bound?[...checkOnly,'answer']:checkOnly)&&
      optional(r.needs,bound?['answer','status','reconcile','handoff']:['status','reconcile','handoff']),'CHANNEL_HINT')
  }
- if(r.state==='settled'&&r.effect==='unknown')
-    ensure(optional(r.next,checkOnly)&&optional(r.needs,['status','reconcile','handoff']),'UNKNOWN_HINT')
+ if(r.state==='settled'&&(r.effect==='unknown'||r.uncertainIndex!==undefined))
+    ensure(['reconcile','stop','handoff'].includes(r.next)&&optional(r.needs,['status','reconcile','handoff']),'UNKNOWN_HINT')
  if(r.state==='settled'&&r.effect==='done')
     ensure(optional(r.next,[...checkOnly,'inspect','review','export','answer']),'SUCCESS_HINT')
  if(r.state==='settled'&&r.effect==='partial')

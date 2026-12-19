@@ -380,6 +380,7 @@ test("a video block must carry frame data for the declared video track", () => {
   assert.throws(() => check(element("ec", tracks), frame));
 });
 
+import { journeyModes } from "./journeys.mjs";
 import { attachedCases } from "./attached.mjs";
 import { reliabilityCases, schedule } from "./reliability.mjs";
 import { optionalCases } from "./optional.mjs";
@@ -402,4 +403,57 @@ test("the executable case registries agree with the reviewed CI matrix", () => {
   assert.deepEqual(cases("all"), ["stdio-tools-and-legacy-reject", "isolated-policy-and-files",
     ...Object.keys(reliabilityCases), ...Object.keys(optionalCases), ...Object.keys(attachedCases)]);
   assert.deepEqual(cases("parity"), parityModes.map(name => "parity-" + name));
+  assert.deepEqual(cases("journeys"), journeyModes.map(name => "journey-" + name));
+});
+
+function checkModern(name, args, data) {
+  checkResponse(name, args, {
+    content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: !data.ok,
+  }, "2025-11-25");
+}
+
+test("ordered group evidence belongs only to the original append and its settled root receipt", () => {
+  const args = { key: "K", existing: "G", append: ["A", "B"] };
+  const legacy = { key: "K", task: "T", change: { keep: "A" } };
+  const batch = { verified: true, results: [1, 2].map(tabId => ({ state: "completed", tabId })) };
+  const done = { ok: true, effect: "done", key: "K", receipt: "R", task: "T", batch };
+  const failure = { ...done, ok: false, code: "LAYOUT_CHANGED", stage: "dispatch", effect: "partial",
+    next: "reconcile", batch: { verified: false, results: [batch.results[0], { state: "unknown", code: "OUTCOME_UNKNOWN" }] } };
+  const lookup = { key: "K", expect: { tool: "group", args } };
+  for (const { ok, stage, ...entry } of [done, failure]) {
+    const result = ok ? done : failure;
+    checkModern("group", args, result);
+    const operation = { ...entry, tool: "group", scope: "root", state: "settled" };
+    const reply = { ok: true, match: "same", operation };
+    checkModern("outcome", lookup, reply);
+    assert.throws(() => checkModern("group", legacy, result), /FOREIGN_BATCH/);
+    assert.throws(() => checkModern("outcome", { ...lookup, expect: { tool: "group", args: legacy } }, reply), /FOREIGN_BATCH/);
+    assert.throws(() => checkModern("outcome", lookup, { ...reply, match: "different" }), /FOREIGN_BATCH/);
+    for (const change of [{ tool: "open" }, { scope: "task" }, { state: "expired", effect: "unknown" }])
+      assert.throws(() => checkModern("outcome", { key: "K" },
+        { ...reply, match: "unchecked", operation: { ...operation, ...change } }), /FOREIGN_BATCH/);
+  }
+  assert.throws(() => checkModern("open", { key: "K" }, failure), /FOREIGN_BATCH/);
+  for (const bad of [{ ...batch, verified: false }, { ...batch, results: batch.results.slice(1) },
+    { ...batch, results: [batch.results[0], batch.results[0]] }, { ...batch, results: failure.batch.results }])
+    assert.throws(() => checkModern("group", args, { ...done, batch: bad }), /APPEND_/);
+  for (const code of ["ARBITRARY", "NOT_ATTEMPTED"])
+    assert.throws(() => checkModern("group", args, { ...failure, batch: {
+      verified: false, results: [batch.results[0], { state: "unknown", code }],
+    } }), /APPEND_/);
+});
+
+test("unresolved members expose only an inspection token and uncertain prefixes require reconciliation", () => {
+  const member = { item: "I", access: "control", reason: "UNRESOLVED", inspectPage: "P" };
+  const status = row => checkModern("status", { task: "T" }, { ok: true, kind: "task", task: "T", protocol: 6,
+    coverage: [], tasks: ["T"], recovery: "connection", phase: "ready", members: [row] });
+  status(member);
+  for (const field of ["page", "proof", "review", "reason", "access"])
+    assert.throws(() => status({ ...member, [field]: field === "access" ? "popup" : "X" }), /UNSAFE_INSPECT_PAGE/);
+  const outcome = next => checkModern("outcome", { key: "K" }, { ok: true, match: "unchecked", operation: {
+    key: "K", tool: "fill", receipt: "R", state: "settled", effect: "partial", completed: 1, total: 2, uncertainIndex: 1, next,
+  } });
+  for (const next of ["reconcile", "stop", "handoff"]) outcome(next);
+  for (const next of ["outcome", "wait", "inspect"]) assert.throws(() => outcome(next), /UNSAFE_NEXT/);
+  assert.throws(() => outcome("answer"), /MISSING_PROMPT/);
 });

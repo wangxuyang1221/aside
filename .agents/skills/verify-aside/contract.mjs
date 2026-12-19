@@ -57,7 +57,7 @@ export function checkResponse(name, args, result, version) {
     assert.equal(body.ok, false, name + " accepted " + error.message);
     assert.equal(body.effect, "none");
     assert.equal(body.code, error.message);
-    assert.ok(!body.receipt && !blocks.length);
+    assert.ok(!body.receipt && !body.batch && !blocks.length);
     return;
   }
   postconditions(name, args, body);

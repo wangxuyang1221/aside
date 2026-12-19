@@ -450,9 +450,52 @@ export async function startFixtureServer() {
     ["/parity", () => parityPage],
     ["/grant", () => grantFixture],
     ["/gates", () => gatePage],
+    ["/append", () => '<!doctype html><title>Append</title><script>document.title += location.search.slice(1)</script>'],
+    ["/direct", () => `<!doctype html><title>Direct input</title>
+      <style>input{display:block;width:240px;height:40px;background:white}</style>
+      <form><input id="password" type="password" aria-label="Password">
+        <input id="otp" autocomplete="one-time-code" aria-label="Code">
+        <input id="card" autocomplete="cc-number" aria-label="Payment">
+        <button>Continue</button></form><output>Waiting</output>
+      <script>
+        window.submissions = 0;
+        document.querySelector("form").onsubmit = event => {
+          event.preventDefault();
+          document.querySelector("output").textContent = "Accepted " + ++submissions;
+        };
+      </script>`],
+    ["/direct-portal", () => `<!doctype html><h1>Dispatch</h1>
+      <script>window.documentToken=crypto.randomUUID()</script>
+      <iframe src="/direct-outer" width="600" height="450"></iframe><iframe></iframe>`],
+    ["/direct-outer", () => '<iframe src="/direct" width="500" height="380"></iframe>'],
     ["/pointermove", () => "ok"],
     ["/pointerdown", () => "ok"],
     ["/click", () => "ok"],
+    ["/frame-board", () => `<!doctype html><title>Frame board</title>
+      <h1>Dispatch</h1><script>window.documentToken=crypto.randomUUID()</script>
+      ${Array.from({ length: 250 }, (_, i) => "<button>Action " + i + "</button>").join("")}
+      <p>${"界🌿".repeat(350)}</p>
+      ${"<iframe></iframe>".repeat(8)}
+      <iframe src="/frame-outer"></iframe>
+      <iframe src="http://localhost:${port}/unavailable"></iframe>`],
+    ["/frame-outer", () => '<iframe src="/frame-inner"></iframe>'],
+    ["/frame-inner", () => '<button>Nested action</button>'],
+    ["/unavailable", () => `<!doctype html><body><script>
+      // Cross-origin alone need not defeat a debugger. Make this DOM probe fail deterministically.
+      Object.defineProperty(document.body, "textContent", { get() { throw Error("Unavailable"); } });
+    </script>`],
+    ["/late-frames", () => '<!doctype html><h1>Dispatch</h1>' +
+      Array.from({ length: 10 }, (_, i) => '<iframe src="/late-child#' + i + '"></iframe>').join("")],
+    ["/late-child", () => `<!doctype html><body><script>
+      // Mount after the initial accessibility snapshot, as the frame content probe runs.
+      Object.defineProperty(document.body, "textContent", { configurable: true, get() {
+        delete document.body.textContent;
+        const button = document.createElement("button");
+        button.textContent = "Late action " + location.hash.slice(1);
+        document.body.append(button);
+        return button.textContent;
+      } });
+    </script>`],
     ["/pages", () => "<title>Pagination</title>" + Array.from({ length: 1800 }, (_, n) => "<button>Row " + n + "</button>").join("")],
     ["/parity-gate", () => "Released"],
     ["/parity-receipt", () => "Shipment accepted"],
@@ -1579,8 +1622,8 @@ async function main() {
       }
     }
     if (journeys) {
-      const { runJourney } = await import("./journeys.mjs");
-      for (const mode of ["ssh", "h5", "h5-samples"]) {
+      const { runJourney, journeyModes } = await import("./journeys.mjs");
+      for (const mode of journeyModes) {
         ok = (await runCase("journey-" + mode, () => standalone(() => runJourney(harness(), mode)))) && ok;
       }
     }

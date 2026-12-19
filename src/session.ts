@@ -1,5 +1,5 @@
 // Aside 0.6.0-alpha Coordinator (`Session`).
-// Routes all 46 live tools across Catalog, Ledger, ArtifactStore, DailyPool,
+// Routes all 48 live tools across Catalog, Ledger, ArtifactStore, DailyPool,
 // per-task isolated PageProcess workers, and Chrome native-messaging Bridges.
 
 import { createHash } from 'node:crypto'
@@ -17,9 +17,11 @@ import {
   fail,
   failure,
   guard,
+  jsonBytes,
   project,
   safeURL,
   token,
+  type Fault,
   type Reply,
 } from './errors.js'
 import { Ledger, type OutcomeQuery } from './ledger.js'
@@ -48,6 +50,7 @@ import {
   discover,
   toolNames,
   type ArtifactInfo,
+  type AppendBatch,
   type Command,
   type EventInfo,
   type Name,
@@ -99,7 +102,7 @@ const PAGE_WRITE_TOOLS = new Set<PageToolName>([
 
 const CONTEXT_MUTATING_TOOLS = new Set<PageToolName>(['set_cookies', 'offline'])
 const MAX_TASK_EVENTS = 512
-const MAX_LINK_TICKETS = 1024
+const MAX_LINK_TICKETS = 4096
 const LINK_TICKET_TTL_MS = 5 * 60 * 1000
 const PROOF_TTL_MS = 30_000
 
@@ -114,6 +117,7 @@ type TaskPlan = {
 }
 
 type Task = {
+  append?: { phase: 'preparing' | 'committing' | 'ending' | 'ended' }
   id: string
   mode: 'daily' | 'incognito' | 'isolated'
   profile?: string
@@ -162,6 +166,7 @@ type Member = {
   lost?: string
   closing: boolean
   uncertain: boolean
+  inspectPage?: string
   pausedForReview: boolean
   reviewToken?: string
   reviewInspected: boolean
@@ -343,13 +348,91 @@ function sanitizeGateway(
   }
 }
 
+// Evidence is optional. Preserve task phase, live capabilities and prompt bindings first.
+export function budgetTaskStatus(data: Record<string, unknown>, limit: number,
+  continuation?: (item: string) => string): Record<string, unknown> {
+  if (jsonBytes(data) <= limit) return data
+  const { history, events, released, ...base } = data
+  const members = (base.members as Record<string, unknown>[]).map(row => ({ ...row }))
+  base.members = members
+  if (jsonBytes(base) > limit) {
+    for (const key of ['title', 'url', 'placement', 'context', 'document', 'source', 'mode', 'active', 'tab', 'group', 'window']) {
+      for (const row of members) delete row[key]
+      if (jsonBytes(base) <= limit) break
+    }
+  }
+  if (jsonBytes(base) > limit) delete base.install
+  if (jsonBytes(base) > limit) delete base.preferred
+  if (jsonBytes(base) > limit) {
+    for (const row of members) {
+      const pending = row.pending as PromptInfo | undefined
+      if (pending) {
+        const { id, kind, type, multiple } = pending
+        row.pending = { id, kind, type, multiple }
+      }
+    }
+  }
+  if (jsonBytes(base) > limit && continuation) {
+    // Bind the continuation to a live item. Never cache an expiring capability.
+    const prefix: Record<string, unknown>[] = []
+    base.members = prefix
+    base.more = token('mcur')
+    for (const row of members) {
+      prefix.push(row)
+      if (jsonBytes(base) <= limit) continue
+      prefix.pop()
+      if (!prefix.length) fail('OVER_BUDGET', 'encode', 'none', 'fix')
+      base.more = continuation(row.item as string)
+      return base
+    }
+  }
+  if (released && jsonBytes({ ...base, released }) <= limit) base.released = released
+  for (const [key, items] of Object.entries({ events, history })) {
+    if (!Array.isArray(items)) continue
+    const picked: unknown[] = []
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (jsonBytes({ ...base, [key]: [items[i], ...picked] }) > limit) break
+      picked.unshift(items[i])
+    }
+    if (picked.length) base[key] = picked
+  }
+  return base
+}
+
+type AppendReply = {
+  effect: 'done' | 'partial' | 'unknown'
+  code?: string
+  batch: AppendBatch
+  report?: RemoteReport
+  sameEpoch?: boolean
+  state?: string
+}
+
+export function appendCapacity(limit: number, identity: { key: string; task: string; receipt: string; profile: string }) {
+  const { key, task, receipt } = identity
+  const largestId = 2147483647
+  for (let n = 16; n > 0; n--) {
+    const results = Array.from({ length: n }, () => ({ state: 'unknown', tabId: largestId, code: 'X'.repeat(32) }))
+    const batch = { verified: false, window: largestId, groupId: largestId, unmanagedCount: largestId, results }
+    const failure = { key, task, receipt, batch, code: 'X'.repeat(32), stage: 'dispatch', effect: 'unknown', next: 'reconcile' }
+    const operation = { ...failure, profile: identity.profile, tool: 'group', state: 'settled', scope: 'root' }
+    const success = { ok: true, key, task, receipt, batch, effect: 'done', replayed: true }
+    if (Math.max(jsonBytes(success), jsonBytes({ ok: false, ...failure, reason: 'x'.repeat(128) }),
+      jsonBytes({ ok: true, operation, match: 'unchecked' })) <= limit) return n
+  }
+  return 0
+}
+
 export class Session {
+  private readonly memberCursors = new Map<string, { task: string; item: string; until: number }>()
+  private readonly appendSupport = new WeakMap<Bridge, boolean>()
   private readonly ledger: Ledger
   private readonly pool = new DailyPool()
   private readonly catalog: Catalog
   private readonly tasks = new Map<string, Task>()
   private readonly members = new Map<string, Member>()
   private readonly byPage = new Map<string, Member>()
+  private readonly byInspectPage = new Map<string, { member: Member; document: string; bridgeDocument?: string; epoch: number }>()
   private readonly retiredPages = new Map<string, Member>()
   private readonly byTabHandle = new Map<string, Member>()
   private readonly popups = new Map<string, PopupRecord>()
@@ -360,6 +443,7 @@ export class Session {
   constructor(
     private readonly policy: Policy,
     private readonly roots: () => Promise<string[]>,
+    private readonly validateReply: typeof import('./server.js').validateReply,
   ) {
     this.ledger = new Ledger({
       cacheBytes: policy.settings.cacheBytes,
@@ -396,6 +480,10 @@ export class Session {
   }
 
   private recordTaskEvent(t: Task, ev: Omit<EventInfo, 'seq'>): void {
+    if (ev.kind === 'navigation' && ev.tab) {
+      const member = t.members.get(ev.tab)
+      if (member) this.invalidateInspectPage(member)
+    }
     const seq = ++t.eventSeq
     t.events.push({ ...ev, seq })
     if (t.events.length > MAX_TASK_EVENTS) {
@@ -404,7 +492,15 @@ export class Session {
     for (const wake of t.eventWaiters) wake()
   }
 
+  private invalidateInspectPage(m: Member): void {
+    if (!m.inspectPage) return
+    this.byInspectPage.delete(m.inspectPage)
+    void m.worker?.discardInspect(m.item, undefined, m.inspectPage).catch(() => {})
+    m.inspectPage = undefined
+  }
+
   private mintPage(m: Member): string {
+    this.invalidateInspectPage(m)
     if (m.page) {
       this.byPage.delete(m.page)
       this.retiredPages.set(m.page, m)
@@ -417,6 +513,7 @@ export class Session {
   }
 
   private retirePage(m: Member): void {
+    this.invalidateInspectPage(m)
     if (m.page) {
       this.byPage.delete(m.page)
       this.retiredPages.set(m.page, m)
@@ -473,6 +570,15 @@ export class Session {
     }
   }
 
+  private async releaseDailyWorker(m: Member): Promise<void> {
+    const worker = m.worker
+    if (!worker) return
+    // The extension owns debugger cleanup. Once the executor is unbound it
+    // cannot receive page replies, even when the Chrome tab is retained.
+    m.worker = undefined
+    await this.pool.release(worker)
+  }
+
   private async forgetMember(m: Member, reason = 'DETACHED', keepDailyTab = true): Promise<void> {
     if (m.lost && m.access === 'lost') return
     m.lost = reason
@@ -484,12 +590,7 @@ export class Session {
     t.revision++
 
     if (m.mode === 'daily') {
-      if (m.worker) {
-        const w = m.worker
-        m.worker = undefined
-        if (keepDailyTab) await w.release(m.item, true).catch(() => {})
-        await this.pool.release(w)
-      }
+      await this.releaseDailyWorker(m)
       if (!t.history.has(m.item)) {
         t.history.set(m.item, {
           item: m.item,
@@ -683,6 +784,9 @@ export class Session {
       url: opts.url,
       document: opts.document,
     }
+    if (opts.mode === 'daily') {
+      opts.worker?.onEvent((tab, event) => this.recordTaskEvent(m.task, { ...event, tab: event.tab ?? tab }))
+    }
     if (opts.access === 'control') {
       this.mintPage(m)
     }
@@ -693,25 +797,14 @@ export class Session {
     return m
   }
 
-  private cacheLinksFromInspect(taskId: string, data: Record<string, unknown>): void {
-    const now = Date.now()
-    const add = (ticketId: unknown, href: unknown) => {
-      if (typeof ticketId !== 'string' || typeof href !== 'string' || !/^https?:\/\//i.test(href)) return
+  private cacheLinksFromInspect(taskId: string, links: ActionReply['inspectLinks']): void {
+    const expiresAt = Date.now() + LINK_TICKET_TTL_MS
+    for (const { link, href } of links ?? []) {
       if (this.linkTickets.size >= MAX_LINK_TICKETS) {
         const oldest = this.linkTickets.keys().next().value
         if (oldest) this.linkTickets.delete(oldest)
       }
-      this.linkTickets.set(ticketId, { url: href, task: taskId, expiresAt: now + LINK_TICKET_TTL_MS })
-    }
-    if (Array.isArray(data.links)) {
-      for (const l of data.links as Array<Record<string, unknown>>) {
-        add(l.link, l.href)
-      }
-    }
-    if (Array.isArray(data.nodes)) {
-      for (const n of data.nodes as Array<Record<string, unknown>>) {
-        add(n.link, n.href)
-      }
+      this.linkTickets.set(link, { url: href, task: taskId, expiresAt })
     }
   }
 
@@ -767,6 +860,7 @@ export class Session {
   private storeArtifact(
     reply: ActionReply,
     meta: { task?: string; item?: string; kind: string },
+    reserved?: PageSettings['inspectArtifact'],
   ): ArtifactInfo | undefined {
     if (!reply.artifactData) return undefined
     const info = this.ledger.artifacts.put({
@@ -777,7 +871,7 @@ export class Session {
       kind: meta.kind,
       ariaYaml: reply.artifactData.ariaYaml,
       filenameHint: reply.artifactData.extension,
-    })
+    }, reserved)
     return info
   }
 
@@ -826,6 +920,10 @@ export class Session {
         return { data: await this.handleStatus(args, signal) }
       case 'stop':
         return { data: await this.handleStop(args, signal) }
+    }
+
+    if (typeof args.task === 'string' && this.tasks.get(args.task)?.append) {
+      fail('PROTECTED', 'reserve', 'none', 'status')
     }
 
     // Root lifecycle tools
@@ -947,6 +1045,15 @@ export class Session {
       }
     }
 
+    if (t.append) {
+      // Layout leases have no debugger, writable page, close proof or review token.
+      const members = (remote?.members ?? []).map(r => ({
+        item: r.member, access: 'layout', mode: t.mode, source: 'borrowed',
+        tabId: r.tabId, window: r.windowId, group: r.groupId,
+      }))
+      return { members, released: t.summary?.pages ?? [], gaps: [] }
+    }
+
     // 2. Worker statuses for isolated + daily controlled members
     const workers = new Set<PageProcess>()
     if (t.isolatedWorker) workers.add(t.isolatedWorker)
@@ -980,7 +1087,7 @@ export class Session {
         if (r.document || r.documentId) m.document = r.document ?? r.documentId
         if (r.windowId !== undefined) m.window = r.windowId
         if (r.groupId !== undefined) m.group = r.groupId
-        if (r.humanActive && !m.pausedForReview) {
+        if (r.humanActive && !m.uncertain && !m.pausedForReview) {
           m.pausedForReview = true
           m.reviewToken ??= token('rev')
           m.reviewInspected = false
@@ -1052,6 +1159,25 @@ export class Session {
         ...(m.title !== undefined ? { title: m.title } : {}),
         ...(m.url !== undefined ? { url: m.url } : {}),
         ...(m.document ? { document: m.document } : {}),
+      }
+      if (m.uncertain) {
+        delete row.page
+        delete row.proof
+        delete row.review
+        row.reason = 'UNRESOLVED'
+        const doc = st?.document
+        const bridgeDocument = r?.document ?? r?.documentId
+        const eligible = doc && m.access === 'control' && m.worker && st && !st.closed && !activePrompt &&
+          !m.lost && !m.closing && !m.pausedForReview && !r?.humanActive && !t.stopping && !t.ended && !t.finishing
+        const current = m.inspectPage ? this.byInspectPage.get(m.inspectPage) : undefined
+        if (m.inspectPage && (!eligible || current?.document !== doc || current?.bridgeDocument !== bridgeDocument)) {
+          this.invalidateInspectPage(m)
+        }
+        if (eligible && doc) {
+          m.inspectPage ??= token('inspect')
+          this.byInspectPage.set(m.inspectPage, { member: m, document: doc, bridgeDocument, epoch: m.stopEpoch })
+          row.inspectPage = m.inspectPage
+        }
       }
       memberRows.push(row)
     }
@@ -1151,12 +1277,20 @@ export class Session {
     const cat = await this.catalog.status(signal)
     const activeTasks = [...this.tasks.values()].filter((t) => !t.ended).map((t) => t.id)
     const gateway = sanitizeGateway(cat, activeTasks)
+    // Reserve room for the requested operation even with many unrelated active tasks.
+    if (args.task || args.key) {
+      const gatewayLimit = this.policy.settings.outputBytes - 720
+      if (jsonBytes(gateway) > gatewayLimit) delete gateway.install
+      if (jsonBytes(gateway) > gatewayLimit) delete gateway.preferred
+      if (jsonBytes(gateway) > gatewayLimit) gateway.tasks = activeTasks.filter(id => id === args.task)
+      if (jsonBytes(gateway) > gatewayLimit) gateway.coverage = []
+    }
 
     // Variant 2: history by root key
     if (typeof args.key === 'string') {
       const page = this.ledger.history(
         { key: args.key, cursor: typeof args.cursor === 'string' ? args.cursor : undefined },
-        { outputBytes: this.policy.settings.outputBytes },
+        { outputBytes: this.policy.settings.outputBytes, envelope: { ok: true, kind: 'history', ...gateway } },
       )
       return {
         ok: true,
@@ -1179,6 +1313,10 @@ export class Session {
     // Variants 3-7: task details
     const t = this.tasks.get(args.task)
     if (!t) fail('NOT_FOUND', 'locate', 'none', 'status')
+    const cursor = typeof args.cursor === 'string' ? this.memberCursors.get(args.cursor) : undefined
+    if (args.cursor && (!cursor || cursor.task !== t.id || cursor.until <= Date.now())) {
+      fail('EXPIRED', 'locate', 'none', 'status')
+    }
 
     const after = typeof args.after === 'string' ? args.after : undefined
     const fromKey = typeof args.from === 'string' ? args.from : undefined
@@ -1246,7 +1384,12 @@ export class Session {
     const latestAfter = `tev_${t.eventSeq}`
     const history = this.ledger.taskHistory(t.id, 64)
 
-    return {
+    if (cursor) {
+      const index = snap.members.findIndex(row => row.item === cursor.item)
+      if (index < 0) fail('EXPIRED', 'locate', 'none', 'status')
+      snap.members = snap.members.slice(index)
+    }
+    return budgetTaskStatus({
       ok: true,
       kind: 'task',
       ...gateway,
@@ -1259,7 +1402,12 @@ export class Session {
       after: latestAfter,
       ...(history.length ? { history } : {}),
       ...(snap.gaps.length ? { gaps: snap.gaps } : {}),
-    }
+    }, this.policy.settings.outputBytes, item => {
+      const id = token('mcur')
+      if (this.memberCursors.size >= 128) this.memberCursors.delete(this.memberCursors.keys().next().value!)
+      this.memberCursors.set(id, { task: t.id, item, until: Date.now() + 60_000 })
+      return id
+    })
   }
 
   // --- Independent High-Priority Fence: `stop` ---
@@ -1376,11 +1524,7 @@ export class Session {
 
     for (const m of liveMembers) {
       if (m.mode === 'daily') {
-        if (m.worker) {
-          const w = m.worker
-          m.worker = undefined
-          await this.pool.release(w).catch(() => {})
-        }
+        await this.releaseDailyWorker(m).catch(() => {})
         if (m.tabHandle) this.byTabHandle.delete(m.tabHandle)
         if (!pagesMap.has(m.item)) {
           pagesMap.set(m.item, {
@@ -1433,6 +1577,31 @@ export class Session {
 
   // --- Root Tools: `begin`, `open`, `attach`, `review`, `group`, `deliver`, `release`, `close`, `finish`, `show`, `export_file`, `download` ---
 
+  // Save only replies that can be sent unchanged on replay. Evidence may be
+  // larger than the inline budget, especially for an interrupted page action.
+  private checkedFault(name: Name, args: Record<string, unknown>, fault: Fault): Fault {
+    const limit = this.policy.settings.outputBytes
+    if (jsonBytes(fault) > limit) {
+      for (const key of ['events', 'after', 'title', 'url', 'document', 'candidates', 'report', 'artifact', 'gaps', 'reason'] as const) {
+        delete fault[key]
+        if (jsonBytes(fault) <= limit) break
+      }
+      if (jsonBytes(fault) > limit && fault.pending) {
+        const { id, kind, type, multiple } = fault.pending
+        fault.pending = { id, kind, type, multiple }
+      }
+    }
+    try {
+      return this.validateReply(name, args, fault, limit) as Fault
+    } catch {
+      const sent = fault.effect !== 'none'
+      return this.validateReply(name, args, {
+        ok: false, code: 'TOOL_FAILED', stage: 'encode', effect: sent ? 'unknown' : 'none',
+        next: sent ? 'outcome' : 'status', key: args.key, receipt: fault.receipt,
+      }, limit) as Fault
+    }
+  }
+
   private async runRootOp(
     tool: Name,
     args: Record<string, unknown>,
@@ -1474,18 +1643,25 @@ export class Session {
     const receipt = res.record.receipt
     try {
       const reply = await exec(receipt)
+      this.validateReply(tool, args, { ...reply.data, replayed: true }, this.policy.settings.outputBytes)
       this.ledger.settle(receipt, reply)
       return reply
     } catch (e) {
       const currentEntry = this.ledger.getByReceipt(receipt)
       const wasDispatched = currentEntry?.state === 'sent' || currentEntry?.state === 'pending'
-      const fault = project(e, tool, {
+      const projected = project(e, tool, {
+        append: Array.isArray(args.append),
         key,
         receipt,
         task: opts.task ?? currentEntry?.task,
         item: opts.item ?? currentEntry?.item,
         ...(wasDispatched ? { effect: e instanceof AsideError && e.fault.effect !== 'none' ? e.fault.effect : 'unknown' } : {}),
       })
+      if (wasDispatched && projected.effect === 'none') {
+        projected.effect = 'unknown'
+        projected.next = 'outcome'
+      }
+      const fault = this.checkedFault(tool, args, projected)
       if (!wasDispatched && fault.effect === 'none') {
         this.ledger.releasePredecessorOnNotSent(receipt, { data: fault }, { code: fault.code, stage: fault.stage, next: fault.next })
       } else {
@@ -1850,10 +2026,10 @@ export class Session {
         if (t.sealed) fail('PROTECTED', 'authorize', 'none', 'handoff')
 
         this.ledger.bindTask(receipt, t.id, undefined, t.profile)
-        this.ledger.markSent(receipt, { task: t.id, profile: t.profile })
         this.popups.delete(tabToken)
 
         if (popup.isolated) {
+          this.ledger.markSent(receipt)
           const worker = this.ensureIsolatedWorker(t)
           const item = token('item')
           const init = await worker.init({
@@ -1897,10 +2073,9 @@ export class Session {
         }
 
         // Daily popup adoption
-        const bridge = await this.activateDailyTask(t)
         const m = await this.claimDailyTab({
           t,
-          bridge,
+          receipt,
           candidateKey: popup.candidateKey,
           fromPage: popup.opener.tabHandle,
           generation: popup.opener.extensionGen,
@@ -1929,11 +2104,9 @@ export class Session {
         }
 
         this.ledger.bindTask(receipt, t.id, layoutMember.item, t.profile)
-        this.ledger.markSent(receipt, { task: t.id, item: layoutMember.item, profile: t.profile })
-        const bridge = await this.activateDailyTask(t)
         const upgraded = await this.claimDailyTab({
           t,
-          bridge,
+          receipt,
           prior: layoutMember,
           requireCurrent,
           opKey: key,
@@ -1963,13 +2136,11 @@ export class Session {
       }
 
       this.ledger.bindTask(receipt, t.id, undefined, t.profile)
-      this.ledger.markSent(receipt, { task: t.id, profile: t.profile })
 
       try {
-        const bridge = await this.activateDailyTask(t)
         const m = await this.claimDailyTab({
           t,
-          bridge,
+          receipt,
           candidateKey: cand.key,
           requireCurrent,
           opKey: key,
@@ -1981,6 +2152,7 @@ export class Session {
       } catch (e) {
         if (createdNewTask && t.members.size === 0) {
           this.loseTask(t, errorCode(e))
+          await t.bridge?.stop({ task: t.id }).catch(() => {})
         }
         throw e
       }
@@ -1989,7 +2161,7 @@ export class Session {
 
   private async claimDailyTab(opts: {
     t: Task
-    bridge: Bridge
+    receipt: string
     candidateKey?: string
     prior?: Member
     fromPage?: string
@@ -1999,10 +2171,14 @@ export class Session {
     scope: string
     signal: AbortSignal
   }): Promise<Member> {
-    const { t, bridge, candidateKey, prior, fromPage, generation, requireCurrent, opKey, scope, signal } = opts
+    const { t, receipt, candidateKey, prior, fromPage, generation, requireCurrent, opKey, scope, signal } = opts
+    const bridge = await this.activateDailyTask(t).catch(e => {
+      fail(errorCode(e), 'reserve', 'none', 'status')
+    })
     let remote: RemoteMember | undefined
     let m: Member | undefined
     try {
+      guard(signal)
       remote = await bridge.request<RemoteMember>(
         'claim',
         {
@@ -2018,7 +2194,14 @@ export class Session {
           current: requireCurrent,
         },
         signal,
-      )
+      ).catch(error => {
+        // Only the extension can confirm rejection before acquiring the tab.
+        // A lost reply may hide a successful claim, so it still counts as sent.
+        if (error.claimRejected) fail(errorCode(error), 'reserve', 'none')
+        this.ledger.markSent(receipt)
+        throw error
+      })
+      this.ledger.markSent(receipt)
       if (!remote.page || remote.tabId === undefined) fail('TOOL_FAILED', 'reserve', 'unknown', 'outcome')
 
       const worker = (await this.pool.take()).bind(bridge, remote.page, () => {
@@ -2125,7 +2308,7 @@ export class Session {
       }
       // NEVER unlock uncertain/unresolved operations via review!
       if (m.uncertain) {
-        fail('UNRESOLVED', 'reserve', 'none', 'outcome', {
+        fail('UNRESOLVED', 'reserve', 'none', 'reconcile', {
           reason: 'review cannot unlock an operation with unknown outcome',
         })
       }
@@ -2161,7 +2344,102 @@ export class Session {
     })
   }
 
+  private async handleAppendGroup(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    return this.runRootOp('group', args, { scope: 'root' }, async receipt => {
+      const key = args.key as string
+      const append = args.append as string[]
+      const target = this.catalog.resolveGroup(args.existing as string)
+      const { profile } = target
+      const bridge = await this.catalog.connection(profile)
+      if (!this.appendSupport.has(bridge)) {
+        const features = await bridge.request<{ orderedAppend?: boolean }>('features', {}, signal)
+        this.appendSupport.set(bridge, features.orderedAppend === true)
+      }
+      if (!this.appendSupport.get(bridge)) fail('UPGRADE_REQUIRED', 'validate', 'none', 'stop')
+      const t = this.createTask({ mode: target.incognito ? 'incognito' : 'daily', profile })
+      t.bridge = bridge
+      t.append = { phase: 'preparing' }
+      this.ledger.bindTask(receipt, t.id, undefined, profile)
+      const task = t.id
+      const capacity = appendCapacity(this.policy.settings.outputBytes, { key, task, receipt, profile })
+      const candidates: ReturnType<Catalog['resolveTab']>[] = []
+      let begun = false
+      let dispatched = false
+      try {
+        if (append.length > capacity) fail('OVER_BUDGET', 'validate', 'none', 'fix', {
+          reason: `At most ${capacity} tabs fit the current outputBytes budget.`,
+        })
+        for (const [index, id] of append.entries()) {
+          try {
+            const tab = this.catalog.resolveTab(id)
+            if (tab.profile !== profile || tab.incognito !== !!target.incognito) fail('WRONG_PROFILE')
+            candidates.push(tab)
+          } catch (error) {
+            const code = errorCode(error)
+            fail(code, 'locate', 'none', 'status', {
+              batch: { verified: false, results: append.map((_, i) =>
+                ({ state: 'failed', code: index === i ? code : 'NOT_ATTEMPTED' })) },
+            })
+          }
+        }
+        guard(signal)
+        begun = true
+        await bridge.request('begin', {
+          task, groupRef: target.key, orderedAppend: true, sessionKind: target.incognito ? 'incognito' : 'normal',
+        }, signal)
+        if (t.stopping || t.ended) fail('STOPPED', 'reserve', 'none', 'stop')
+        const prepared = await bridge.request<{ plan?: string; batch?: AppendBatch; code?: string; index?: number }>(
+          'prepareAppend', { task, candidates: candidates.map(c => c.key),
+            moveWindow: !!args.moveWindow, permanent: !!args.permanent }, signal)
+        if (!prepared.plan) {
+          const code = prepared.code ?? 'STALE_GROUP'
+          const hint = code === 'WINDOW_MISMATCH' ? ' Use moveWindow: true to move it to the group window.' :
+            ['LAST_MEMBER', 'LAST_WINDOW_TAB'].includes(code) ? ' Set permanent: true only to allow source removal.' : ''
+          fail(code, 'validate', 'none', 'fix', {
+            batch: prepared.batch, reason: `append[${prepared.index ?? 0}] failed. No tabs moved.${hint}`,
+          })
+        }
+        guard(signal)
+        if (t.stopping || t.ended) fail('STOPPED', 'reserve', 'none', 'stop')
+        this.ledger.markSent(receipt, { task, profile })
+        dispatched = true
+        t.append.phase = 'committing'
+        const verified = (reply?: AppendReply) => reply?.effect === 'done' && reply.batch?.verified &&
+          reply.batch.groupId === target.groupId && reply.batch.window === target.windowId &&
+          reply.batch.results.length === candidates.length &&
+          reply.batch.results.every((row, i) => row.state === 'completed' && row.tabId === candidates[i].tabId)
+        let result: AppendReply
+        try {
+          result = await bridge.request<AppendReply>('commitAppend', { task, plan: prepared.plan, op: key }, signal)
+        } catch {
+          const saved = await bridge.request<AppendReply>('receipt', { task, op: key }).catch(() => undefined)
+          if (saved?.sameEpoch && saved.state === 'settled' && verified(saved)) result = saved
+          else result = { effect: 'unknown', code: 'OUTCOME_UNKNOWN', batch: { verified: false,
+            results: candidates.map(c => ({ state: 'unknown', tabId: c.tabId, code: 'OUTCOME_UNKNOWN' })) } }
+        }
+        t.append.phase = 'ending'
+        if (result.report) t.summary = toReport(result.report)
+        if (verified(result)) {
+          t.sealed = true
+          return { data: { ok: true, task, key, receipt, effect: 'done', batch: result.batch } }
+        }
+        fail(result.code ?? 'LAYOUT_CHANGED', 'dispatch', result.effect === 'partial' ? 'partial' : 'unknown',
+          'reconcile', { batch: { ...result.batch, verified: false } })
+      } catch (error) {
+        if (!dispatched && !(error instanceof AsideError)) fail(errorCode(error), 'validate', 'none', 'status')
+        throw error
+      } finally {
+        if (!dispatched && begun) await bridge.request('discardAppend', { task }).catch(() => {})
+        t.ended = Date.now()
+        t.append.phase = 'ended'
+        this.ledger.expireTask(task)
+        for (const wake of t.eventWaiters) wake()
+      }
+    })
+  }
+
   private async handleGroup(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    if ('append' in args) return this.handleAppendGroup(args, signal)
     const taskId = args.task as string
     return this.runRootOp('group', args, { scope: `task:${taskId}`, task: taskId }, async (receipt) => {
       const key = args.key as string
@@ -2387,13 +2665,7 @@ export class Session {
 
         let pageRep: ReportPage
         if (m.mode === 'daily' && t.bridge) {
-          // Restore emulation before detaching, NEVER close the daily tab
-          if (m.worker) {
-            const w = m.worker
-            m.worker = undefined
-            await w.release(m.item, true).catch(() => {})
-            await this.pool.release(w).catch(() => {})
-          }
+          await this.releaseDailyWorker(m).catch(() => {})
           const r = await t.bridge
             .request<RemoteMember>('release', { task: t.id, member: m.item, op: key }, signal)
             .catch((e) => {
@@ -2439,6 +2711,7 @@ export class Session {
       if (!t || !m) fail('NOT_FOUND', 'locate', 'none', 'status')
       if (t.ended || t.stopping) fail('STOPPED', 'reserve', 'none', 'stop')
       if (m.closing || t.finishing) fail('BUSY', 'reserve', 'none', 'wait')
+      if (this.byInspectPage.has(proofTicket)) fail('STALE_PAGE', 'locate', 'none', 'status')
       if (t.sealed || m.uncertain || m.pendingPrompt || m.waiting) {
         fail('PROTECTED', 'authorize', 'none', 'handoff')
       }
@@ -2590,12 +2863,7 @@ export class Session {
       if (t.bridge) {
         // Release Playwright daily workers cleanly before extension finish
         for (const m of liveMembers) {
-          if (m.mode === 'daily' && m.worker) {
-            const w = m.worker
-            m.worker = undefined
-            await w.release(m.item, true).catch(() => {})
-            await this.pool.release(w).catch(() => {})
-          }
+          if (m.mode === 'daily') await this.releaseDailyWorker(m).catch(() => {})
         }
         const raw = await t.bridge
           .request<RemoteReport>('finish', { task: t.id, op: key }, signal)
@@ -2886,7 +3154,40 @@ export class Session {
     if (retired) {
       return { member: retired, isCurrent: false, isLimitedPrompt: false }
     }
-    fail('STALE_PAGE', 'locate', 'none', 'inspect')
+    fail('STALE_PAGE', 'locate', 'none', 'status')
+  }
+
+  private async enqueueMember(m: Member, signal: AbortSignal, run: () => Promise<Reply>,
+    cancelBeforeStart: (code: string, stage: string, next: 'wait' | 'status', extra?: { retryAfterMs: number }) => never,
+  ): Promise<Reply> {
+    if (m.waiting >= 32) return cancelBeforeStart('OVER_BUDGET', 'reserve', 'wait', { retryAfterMs: 100 })
+    m.waiting++
+    let started = false
+    let cancelled = false
+    let cancel!: () => void
+    const early = new Promise<never>((_, reject) => {
+      cancel = () => {
+        if (started || cancelled) return
+        cancelled = true
+        try { cancelBeforeStart('CANCELLED', 'reserve', 'status') } catch (error) { reject(error) }
+      }
+    })
+    signal.addEventListener('abort', cancel, { once: true })
+    if (signal.aborted) cancel()
+    const job = m.queue.then(async () => {
+      started = true
+      if (cancelled) return early
+      return run()
+    })
+    const tail = job.then(() => {}, () => {})
+    m.queue = tail
+    m.task.inflight.add(tail)
+    void tail.finally(() => {
+      m.waiting--
+      m.task.inflight.delete(tail)
+    })
+    try { return await Promise.race([job, early]) }
+    finally { signal.removeEventListener('abort', cancel) }
   }
 
   private async handlePageRead(
@@ -2895,99 +3196,86 @@ export class Session {
     signal: AbortSignal,
   ): Promise<Reply> {
     const pageToken = args.page as string
-    const { member: m, isCurrent, isLimitedPrompt } = this.resolvePageMember(pageToken)
-
-    if (!isCurrent && !isLimitedPrompt) {
-      fail('STALE_PAGE', 'locate', 'none', 'inspect')
+    const recovery = this.byInspectPage.get(pageToken)
+    if (recovery && (name !== 'inspect' || args.cache || !['tree', 'text', 'exists'].includes(String(args.kind ?? 'tree')))) {
+      fail('STALE_PAGE', 'locate', 'none', 'status')
     }
-    if (m.lost || m.task.stopping || m.task.ended || m.closing || this.closed) {
-      fail('STOPPED', 'authorize', 'none', 'stop')
-    }
-    if (!m.worker) fail('STALE_PAGE', 'locate', 'none', 'inspect')
-
-    const t = m.task
-    const bridge = m.mode === 'daily' ? t.bridge : undefined
-    let auth: { key: string; generation: string; document?: string } | undefined
-
-    if (bridge) {
-      auth = await bridge.request<{ key: string; generation: string; document?: string }>(
-        'action',
-        {
-          page: m.tabHandle,
-          task: t.id,
-          tool: name,
-          readOnly: true,
-          budget: Math.max(5000, this.policy.settings.waitMs + 5000),
-        },
-        signal,
-      )
-    }
-
-    const settings: PageSettings = {
-      roots: [],
-      rules: this.fieldRulesFor(m),
-      replace: this.policy.replace,
-      runLocal: false,
-      settings: this.policy.settings,
-      profile: m.mode === 'daily' ? t.profile : 'isolated',
-      actionKey: auth?.key,
-      page: pageToken,
-      document: auth?.document,
-    }
-
-    try {
-      const reply = await m.worker.run(
-        m.item,
-        { name, args },
-        settings,
-        signal,
-        async (req: Control): Promise<ControlReply> => {
-          if (req.kind === 'context_epoch') return {}
-          fail('DENIED', 'authorize', 'none', 'allow')
-        },
-      )
-
-      if (bridge && auth) {
-        const done = await bridge
-          .request<{ generation: string }>('complete', {
-            page: m.tabHandle,
-            task: t.id,
-            key: auth.key,
-            effect: 'done',
+    const m = recovery?.member ?? this.resolvePageMember(pageToken).member
+    const worker = m.worker
+    const epoch = m.stopEpoch
+    const taskEpoch = m.task.stopEpoch
+    const pending = m.pendingPrompt?.prompt.id
+    const review = m.reviewToken
+    const generation = m.extensionGen
+    return this.enqueueMember(m, signal, async () => {
+      const t = m.task
+      const check = () => {
+        guard(signal)
+        if (m.lost || t.stopping || t.ended || t.finishing || m.closing || this.closed ||
+          epoch !== m.stopEpoch || taskEpoch !== t.stopEpoch) fail('STOPPED', 'authorize', 'none', 'stop')
+        const valid = recovery
+          ? m.uncertain && !m.pendingPrompt && !m.pausedForReview && m.inspectPage === pageToken &&
+            m.document === recovery.document && recovery.epoch === m.stopEpoch
+          : m.page === pageToken && !m.uncertain && m.pendingPrompt?.prompt.id === pending && m.reviewToken === review
+        if (!valid || !worker || worker !== m.worker) fail('STALE_PAGE', 'locate', 'none', 'status')
+      }
+      check()
+      if (generation !== m.extensionGen) fail('STALE_PAGE', 'locate', 'none', 'status')
+      const bridge = m.mode === 'daily' ? t.bridge : undefined
+      const reserved = ['inspect', 'logs', 'request'].includes(name) && args.cache ? this.ledger.artifacts.reserve() : undefined
+      const auth = await bridge?.request<{ key: string; generation: string; document?: string }>('action', {
+        page: m.tabHandle, task: t.id, tool: name, readOnly: true,
+        budget: Math.max(5000, this.policy.settings.waitMs + 5000),
+      }, signal)
+      let reply: ActionReply | undefined
+      try {
+        try {
+          check()
+          if (recovery?.bridgeDocument && auth?.document !== recovery.bridgeDocument) {
+            this.invalidateInspectPage(m)
+            fail('STALE_PAGE', 'locate', 'none', 'status')
+          }
+          const settings: PageSettings = {
+            roots: [], rules: this.fieldRulesFor(m), replace: recovery ? [] : this.policy.replace,
+            runLocal: false, settings: this.policy.settings,
+            profile: m.mode === 'daily' ? t.profile : 'isolated',
+            actionKey: auth?.key, page: pageToken, document: recovery ? undefined : auth?.document,
+            inspectArtifact: reserved, inspectDocument: recovery?.document,
+          }
+          reply = await worker!.run(m.item, { name, args }, settings, signal, async req => {
+            if (req.kind === 'context_epoch') return {}
+            fail('DENIED', 'authorize', 'none', 'allow')
           })
-          .catch(() => undefined)
-        if (done?.generation) m.extensionGen = done.generation
+        } finally {
+          if (bridge && auth) {
+            const done = await bridge.request<{ generation: string }>('complete', {
+              page: m.tabHandle, task: t.id, key: auth.key, effect: reply ? 'done' : 'none',
+            })
+            if (done.generation) m.extensionGen = done.generation
+          }
+        }
+        check()
+        if (recovery && reply.data.document !== recovery.document) fail('STALE_PAGE', 'locate', 'none', 'status')
+        const artifact = this.storeArtifact(reply, { task: t.id, item: m.item, kind: name }, reserved)
+        const data = this.validateReply(name, args, { ok: true, ...reply.data, ...(artifact ? { artifact } : {}) },
+          this.policy.settings.outputBytes)
+        if (reply.inspectStage) await worker!.commitInspect(m.item, reply.inspectStage)
+        if (name === 'inspect') {
+          if (!recovery) {
+            this.cacheLinksFromInspect(t.id, reply.inspectLinks)
+            if (m.pausedForReview) m.reviewInspected = true
+          }
+          if (typeof data.title === 'string') m.title = data.title
+          if (typeof data.url === 'string') m.url = data.url
+          if (typeof data.document === 'string') m.document = data.document
+        }
+        return { data }
+      } catch (error) {
+        if (reserved) this.ledger.artifacts.discard(reserved.artifact)
+        if (reply?.inspectStage) await worker!.discardInspect(m.item, reply.inspectStage).catch(() => {})
+        throw error
       }
-
-      if (name === 'inspect') {
-        this.cacheLinksFromInspect(t.id, reply.data)
-        if (m.pausedForReview) m.reviewInspected = true
-        if (typeof reply.data.title === 'string') m.title = reply.data.title
-        if (typeof reply.data.url === 'string') m.url = reply.data.url
-        if (typeof reply.data.document === 'string') m.document = reply.data.document
-      }
-
-      const artifact = this.storeArtifact(reply, { task: t.id, item: m.item, kind: name })
-      const data: Record<string, unknown> = {
-        ok: true,
-        ...reply.data,
-        ...(artifact ? { artifact } : {}),
-      }
-
-      return { data }
-    } catch (e) {
-      if (bridge && auth) {
-        await bridge
-          .request('complete', {
-            page: m.tabHandle,
-            task: t.id,
-            key: auth.key,
-            effect: 'none',
-          })
-          .catch(() => {})
-      }
-      throw e
-    }
+    }, (code, stage, next, extra) => fail(code, stage, 'none', next, extra))
   }
 
   // --- Page Write Tools (Key + Unique Predecessor + Advance Page Ticket) ---
@@ -3044,7 +3332,7 @@ export class Session {
       next?: Parameters<typeof fail>[3],
       extra?: Parameters<typeof fail>[4],
     ): never => {
-      const fault = project(
+      const fault = this.checkedFault(name, args, project(
         new AsideError({
           ok: false,
           code,
@@ -3055,7 +3343,7 @@ export class Session {
         }),
         name,
         { key, receipt, task: t.id, item: m.item, effect: 'none' },
-      )
+      ))
       this.ledger.releasePredecessorOnNotSent(receipt, { data: fault }, {
         code: fault.code,
         stage: fault.stage,
@@ -3093,12 +3381,10 @@ export class Session {
       }
     } else {
       if (m.uncertain) {
-        abortPreDispatch('UNRESOLVED', 'reserve', 'outcome', {
-          reason: 'a previous write on this page has unknown outcome; check outcome first',
-        })
+        abortPreDispatch('STALE_PAGE', 'locate', 'status')
       }
       if (m.pendingPrompt) {
-        abortPreDispatch('PENDING', 'observe', 'wait', {
+        abortPreDispatch('PENDING', 'observe', 'status', {
           reason: 'a prompt is pending on this page; answer it first',
         })
       }
@@ -3113,12 +3399,11 @@ export class Session {
       }
     }
 
-    if (m.waiting >= 32) {
-      abortPreDispatch('OVER_BUDGET', 'reserve', 'wait')
-    }
-
-    // 3. Serialize per-member execution queue
-    m.waiting++
+    const worker = m.worker
+    const epoch = m.stopEpoch
+    const taskEpoch = t.stopEpoch
+    const prompt = m.pendingPrompt?.prompt.id
+    const generation = m.extensionGen
     const runOp = async (): Promise<Reply> => {
       let dispatched = false
       let auth: { key: string; generation: string; document?: string } | undefined
@@ -3169,9 +3454,11 @@ export class Session {
         if (m.lost || t.stopping || t.ended || t.finishing || m.closing || this.closed) {
           fail('STOPPED', 'reserve', 'none', 'stop')
         }
-        if (name !== 'answer' && m.page !== inputPage) {
-          fail('STALE_PAGE', 'locate', 'none', 'inspect')
+        if (m.page !== inputPage || worker !== m.worker || m.stopEpoch !== epoch || taskEpoch !== t.stopEpoch ||
+            m.uncertain || m.pendingPrompt?.prompt.id !== prompt || generation !== m.extensionGen || t.sealed) {
+          fail('STALE_PAGE', 'locate', 'none', 'status')
         }
+        if (m.pausedForReview && name !== 'answer') fail('HUMAN_ACTIVE', 'authorize', 'none', 'handoff')
 
         const needsRoots =
           name === 'drop' ||
@@ -3195,7 +3482,8 @@ export class Session {
               tool: name,
               readOnly: false,
               budget,
-              generation: name === 'answer' ? undefined : m.extensionGen,
+              generation: name === 'answer' ? undefined : generation,
+              pendingPromptId: name === 'answer' ? args.prompt : undefined,
             },
             signal,
           )
@@ -3321,11 +3609,15 @@ export class Session {
               page: m.tabHandle,
               task: t.id,
               key: auth.key,
+              op: key,
+              pendingPromptId: (actionReply.data.pending as PromptInfo | undefined)?.id,
               effect: 'done',
             })
             .catch(() => undefined)
           if (done?.generation) m.extensionGen = done.generation
+          auth = undefined
         }
+        if (m.lost || t.stopping || t.ended || m.closing || this.closed) fail('STOPPED', 'dispatch', 'unknown', 'stop')
 
         // Advance page ticket
         const nextPage = this.mintPage(m)
@@ -3360,7 +3652,6 @@ export class Session {
           m.pendingPrompt = { prompt: newPrompt, receipt, limitedPage: nextPage, pendingReceipts: carried }
         } else if (answeredPending) {
           m.pendingPrompt = undefined
-          m.uncertain = false
           settleChainedAsUnknown()
         }
 
@@ -3407,6 +3698,7 @@ export class Session {
           ...(actionReply.uri ? { uri: actionReply.uri } : {}),
         }
 
+        this.validateReply(name, args, { ...reply.data, replayed: true }, this.policy.settings.outputBytes)
         this.ledger.settle(receipt, reply)
         return reply
       } catch (e) {
@@ -3454,6 +3746,8 @@ export class Session {
                 page: m.tabHandle,
                 task: t.id,
                 key: auth.key,
+                op: key,
+                pendingPromptId: rawErr.fault.pending.id,
                 effect: 'unknown',
               })
               .catch(() => {})
@@ -3471,13 +3765,13 @@ export class Session {
             name,
             { key, receipt, task: t.id, item: m.item, page: limitedPage },
           )
-          throw new AsideError(fault)
+          throw new AsideError(this.checkedFault(name, args, fault))
         }
 
         // Enforce post-dispatch safety: once dispatched, effect is NEVER 'none'
         let effect = rawErr.fault.effect
         if (dispatched && effect === 'none') {
-          effect = 'unknown'
+          effect = m.page && m.page !== inputPage ? 'done' : 'unknown'
         }
         if ((name === 'evaluate' || name === 'run_local') && (rawErr.fault.code === 'SCRIPT_ERROR' || rawErr.fault.code === 'ENCODE_FAILED')) {
           if (!dispatched) {
@@ -3493,21 +3787,23 @@ export class Session {
               page: m.tabHandle,
               task: t.id,
               key: auth.key,
+              op: key,
+              uncertain: rawErr.fault.uncertainIndex !== undefined,
               effect,
             })
             .catch(() => {})
         }
 
-        // On settled partial with clean failedIndex (no uncertainIndex), advance page so agent can inspect prefix
         let nextPageForFault: string | undefined
-        if (effect === 'partial' && rawErr.fault.uncertainIndex === undefined) {
-          nextPageForFault = this.mintPage(m)
-        } else if (dispatched && effect === 'unknown') {
+        if (dispatched && (effect === 'unknown' || rawErr.fault.uncertainIndex !== undefined)) {
           m.uncertain = true
           this.retirePage(m)
+        } else if ((effect === 'done' || effect === 'partial') && !m.lost && !t.stopping && !t.ended &&
+                   !m.closing && !m.uncertain && !m.pendingPrompt) {
+          nextPageForFault = m.page && m.page !== inputPage ? m.page : this.mintPage(m)
         }
 
-        const fault = project(
+        const fault = this.checkedFault(name, args, project(
           new AsideError({
             ...rawErr.fault,
             effect,
@@ -3522,7 +3818,7 @@ export class Session {
             ...(nextPageForFault ? { page: nextPageForFault } : {}),
             effect,
           },
-        )
+        ))
 
         if (!dispatched && fault.effect === 'none') {
           this.ledger.releasePredecessorOnNotSent(receipt, { data: fault }, {
@@ -3542,18 +3838,7 @@ export class Session {
       }
     }
 
-    const job = m.queue.catch(() => {}).then(runOp)
-    m.queue = job.then(
-      () => {},
-      () => {},
-    )
-    t.inflight.add(m.queue)
-    try {
-      return await job
-    } finally {
-      m.waiting--
-      t.inflight.delete(m.queue)
-    }
+    return this.enqueueMember(m, signal, runOp, abortPreDispatch)
   }
 
   // --- Clean Shutdown ---
@@ -3561,6 +3846,8 @@ export class Session {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.byInspectPage.clear()
+    this.memberCursors.clear()
     const closeOps: Array<Promise<unknown>> = []
     for (const t of this.tasks.values()) {
       t.stopping = 'STOPPED'
@@ -3572,17 +3859,7 @@ export class Session {
         closeOps.push(w.close().catch(() => {}))
       }
       for (const m of t.members.values()) {
-        if (m.mode === 'daily' && m.worker) {
-          const w = m.worker
-          m.worker = undefined
-          closeOps.push(
-            w
-              .release(m.item, true)
-              .catch(() => {})
-              .then(() => this.pool.release(w))
-              .catch(() => {}),
-          )
-        }
+        if (m.mode === 'daily') closeOps.push(this.releaseDailyWorker(m).catch(() => {}))
       }
     }
     await Promise.all(closeOps)

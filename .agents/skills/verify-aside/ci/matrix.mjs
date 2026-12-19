@@ -29,11 +29,12 @@ export function validate(plan) {
     A11: ["isolated-stop-fence", "attached-stop-in-flight"],
     R2: inventory,
     R3: ["attached-complete-discovery", "attached-edit-guards", "attached-replace-and-focus",
-      "attached-popup-origin", "attached-cross-connection-and-review"],
+      "attached-popup-origin", "attached-cross-connection-and-review", "attached-sensitive-draft"],
     R5: ["isolated-race-replay", "isolated-intent-ownership", "isolated-stop-fence", "attached-stop-in-flight",
-      "attached-cross-connection-and-review", "attached-two-profiles-and-revoke"],
+      "attached-cross-connection-and-review", "isolated-read-order", "attached-screenshot-recovery",
+      "attached-append-interruption", "attached-two-profiles-and-revoke"],
     R7: ["isolated-policy-and-files", "attached-edit-guards", "optional-trace", "optional-video",
-      "attached-two-profiles-and-revoke"],
+      "isolated-sensitive-input", "attached-sensitive-draft", "attached-two-profiles-and-revoke"],
     G4: ["attached-stop-in-flight", "attached-cross-connection-and-review"],
     V1: ["optional-trace", "optional-video"],
     C2: ["optional-network-scopes"],
@@ -44,9 +45,10 @@ export function validate(plan) {
     for (const name of cases) assert.ok(all.includes(name) && row.cases.includes(name), id + " missing " + name);
   }
   const journeys = plan.suites.find(s => s.mode === "journeys").cases;
-  for (const id of ["R3", "R7"])
-    assert.ok(journeys.includes("journey-ssh") && plan.rows.find(r => r.id === id).cases.includes("journey-ssh"),
-      id + " missing journey-ssh");
+  for (const id of ["R3", "R7"]) {
+    for (const name of ["journey-ssh", "journey-direct-login"])
+      assert.ok(journeys.includes(name) && plan.rows.find(r => r.id === id).cases.includes(name), id + " missing " + name);
+  }
   for (const group of plan.lab) {
     assert.ok(expected.includes(group.id) && plan.platforms.includes(group.platform));
     assert.ok(["stable", "cft"].includes(group.browser) && ["preview", "supported"].includes(group.tier));

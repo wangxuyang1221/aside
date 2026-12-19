@@ -109,7 +109,7 @@ export function classifyOutcome(
   ) {
     return 'reconcile'
   }
-  if (r.state === 'expired' || r.effect === 'unknown' || r.pending || r.needs) return 'reconcile'
+  if (r.state === 'expired' || r.effect === 'unknown' || r.uncertainIndex !== undefined || r.pending || r.needs) return 'reconcile'
   if (r.state !== 'settled') return 'wait'
   if (r.code && ['STOPPED', 'HUMAN_ACTIVE', 'USER_EDITED', 'REVOKED'].includes(r.code)) return 'handoff'
   if (r.effect === 'done') return 'verify'
@@ -128,6 +128,34 @@ export function classifyOutcome(
     return 'reconcile'
   }
   return 'inspect-prefix'
+}
+
+const appendCodes = new Set([
+  'NOT_ATTEMPTED', 'OUTCOME_UNKNOWN', 'MOVED_ONLY', 'STALE_CANDIDATE', 'STALE_TAB', 'STALE_GROUP',
+  'WRONG_PROFILE', 'DUPLICATE_MEMBER', 'ALREADY_GROUPED', 'PINNED', 'SPLIT', 'BUSY', 'SHARED', 'COLLAPSED',
+  'LAST_MEMBER', 'LAST_WINDOW_TAB', 'WINDOW_MISMATCH', 'GROUP_REPLACED', 'GROUP_BUSY', 'LAYOUT_CHANGED',
+  'USER_STOPPED', 'CANCELLED', 'HUMAN_ACTIVE', 'TARGET_CLOSED', 'STALE', 'BRIDGE_ERROR', 'DELIVERY_MISMATCH',
+])
+
+function checkBatch(value: unknown, verified: boolean, count?: number) {
+  const batch = value as { verified: boolean; results: { state: string; code?: string; tabId?: number }[] }
+  ensure(batch.verified === verified && (!count || batch.results.length === count), 'APPEND_BATCH')
+  const ids = new Set<number>()
+  for (const row of batch.results) {
+    if (row.state === 'completed') {
+      ensure(row.tabId !== undefined && !ids.has(row.tabId) && row.code === undefined, 'APPEND_COMPLETED')
+      ids.add(row.tabId!)
+    } else {
+      ensure(!verified && row.code && appendCodes.has(row.code), 'APPEND_FAILED')
+      ensure((row.state === 'unknown') === (row.code === 'OUTCOME_UNKNOWN'), 'APPEND_UNKNOWN')
+    }
+  }
+}
+
+function checkEntryBatch(r: AnyRecord, redacted: boolean) {
+  if (r.batch === undefined) return
+  ensure(!redacted && r.tool === 'group' && r.state === 'settled' && r.scope === 'root', 'FOREIGN_BATCH')
+  checkBatch(r.batch, r.effect === 'done' && !r.code)
 }
 
 // --- Postconditions (request/response cross-checks after strict output schema validation) ---
@@ -164,6 +192,7 @@ function checkPrefix(r: AnyRecord, n: number | undefined): void {
 function checkOperationEntry(r: AnyRecord, redacted = false): void {
   const state = r.state as string
   const effect = r.effect as string
+  checkEntryBatch(r, redacted)
   if (['queued', 'sent', 'pending'].includes(state)) ensure(effect !== 'done', 'NONTERMINAL_DONE')
   if (state === 'queued') ensure(effect === 'none', 'QUEUED_EFFECT')
   if (['sent', 'pending', 'expired'].includes(state)) ensure(effect === 'unknown', 'DISPATCH_EFFECT')
@@ -175,6 +204,9 @@ function checkOperationEntry(r: AnyRecord, redacted = false): void {
     }
     if (r.needs === 'answer' || r.next === 'answer') ensure(pending?.id && r.page, 'MISSING_PROMPT')
     if (state === 'expired') ensure(!r.page && !pending && !r.artifact && !r.report, 'EXPIRED_DETAIL')
+    if (state === 'settled' && (effect === 'unknown' || r.uncertainIndex !== undefined)) {
+      ensure(['reconcile', 'handoff', 'stop'].includes(r.next as string), 'UNSAFE_NEXT')
+    }
     if (effect === 'unknown' && typeof r.next === 'string') {
       ensure(['outcome', 'reconcile', 'handoff', 'stop', 'answer', 'wait'].includes(r.next), 'UNSAFE_NEXT')
     }
@@ -208,6 +240,12 @@ export function checkPostconditions(
   const body = result
   const op = rule.action === 'root' || rule.action === 'page'
   const list = Array.isArray(input.fields) ? input.fields : [input]
+  const append = name === 'group' && Array.isArray(input.append) ? input.append : undefined
+  if (body.batch !== undefined) {
+    ensure(append, 'FOREIGN_BATCH')
+    checkBatch(body.batch, !!body.ok, append!.length)
+  }
+  if (body.ok && name === 'group') ensure(!!append === !!body.batch, 'APPEND_VARIANT')
 
   if (!body.ok) {
     if (op && body.key) ensure(body.key === input.key, 'WRONG_KEY')
@@ -341,6 +379,10 @@ export function checkPostconditions(
       const expect = input.expect as { tool: string; args: AnyRecord }
       const { tool, args } = expect
       ensure(r.tool === tool && r.key === args.key, 'WRONG_OPERATION')
+      if (r.batch) {
+        ensure(tool === 'group' && Array.isArray(args.append), 'FOREIGN_BATCH')
+        checkBatch(r.batch, r.effect === 'done' && !r.code, (args.append as string[]).length)
+      }
       if (args.page && r.page) ensure(args.page !== r.page, 'RECYCLED_PAGE')
       const rPending = r.pending as { id?: string } | undefined
       if (tool === 'answer' && rPending) ensure(rPending.id !== args.prompt, 'SAME_PROMPT')
@@ -418,6 +460,7 @@ export function reviewEntry(
   const tool = r.tool as string
   const state = r.state as string
   const effect = r.effect as Effect
+  checkEntryBatch(r, redacted)
   ensure(isOperationTool(tool), 'NOT_AN_OPERATION')
   ensure(allowedLifecycleEffects[state]?.includes(effect), 'STATE_EFFECT')
   if (redacted) return
@@ -447,8 +490,8 @@ export function reviewEntry(
       'CHANNEL_HINT',
     )
   }
-  if (state === 'settled' && effect === 'unknown') {
-    ensure(optionalIn(r.next, checkOnlyNext) && optionalIn(r.needs, ['status', 'reconcile', 'handoff']), 'UNKNOWN_HINT')
+  if (state === 'settled' && (effect === 'unknown' || r.uncertainIndex !== undefined)) {
+    ensure(['reconcile', 'handoff', 'stop'].includes(r.next as string) && optionalIn(r.needs, ['status', 'reconcile', 'handoff']), 'UNKNOWN_HINT')
   }
   if (state === 'settled' && effect === 'done') {
     ensure(optionalIn(r.next, [...checkOnlyNext, 'inspect', 'review', 'export', 'answer']), 'SUCCESS_HINT')

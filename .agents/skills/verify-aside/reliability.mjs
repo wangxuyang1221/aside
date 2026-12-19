@@ -400,6 +400,201 @@ async function stop(s, h) {
   await s.finish(peer.task);
 }
 
+async function sensitiveInput(s, h) {
+  const lease = await s.open({ url: h.fixture.baseUrl + "/direct" });
+  const p = s.member(lease);
+  const fields = ["#password", "#otp", "#card"];
+  const secrets = fields.map(() => key());
+  for (const [i, target] of fields.entries()) {
+    const value = secrets[i];
+    await p.act("fill", { target, value: value.slice(0, 8) });
+    await p.act("fill", { target, value: { type: value.slice(8, 14) } });
+    await p.act("press", { text: value.slice(14), enter: true });
+    const check = await p.read("verify", { check: { target, value } });
+    assert.ok(check.matched);
+    assert.deepEqual(check.actual, ["<redacted>"]);
+    await p.act("fill", { target, value, submit: true });
+  }
+  const tree = await p.read("inspect", { values: true, boxes: true });
+  const boxes = ["Password", "Code", "Payment"].map(name => {
+    const node = tree.nodes.find(n => n.name === name);
+    assert.ok(node?.box && !Object.hasOwn(node, "value"));
+    return node.box;
+  });
+  assert.ok(secrets.every(value => !JSON.stringify(tree).includes(value)));
+  const shot = await s.client.callToolRaw("screenshot", { page: p.current.page, key: key(), inline: true });
+  assert.ok(shot.structuredContent.ok);
+  p.current.page = shot.structuredContent.page;
+  const { default: sharp } = await import("sharp");
+  const { data, info } = await sharp(Buffer.from(shot.content[1].data, "base64")).removeAlpha().raw()
+    .toBuffer({ resolveWithObject: true });
+  for (const box of boxes) {
+    const i = (Math.floor(box.y + box.h / 2) * info.width + Math.floor(box.x + box.w / 2)) * 3;
+    assert.deepEqual([...data.subarray(i, i + 3)], [48, 48, 48]);
+  }
+  assert.equal(await p.evaluate("async () => { await (await fetch('/parity-receipt')).text(); return submissions }"), 6);
+  const logs = await p.read("logs", { kind: "network", filter: "parity-receipt" });
+  const hit = logs.entries.find(e => e.kind === "request");
+  assert.ok(hit);
+  const detail = await p.read("request", { request: hit.request ?? hit.id, part: "response-body" });
+  assert.equal(detail.response.body, "Shipment accepted");
+  assert.equal((await p.act("pdf", { paper: "A4" })).artifact.mime, "application/pdf");
+  // Force a real post-dispatch failure without embedding the synthetic input in the fixture.
+  await p.evaluate("() => { document.querySelector('#password').oninput = () => document.querySelector('#otp').focus() }");
+  const interrupted = key();
+  const failure = await s.error("fill", { page: p.current.page, key: key(), target: "#password",
+    value: { type: interrupted } }, "FOCUS_CHANGED");
+  assert.equal(failure.effect, "unknown");
+  assert.equal(failure.uncertainIndex, 0);
+  const outcome = await s.ok("outcome", { receipt: failure.receipt });
+  assert.equal(outcome.operation.next, "reconcile");
+  assert.ok(!JSON.stringify([failure, outcome]).includes(interrupted));
+  await s.ok("stop", { task: lease.task });
+
+  const host = await s.open({ url: h.fixture.baseUrl + "/grant" });
+  const granted = await s.member(host).act("fill", { target: "#secret", value: { grant: "private-input" } });
+  const denied = await s.error("evaluate", { page: granted.page, key: key(), fn: "() => document.title" }, "CONFIDENTIAL");
+  assert.equal(denied.effect, "none");
+  await s.finish(host.task);
+}
+
+export function smallBudget(h) {
+  const file = join(h.scratch, key() + ".json");
+  writeFileSync(file, JSON.stringify({ version: 6, outputBytes: 1024 }));
+  return { ASIDE_SETTINGS: file };
+}
+
+export async function screenshotPreflight(s, p) {
+  await p.act("emulate", { size: { width: 1600, height: 900 } });
+  const page = p.current.page;
+  const clip = { x: 475, y: 92, w: 1350, h: 115 };
+  const args = { page, key: key(), area: { clip } };
+  const error = await s.error("screenshot", args, "INVALID_ARGUMENT");
+  assert.deepEqual([error.stage, error.effect, error.next], ["validate", "none", "fix"]);
+  for (const hint of ["1600x900", "x+w=1825", "w <= 1125", "h <= 808"]) assert.ok(error.reason.includes(hint), hint);
+  const fixed = { clip: { ...clip, w: 1125 } };
+  const shot = await p.act("screenshot", { area: fixed, inline: false });
+  assert.deepEqual([shot.width, shot.height], [1125, 115]);
+  sameResponse(error, await s.error("screenshot", args, "INVALID_ARGUMENT"));
+  await s.error("screenshot", { ...args, area: fixed }, "KEY_CONFLICT");
+  const overflow = { key: key(), page: shot.page, fn: "() => 'x'.repeat(70000)" };
+  const done = await s.error("evaluate", overflow, "PAYLOAD_TOO_LARGE");
+  assert.equal(done.effect, "done");
+  assert.ok(done.page && done.page !== shot.page);
+  const lookup = await s.ok("outcome", { receipt: done.receipt, expect: { tool: "evaluate", args: overflow } });
+  assert.equal(lookup.match, "same");
+  assert.equal(lookup.operation.page, done.page);
+  p.current.page = done.page;
+  await p.read("inspect", { kind: "text" });
+}
+
+async function screenshotCase(s, h) {
+  const lease = await s.open({ url: gates(h) });
+  await screenshotPreflight(s, s.member(lease));
+  await s.finish(lease.task);
+}
+
+export async function inspectSeries(p, options, limit) {
+  const seen = new Set(), fragments = new Map();
+  const all = { nodes: [], frames: [], frameGaps: [], gaps: [], links: [], text: "" };
+  let cursor, version, total;
+  do {
+    const part = await p.read("inspect", cursor ? { cursor } : options);
+    assert.ok(Buffer.byteLength(JSON.stringify(part)) <= limit);
+    if (!cursor && options.cache) assert.ok(part.artifact?.bytes > 0);
+    version ??= part.version;
+    assert.equal(part.version, version);
+    total ??= part.total;
+    assert.equal(part.total, total);
+    for (const field of ["nodes", "frames", "frameGaps", "gaps", "links"]) all[field].push(...(part[field] ?? []));
+    all.text += part.text ?? "";
+    for (const f of part.fragments ?? []) {
+      assert.equal(f.part, "node");
+      const data = fragments.get(f.index) ?? "";
+      assert.equal(f.offset, data.length);
+      if (f.last) {
+        const node = JSON.parse(data + f.data);
+        assert.equal(all.nodes[f.index].role, node.role);
+        all.nodes[f.index] = node;
+        fragments.delete(f.index);
+      } else fragments.set(f.index, data + f.data);
+    }
+    cursor = part.more;
+    assert.ok(!seen.has(cursor) && seen.size < 1024, "Non-terminating inspect cursor");
+    seen.add(cursor);
+  } while (cursor);
+  assert.equal(fragments.size, 0);
+  if (total !== undefined) assert.equal(all.nodes.length, total);
+  return { ...all, version, pages: seen.size };
+}
+
+export async function frameBoard(p, h, limit) {
+  for (const cache of [false, true]) {
+    const tree = await inspectSeries(p, { cache, when: { conditions: [{ text: "Nested action" }] } }, limit);
+    assert.ok(tree.pages > 1);
+    const buttons = tree.nodes.filter(n => n.role === "button");
+    assert.deepEqual(buttons.map(n => n.name), [...Array.from({ length: 250 }, (_, i) => "Action " + i), "Nested action"]);
+    assert.equal(new Set(buttons.map(n => n.ref)).size, 251);
+    assert.ok(buttons.every(n => n.ref));
+    assert.equal(tree.nodes.filter(n => n.text === "界🌿".repeat(350)).length, 1);
+    assert.equal(tree.frames.length, 12);
+    assert.equal(new Set(tree.frames.map(f => f.id)).size, 12);
+    const root = tree.frames.find(f => !f.parent);
+    const nested = tree.frames.find(f => f.id === buttons.at(-1).frame);
+    assert.ok(nested.accessible && tree.frames.find(f => f.id === nested.parent)?.parent === root.id);
+    const owners = tree.nodes.filter(n => n.role === "iframe");
+    assert.deepEqual(owners.map(n => n.childFrame).sort(), tree.frames.filter(f => f.parent).map(f => f.id).sort());
+    const cross = tree.frames.filter(f => !f.accessible);
+    assert.equal(cross.length, 1);
+    assert.equal(cross[0].origin, h.fixture.crossSiteBaseUrl);
+    const owner = owners.find(n => n.childFrame === cross[0].id);
+    assert.deepEqual(tree.frameGaps, [{ code: "CROSS_ORIGIN_FRAME", reason: "probe_failed",
+      frame: cross[0].id, parent: root.id, ref: owner.ref }]);
+    assert.ok(tree.gaps.includes("CROSS_ORIGIN_FRAME") && !tree.gaps.includes("FRAME_UNAVAILABLE"));
+  }
+  for (const kind of ["text", "links"]) {
+    const part = await inspectSeries(p, { kind }, limit);
+    assert.ok(part.gaps.includes("SUBFRAMES_NOT_INCLUDED") && !part.gaps.includes("FRAME_UNAVAILABLE"));
+    if (kind === "text") {
+      assert.deepEqual(part.text.match(/Action \d+/g), Array.from({ length: 250 }, (_, i) => "Action " + i));
+      assert.ok(part.text.includes("界🌿".repeat(350)) && !part.text.includes("Nested action"));
+    }
+  }
+}
+
+async function inspectBudget(s, h) {
+  const lease = await s.open({ url: h.fixture.baseUrl + "/frame-board" });
+  await frameBoard(s.member(lease), h, 16384);
+  await s.finish(lease.task);
+  await isolated(h, async small => {
+    const tiny = await small.open({ url: h.fixture.baseUrl + "/frame-board" });
+    await frameBoard(small.member(tiny), h, 1024);
+    await small.finish(tiny.task);
+  }, smallBudget(h));
+}
+
+export async function parallelReads(p) {
+  const reads = await Promise.all(Array.from({ length: 12 }, (_, i) => p.read("inspect",
+    i % 2 ? { kind: "exists", target: "h1" } : { kind: "text" })));
+  for (const [i, result] of reads.entries()) {
+    assert.equal(result.page, p.current.page);
+    if (i % 2) assert.equal(result.exists, true);
+    else assert.match(result.text, /Dispatch/);
+  }
+}
+
+async function readOrder(s, h) {
+  const lease = await s.open({ url: gates(h) });
+  const p = s.member(lease);
+  await parallelReads(p);
+  const [next, stale] = await Promise.all([
+    p.act("click", { target: "#pay" }), s.error("inspect", { page: lease.page }, "STALE_PAGE"),
+  ]);
+  assert.equal(stale.effect, "none");
+  assert.match((await s.ok("inspect", { page: next.page, kind: "text" })).text, /Recorded 1/);
+  await s.finish(lease.task);
+}
+
 export const reliabilityCases = {
   "isolated-intent-ownership": ownership,
   "isolated-race-replay": race,
@@ -407,15 +602,24 @@ export const reliabilityCases = {
   "isolated-prompt-identity": prompts,
   "isolated-context-boundaries": contexts,
   "isolated-stop-fence": stop,
+  "isolated-sensitive-input": sensitiveInput,
+  "isolated-screenshot-preflight": screenshotCase,
+  "isolated-inspect-budget": inspectBudget,
+  "isolated-read-order": readOrder,
 };
 export async function runReliability(h) {
   let passed = await h.runCase("isolated-policy-and-files", () => policyBoundary(h));
   for (const [name, test] of Object.entries({ ...reliabilityCases, ...optionalCases })) {
-    const env = name in optionalCases ? { ASIDE_ENABLE: packages } : {};
+    const env = name in optionalCases || test === sensitiveInput ? { ASIDE_ENABLE: packages } : {};
     const grants = ["optional-trace", "optional-video"].includes(name) ? [{
       alias: "private-page", kind: "url", origin: h.fixture.baseUrl, profile: "isolated",
       value: gates(h), expires: Date.now() + 60000,
     }] : [];
+    if (test === sensitiveInput) grants.push({
+      alias: "private-input", kind: "field", origins: [h.fixture.baseUrl], profile: "isolated",
+      selector: "#secret", type: "password", action: h.fixture.baseUrl + "/confirm",
+      value: sentinel, expires: Date.now() + 60000,
+    });
     passed = await h.runCase(name, () => isolated(h, test, env, grants)) && passed;
   }
   return passed;

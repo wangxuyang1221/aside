@@ -154,6 +154,7 @@ export type EventInfo = {
 }
 
 export type NodeInfo = {
+  childFrame?: string
   role: string
   depth?: number
   frame?: string
@@ -214,7 +215,16 @@ export type Report = {
   pending?: string[]
 }
 
+export type AppendBatch = {
+  verified: boolean
+  results: Array<{ state: 'completed' | 'failed' | 'unknown'; tabId?: number; code?: string }>
+  window?: number
+  groupId?: number
+  unmanagedCount?: number
+}
+
 export type OperationEntry = {
+  batch?: AppendBatch
   key: string
   receipt: string
   tool: Name | string
@@ -245,6 +255,7 @@ export type OperationEntry = {
 }
 
 export type FailureShape = {
+  batch?: AppendBatch
   ok: false
   code: string
   stage: string
@@ -325,7 +336,7 @@ export type DiscoverGrants = {
   unavailable?: readonly string[]
 }
 
-// --- JSON Schema 2020-12 builders matching design/aside-0.6.0-alpha/contract/source.mjs ---
+// --- JSON Schema 2020-12 builders ---
 
 const c = (val: unknown): SchemaObject => ({ const: val })
 const e = (...values: unknown[]): SchemaObject => ({ enum: values })
@@ -461,6 +472,7 @@ const actionEvents = {
   ...meta,
 }
 const node = o({
+  'childFrame?': id,
   role: id,
   'depth?': uint,
   'frame?': id,
@@ -522,7 +534,15 @@ const recovery = e(
   'answer',
   'export',
 )
+const appendBatch = o({
+  verified: b,
+  results: arr(o({ state: e('completed', 'failed', 'unknown'), 'tabId?': uint, 'code?': { ...id, maxLength: 32 } }), 16, 1),
+  'window?': uint,
+  'groupId?': uint,
+  'unmanagedCount?': uint,
+})
 export const failureSchema = o({
+  'batch?': appendBatch,
   ok: c(false),
   code: id,
   stage: id,
@@ -543,6 +563,7 @@ export const failureSchema = o({
   'gaps?': arr(s),
 })
 const entry = o({
+  'batch?': appendBatch,
   key,
   receipt: id,
   tool: id,
@@ -696,6 +717,15 @@ define(
 )
 
 const snap = {
+  'fragments?': arr(o({
+    part: e('node', 'link', 'insert', 'frame', 'focus', 'title', 'url'),
+    index: uint, offset: uint, data: { ...s, minLength: 1 }, last: b,
+  }), 1, 1),
+  'frameGaps?': arr(o({
+    code: e('FRAME_UNAVAILABLE', 'CROSS_ORIGIN_FRAME'),
+    reason: e('detached', 'probe_failed', 'owner_missing', 'child_missing', 'subframe_omitted'),
+    'frame?': id, 'parent?': id, 'ref?': id,
+  }, { anyOf: [{ required: ['frame'] }, { required: ['parent'] }] }), 4096, 1),
   page: id,
   version: id,
   ...meta,
@@ -721,7 +751,7 @@ const tree = {
 define(
   W,
   'inspect',
-  'Observe a page. Default tree returns nodes with refs. Choose text, links, exists or diff. Cursor alone continues the same query.',
+  'Inspect tree, text, links, exists or diff. Follow more with the same page. Join fragments by offset. Check childFrame and frameGaps.',
   defs(
     union(
       { ...content, ...tree },
@@ -805,7 +835,7 @@ const field = { target: ref, value: { $ref: '#/$defs/value' }, 'replaceRef?': id
 define(
   W,
   'fill',
-  'Fill one target/value or an ordered fields array. String targets are CSS. Preserve edited values. Check completed.',
+  'Fill known values directly, including passwords and codes. Use grant for host-held values. Preserve drafts. Check completed.',
   defs(union({ ...write, ...field, ...timeout }, { ...write, fields: arr(o(field), 32, 1), ...timeout }), controlDefs),
   { ...applied, completed: uint },
   { ...w, target: '#q', value: 'pear' },
@@ -816,7 +846,7 @@ define(
 define(
   W,
   'press',
-  'Send one key chord or insert text into the verified focus.',
+  'Send a chord or known text to verified focus, including sensitive fields. Protect user drafts.',
   union({ ...write, chord: id }, { ...write, text: file, 'enter?': b }),
   applied,
   { ...w, chord: 'Enter' },
@@ -853,7 +883,7 @@ const picture = {
 define(
   W,
   'screenshot',
-  'Capture a masked viewport, full page, element or clip. Returns an image ID and whether it is pointable.',
+  'Capture a masked screenshot. Clip uses viewport CSS pixels. after.region uses baseline image pixels. Fix invalid bounds with the same page and a new key.',
   o(
     { ...picture, 'format?': e('png', 'jpeg', 'webp'), 'quality?': i(1, 100) },
     { if: { required: ['quality'] }, then: { required: ['format'], properties: { format: e('jpeg', 'webp') } } },
@@ -887,6 +917,7 @@ const mem = o({
   access: e('control', 'layout', 'popup', 'lost'),
   'source?': s,
   'page?': id,
+  'inspectPage?': id,
   'tab?': id,
   'tabId?': uint,
   'window?': uint,
@@ -926,7 +957,7 @@ const details = {
 define(
   W,
   'status',
-  'Check connection, owned tasks, members, prompts and events. Request fresh proof before closing.',
+  'Check tasks, prompts and members. Use inspectPage for read-only reconciliation. Request fresh proof before closing.',
   union(
     {},
     { task: id },
@@ -1021,17 +1052,20 @@ define(
 define(
   T,
   'group',
-  'Arrange native tab groups. Add candidates without taking debugger control, update or keep members.',
-  {
-    ...task,
-    change: union(
-      { add: id, 'moveWindow?': b, 'permanent?': b, 'name?': groupName, 'color?': color },
-      { remove: id },
-      { update: o({ 'name?': groupName, 'color?': color }, { minProperties: 1 }) },
-      { keep: id },
-    ),
-  },
-  {
+  'Permanently append tab tickets in order to an existing native group in one call. Or manage a task with change.',
+  union(
+    {
+      ...task,
+      change: union(
+        { add: id, 'moveWindow?': b, 'permanent?': b, 'name?': groupName, 'color?': color },
+        { remove: id },
+        { update: o({ 'name?': groupName, 'color?': color }, { minProperties: 1 }) },
+        { keep: id },
+      ),
+    },
+    { key, existing: id, append: { ...arr(id, 16, 1), uniqueItems: true }, 'moveWindow?': b, 'permanent?': b },
+  ),
+  [{
     ...receipt,
     'tab?': id,
     'item?': id,
@@ -1046,8 +1080,8 @@ define(
     'reason?': s,
     'placement?': s,
     'disposition?': s,
-  },
-  { ...t, change: { add: 'C' } },
+  }, { ...receipt, task: id, batch: appendBatch }],
+  { ...k, existing: 'G', append: ['A', 'B'] },
   'L',
   'root',
 )
@@ -1563,7 +1597,7 @@ export const settingsSchema: SchemaObject = o({
 })
 
 export const instructions =
-  'tabs → read, or open/attach → inspect. Each write uses an intent key and returns the next page. Check isError, ok, pending and needs. Query outcome on interruption. Never retry unknown. finish releases the task.'
+  'tabs → read or group(existing, append) for permanent ordered placement. open/attach → inspect. Use fill/press directly for known values. Each write needs a fresh key. Use the returned page next. Check isError, ok, pending and needs. Query outcome on interruption. Never retry unknown. Use status → inspectPage for unresolved pages. finish releases the task.'
 
 export const standardTools: ToolDefinition[] = rows
   .filter((r) => (standard as readonly string[]).includes(r.pack))
@@ -1583,7 +1617,7 @@ export function discover(config: DiscoverConfig = {}, grants: DiscoverGrants = {
 
 const visible = new Set(
   (
-    'key receipt page task item tool code effect next completed failedIndex uncertainIndex total needs pending after events ' +
+    'batch verified results tabId unmanagedCount inspectPage fragments frameGaps childFrame key receipt page task item tool code effect next completed failedIndex uncertainIndex total needs pending after events ' +
     'current ref name match value href link text artifact more gaps request url status grantMatch reason ' +
     'profile review proof delivered lost active tab window groupId download time format result expiresAt action locator replayed'
   ).split(' '),
@@ -1612,14 +1646,19 @@ function projection(x: SchemaObject, level = 0): SchemaObject {
   return { type: x.type }
 }
 
-export const projectSchema = (tool: ToolDefinition): ToolDefinition => ({
-  ...tool,
-  outputSchema: projection(tool.outputSchema),
-})
+export function projectSchema(tool: ToolDefinition): ToolDefinition {
+  const outputSchema = projection(tool.outputSchema)
+  // Projection drops additionalProperties, so distinguish managed changes from append receipts explicitly.
+  if (tool.name === 'group') {
+    const [managed] = outputSchema.oneOf as SchemaObject[]
+    managed.not = { required: ['batch'] }
+  }
+  return { ...tool, outputSchema }
+}
 export const expanded: ToolDefinition[] = standardTools.map(projectSchema)
 
 const coreFields = new Set(
-  'key state receipt page task item tool code effect next completed failedIndex uncertainIndex needs pending after events current ref name text value match grantMatch href link artifact more gaps request url status review proof delivered tab window groupId active download replayed'.split(
+  'batch verified results tabId unmanagedCount inspectPage fragments frameGaps childFrame key state receipt page task item tool code effect next completed failedIndex uncertainIndex needs pending after events current ref name text value match grantMatch href link artifact more gaps request url status review proof delivered tab window groupId active download replayed'.split(
     ' ',
   ),
 )
@@ -1641,6 +1680,9 @@ const short = (x: SchemaObject, depth = 0): SchemaObject => {
 }
 
 const simpleError = o({
+  'batch?': appendBatch,
+  'reason?': s,
+  'retryAfterMs?': uint,
   ok: c(false),
   code: s,
   effect,
@@ -1655,6 +1697,7 @@ const simpleError = o({
 })
 
 const keepFields = new Set([
+  'batch', 'inspectPage', 'fragments', 'frameGaps', 'childFrame',
   'needs',
   'pending',
   'more',
@@ -1694,6 +1737,8 @@ const keepFields = new Set([
 ])
 
 const itemExtraFields = new Set([
+  'batch', 'results', 'verified', 'tabId', 'unmanagedCount', 'inspectPage', 'childFrame', 'frame', 'parent',
+  'reason', 'part', 'offset', 'data', 'last',
   'id',
   'role',
   'access',

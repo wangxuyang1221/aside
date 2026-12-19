@@ -21,14 +21,14 @@ const atoms={
  U:{state:'settled',effect:'unknown'},
  E:{state:'expired',effect:'unknown'}
 }
-const record=(tag,changes={})=>({...op,...atoms[tag],...changes})
+const record=(tag,changes={})=>({...op,...atoms[tag],...(tag==='U'?{next:'reconcile'}:{}),...changes})
 const next=['fix','inspect','status','outcome','allow','choose','wait','reconcile','stop','review','handoff','answer','export']
 const decisions={
  Q:'status outcome wait stop',S:'outcome wait reconcile stop handoff',P:'outcome wait reconcile stop handoff answer',
  N:'fix inspect status outcome allow choose wait reconcile stop review handoff export',
  D:'inspect status outcome wait reconcile stop review handoff export',
  X:'inspect status outcome wait reconcile stop review handoff',
- U:'outcome wait reconcile stop handoff',E:'reconcile stop handoff'
+ U:'reconcile stop handoff',E:'reconcile stop handoff'
 }
 const query=(r)=>['outcome',{key:'K'},{ok:true,operation:r,match:'unchecked'}]
 const history=(...history)=>['status',{key:'K'},{...service,history}]
@@ -52,8 +52,10 @@ export function lifecycleCheck(){
     trials.push({kind,label,name,accept:expect,old:!old,reason,input,reply})
  }
  for(const tag of Object.keys(atoms))for(const hint of [null,...next]){
-   const r=record(tag,hint?{next:hint}:{})
-   const valid=hint===null||decisions[tag].split(' ').includes(hint)
+   const r=record(tag)
+   if(hint)r.next=hint
+   else delete r.next
+   const valid=hint===null?tag!=='U':decisions[tag].split(' ').includes(hint)
    for(const view of [query,history])test('direction',tag+'/'+(hint??'-'),valid,view(r))
  }
  for(const [label,r,ok=false] of [
@@ -65,7 +67,7 @@ export function lifecycleCheck(){
    ['archive reveals length',record('E',{completed:2,total:2})],
    ['archive directs inspection',record('E',{needs:'inspect'})],
    ['unknown origin',record('S',{tool:'inspect'})],
-   ['partial on first field',record('X',{completed:0,uncertainIndex:0,failedIndex:undefined}),true],
+   ['partial on first field',record('X',{completed:0,uncertainIndex:0,failedIndex:undefined,next:'reconcile'}),true],
    ['done on short prefix',record('D',{completed:1})],
    ['unknown with index only',record('U',{uncertainIndex:1})],
    ['non-field action',record('D',{tool:'click'})],

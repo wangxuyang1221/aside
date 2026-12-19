@@ -17,3 +17,13 @@
 ## Optional packages
 
 `optional-config-verify-pdf` 核对包、真假断言、定位器及 PDF 页面。`optional-storage-restore` 向新空白 Context 恢复存储和 Cookie。`optional-network-scopes` 核对规则作用域、命中、撤销和离线恢复。`optional-trace` 与 `optional-video` 先验证通过 URL 授权打开的保密页拒绝录制。默认追踪 ZIP 的目录与事件不得包含截图或快照。WebM 须具备视频轨和对应的非空帧块，并通过回环页解码，重启录制后测试任务停止。只有独立 Playwright 探测确认编码不可用时才接受无效果的 UNSUPPORTED 回包。
+
+## Direct input and recovery
+
+- `isolated-sensitive-input` 在密码、一次性验证码和付款字段中分别直填、逐字输入、按键追加和提交。通过独立生成的随机值核对六次提交，检查 inspect 与 verify 脱敏、截图中心像素为 `#303030`，随后调用 evaluate、logs、request 和 pdf。输入时让焦点移走，核对错误和回执均不回显提交值。另开页面通过 fd 3 的 grant 注入，确认 evaluate 返回 `CONFIDENTIAL`。
+- `isolated-screenshot-preflight` 将视口设为 1600×900，验证横向越界提示的实际总宽和可用尺寸。原页换键立即重试，原键重放保持失败，异参冲突。脚本执行后结果过大时核对回执和可继续读取的后继页。
+
+## Frame coverage and read ordering
+
+- `isolated-inspect-budget` 在默认 16,384 字节和 1,024 字节预算下分别开启和关闭缓存。按原页和游标读完全部结果，逐页测量 UTF-8 字节数，按偏移拼接含多字节字符的节点。核对 250 个按钮和嵌套按钮的顺序、引用及所属框架，八个空框架不得产生缺口。跨源夹具主动让内容探测失败，以验证缺口只指向相应子框架。主文档 text 和 links 均须提示子框架内容未包括在内。
+- `isolated-read-order` 并发发出十二次同页读取，核对内容及页票不变。再把读取排在成功点击之后，确认前驱页失效且点击只发生一次。
