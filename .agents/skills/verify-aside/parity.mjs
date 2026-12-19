@@ -50,7 +50,7 @@ export function parcelPhase(phase, event) {
 }
 
 export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch board</title>
-<style>h1{margin:0;height:50px} section{height:40px} button {width:130px;height:40px} body{min-height:1100px}</style>
+<style>h1{margin:0;height:50px} section{height:40px} button {width:130px;height:40px} body{min-height:2400px}</style>
 <h1>Dispatch board</h1>
 <section aria-label="Details">
   <input id="note" aria-label="Note" onkeydown="events.push(event.key)">
@@ -78,6 +78,8 @@ export const parityPage = `<!doctype html><meta charset="utf-8"><title>Dispatch 
 <section id="batch" hidden></section>
 <script>
   window.events = [];
+  window.wheels = [];
+  window.addEventListener("wheel", e => wheels.push([e.deltaX, e.deltaY, e.isTrusted]), { passive: true });
   window.parcel = "idle";
   const observeParcel = event => { window.parcel = (${parcelPhase})(window.parcel, event); };
   for (const type of ["dragstart", "drop"]) window.addEventListener(type, observeParcel, true);
@@ -549,7 +551,21 @@ async function interactions(s, p, daily) {
   await p.act("drop", { target: "#to", data: [{ mime: "text/plain", value: "manifest" }] });
   assert.ok(await p.evaluate("() => events.includes('drop:manifest')"));
   await p.act("pointer", { gesture: { wheel: { dx: 0, dy: 320 }, at: "#mark" } });
-  assert.ok(await p.evaluate("async () => { await new Promise(r => setTimeout(r,150)); return scrollY > 0 }"));
+  // Poll from Node so background tab timer throttling cannot delay the checks.
+  const deadline = performance.now() + 2000;
+  for (;;) {
+    const [trustedWheel, scrolled] = await p.evaluate(`() => [
+      wheels.some(([dx, dy, trusted]) => dx === 0 && dy > 0 && trusted === true),
+      scrollY > 0
+    ]`);
+    if (trustedWheel && scrolled) break;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      assert.ok(trustedWheel, "Missing trusted downward wheel event");
+      assert.ok(scrolled, "Page did not scroll after the wheel event");
+    }
+    await delay(Math.min(50, remaining));
+  }
   await s.error("pointer", { page: p.current.page, key: key(), gesture: { path: [{ down: "left" }] } }, "UNBALANCED");
   await p.act("pointer", { gesture: { path: [{ down: "left" }, { pause: 20 }, { up: "left" }] } });
   await p.act("emulate", { size: { width: 831, height: 612 }, colorScheme: "dark" });
