@@ -210,10 +210,17 @@ async function stress(h, w, page, app, observer) {
   };
   const sent = () => app.evaluate(() => dispatches.slice());
   const allowed = ["IMAGE_CHANGED", "GEOMETRY_CHANGED", "HUMAN_ACTIVE", "STALE_IMAGE", "SCENE_CHANGED", "VIEW_CHANGED", "UNSUPPORTED_GEOMETRY", "USER_EDITED"];
-  function rejected(result) {
-    assert.equal(result.isError, true);
-    assert.ok(allowed.includes(result.structuredContent.code), JSON.stringify(result.structuredContent));
-    assert.equal(result.structuredContent.effect, "none");
+  function rejected(result, kind, seed) {
+    const context = kind + " seed=" + seed;
+    assert.equal(result.isError, true, "Expected rejection " + context);
+    const error = result.structuredContent;
+    assert.ok(allowed.includes(error?.code), context + " " + JSON.stringify(error));
+    // A move is observable even when the pre-press check prevents mousedown.
+    assert.ok(
+      (error.stage === "locate" && error.effect === "none") ||
+      (error.stage === "dispatch" && error.effect === "unknown"),
+      context + " stage=" + error.stage + " effect=" + error.effect,
+    );
   }
   for (let i = 0; i < 100; ++i) {
     const delay = 80 + Math.round(((i * 37) % 100) * 1720 / 99);
@@ -230,7 +237,8 @@ async function stress(h, w, page, app, observer) {
         assert.deepEqual(await sent(), [[95, 103, true]]);
         break;
       }
-      rejected(result);
+      rejected(result, "dynamic", i);
+      assert.equal(result.structuredContent.effect, "none", "Cannot retry dynamic seed=" + i);
       assert.deepEqual(await sent(), []);
       assert.ok(retry < 2, "Too many refusals, seed=" + i);
     }
@@ -248,7 +256,7 @@ async function stress(h, w, page, app, observer) {
     try {
       const result = await click(image);
       assert.deepEqual(await sent(), before, "Wrong dispatch " + kind + " seed=" + i);
-      rejected(result);
+      rejected(result, kind, i);
     } finally {
       if (kind === "zoom") await zoom(1);
     }
