@@ -213,22 +213,58 @@ function listen(socket: Duplex, receive: (data: Record<string, any>) => void) {
         socket.destroy()
       }
     })
-  return (data: Wire) => {
+  return (data: Wire, urgent = false) => {
     if (socket.destroyed) return
-    if (socket.writableLength > maxMessage) return void socket.destroy()
+    const limit = urgent ? maxMessage * 2 : maxMessage
+    if (socket.writableLength > limit) return void socket.destroy()
     socket.write(JSON.stringify(data) + '\n')
   }
 }
 
 // Native Messaging limits each host-to-extension frame to 1 MiB.
-function writeNative(message: Wire) {
+// Urgent frames (stop, cancel, control) bypass normal chunk backpressure queues.
+const urgentNative: Buffer[] = []
+const normalNative: Buffer[] = []
+let normalQueuedBytes = 0
+let nativeDraining = false
+
+function flushNative() {
+  while (urgentNative.length) {
+    process.stdout.write(urgentNative.shift()!)
+  }
+  while (normalNative.length && !nativeDraining) {
+    const chunk = normalNative.shift()!
+    normalQueuedBytes -= chunk.length
+    if (!process.stdout.write(chunk)) {
+      nativeDraining = true
+      process.stdout.once('drain', () => {
+        nativeDraining = false
+        flushNative()
+      })
+      break
+    }
+  }
+}
+
+function writeNative(message: Wire, urgent = false) {
+  const packets: Buffer[] = []
   transmit(message, (frame, encoded) => {
     const data = encoded ?? Buffer.from(JSON.stringify(frame))
     if (data.length > 1024 * 1024) throw new Error('PAYLOAD_TOO_LARGE')
     const header = Buffer.alloc(4)
     header.writeUInt32LE(data.length)
-    process.stdout.write(Buffer.concat([header, data]))
+    packets.push(Buffer.concat([header, data]))
   })
+  const prioritize = urgent || message.op === 'stop' || message.op === 'cancel' || !!message.control
+  if (prioritize) {
+    urgentNative.push(...packets)
+  } else {
+    for (const packet of packets) {
+      normalQueuedBytes += packet.length
+      normalNative.push(packet)
+    }
+  }
+  flushNative()
 }
 
 export function host(origin: string) {
@@ -282,9 +318,15 @@ export function host(origin: string) {
         send({ sid, welcome: mac('host', accessScope, profile, m.nonce, sid) })
       } else {
         try {
-          if (process.stdout.writableLength > maxMessage && m.op === 'cdp') throw new Error('BRIDGE_BUSY')
+          const urgent = m.op === 'stop' || m.op === 'cancel'
+          if (
+            !urgent &&
+            (process.stdout.writableLength > maxMessage || normalQueuedBytes > maxMessage) &&
+            m.op === 'cdp'
+          )
+            throw new Error('BRIDGE_BUSY')
           if (typeof m.op !== 'string' || m.control || m.event || m.op === 'drop') return socket.destroy()
-          writeNative({ ...m, sid, bridge: 4, epoch })
+          writeNative({ ...m, sid, bridge: 4, epoch }, urgent)
         } catch (error) {
           const message = error instanceof Error ? error.message : 'BRIDGE_ERROR'
           if (m.op === 'cdp')
@@ -406,6 +448,7 @@ export function host(origin: string) {
 
 export type Bridge = {
   request<T>(op: string, args: Wire, signal?: AbortSignal): Promise<T>
+  stop<T = Wire>(args: Wire, signal?: AbortSignal): Promise<T>
   forward(page: string, body: object): void
   close(): void
 }
@@ -439,36 +482,41 @@ export async function connectBridge(
         if (m.welcome !== mac('host', accessScope, profile, nonce, m.sid)) return socket.destroy()
         ready = true
         clearTimeout(timer)
-        resolve({
-          async request<T>(op: string, args: Wire, signal?: AbortSignal) {
-            if (signal?.aborted) throw new Error('CANCELLED')
-            if (identity().install !== install) throw new Error('PAIRING_REVOKED')
-            if (socket.destroyed) throw new Error('PROFILE_OFFLINE')
-            return new Promise<T>((ok, fail) => {
-              const id = randomUUID()
-              const cancel = () => send({ op: 'cancel', args: { request: id } })
-              signal?.addEventListener('abort', cancel, { once: true })
-              const expiry = setTimeout(() => {
-                signal?.removeEventListener('abort', cancel)
-                pending.delete(id)
-                cancel()
-                fail(new Error('OUTCOME_UNKNOWN'))
-              }, 25000)
-              pending.set(id, (response) => {
-                signal?.removeEventListener('abort', cancel)
-                clearTimeout(expiry)
-                pending.delete(id)
-                if (response.error)
-                  fail(Object.assign(new Error(String(response.error)), { retained: response.retained }))
-                else ok(response.value as T)
-              })
-              send({ id, op, args, deadlineMs: 25000 })
+        const dispatchRequest = async <T>(op: string, args: Wire, signal?: AbortSignal) => {
+          if (signal?.aborted) throw new Error('CANCELLED')
+          if (identity().install !== install) throw new Error('PAIRING_REVOKED')
+          if (socket.destroyed) throw new Error('PROFILE_OFFLINE')
+          const urgent = op === 'stop'
+          return new Promise<T>((ok, fail) => {
+            const id = randomUUID()
+            const cancel = () => send({ op: 'cancel', args: { request: id } }, true)
+            signal?.addEventListener('abort', cancel, { once: true })
+            const expiry = setTimeout(() => {
+              signal?.removeEventListener('abort', cancel)
+              pending.delete(id)
+              cancel()
+              fail(new Error('OUTCOME_UNKNOWN'))
+            }, 25000)
+            pending.set(id, (response) => {
+              signal?.removeEventListener('abort', cancel)
+              clearTimeout(expiry)
+              pending.delete(id)
+              if (response.error)
+                fail(Object.assign(new Error(String(response.error)), { retained: response.retained }))
+              else ok(response.value as T)
             })
+            send({ id, op, args, deadlineMs: 25000 }, urgent)
+          })
+        }
+        resolve({
+          request: dispatchRequest,
+          stop<T = Wire>(args: Wire, signal?: AbortSignal) {
+            return dispatchRequest<T>('stop', args, signal)
           },
           forward(page, body) {
             // The authenticated host checks the installation before forwarding every
             // frame. Avoid reading and hashing the same key twice per CDP message.
-            send({ op: 'cdp', page, body })
+            send({ op: 'cdp', page, body }, false)
           },
           close() {
             socket.destroy()

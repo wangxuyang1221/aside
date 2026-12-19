@@ -1,80 +1,226 @@
+// Aside 0.6.0-alpha Coordinator (`Session`).
+// Routes all 46 live tools across Catalog, Ledger, ArtifactStore, DailyPool,
+// per-task isolated PageProcess workers, and Chrome native-messaging Bridges.
+
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { extname } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { Catalog } from './catalog.js'
-import { Ledger } from './ledger.js'
-import { DailyPool, PageProcess } from './pageProcess.js'
-import { authorize, type Policy, type Rules } from './policy.js'
-import { receiptProfile, ticket, type Bridge, type Event } from './native.js'
-import type { Command, Input, Output } from './tools.js'
-import type { PageCall, Control, Settings } from './page.js'
+import { Catalog, type CoverageEntry } from './catalog.js'
+import type { InputValidator } from './contract.js'
 import {
+  AsideError,
   clean,
   destination,
+  errorCode,
   fail,
   failure,
-  Failure,
   guard,
-  inlineLimit,
-  jsonBytes,
+  project,
   safeURL,
   token,
   type Reply,
-  type Report,
 } from './errors.js'
+import { Ledger, type OutcomeQuery } from './ledger.js'
+import { ticket, type Bridge, type Event } from './native.js'
+import type {
+  ActionReply,
+  Control,
+  ControlReply,
+  OpenedPageInfo,
+  PageCall,
+  PageSettings,
+  PageToolName,
+} from './page.js'
+import { DailyPool, PageProcess, type ContextSelector, type PageState } from './pageProcess.js'
+import {
+  authorize,
+  checkOutput,
+  originAllowed,
+  publish,
+  type Policy,
+  type Rules,
+} from './policy.js'
+import {
+  byName,
+  catalog as toolCatalog,
+  discover,
+  toolNames,
+  type ArtifactInfo,
+  type Command,
+  type EventInfo,
+  type Name,
+  type PresetConfig,
+  type PromptInfo,
+  type Report,
+  type ReportPage,
+} from './tools.js'
 
-type Receipt = Output<'receipt'>
-type Row = NonNullable<Output<'status'>['tabs']>[number]
-type Source = Input<'bind'>['source']
+type ValidatorFn = (value: unknown) => boolean
+const rawValidators: Record<string, ValidatorFn> = createRequire(import.meta.url)('./validators.cjs')
+const inputValidators = new Map<string, InputValidator>(
+  toolNames.map((name) => [name, rawValidators[`input_${name}`]]),
+)
+
+const PAGE_READ_TOOLS = new Set<PageToolName>([
+  'inspect',
+  'wait',
+  'logs',
+  'request',
+  'verify',
+  'storage',
+  'cookies',
+  'routes',
+])
+
+const PAGE_WRITE_TOOLS = new Set<PageToolName>([
+  'click',
+  'fill',
+  'press',
+  'go',
+  'screenshot',
+  'answer',
+  'pointer',
+  'drop',
+  'emulate',
+  'evaluate',
+  'run_local',
+  'pdf',
+  'set_storage',
+  'set_cookies',
+  'state',
+  'route',
+  'unroute',
+  'offline',
+  'trace',
+  'video',
+])
+
+const CONTEXT_MUTATING_TOOLS = new Set<PageToolName>(['set_cookies', 'offline'])
+const MAX_TASK_EVENTS = 512
+const MAX_LINK_TICKETS = 1024
+const LINK_TICKET_TTL_MS = 5 * 60 * 1000
+const PROOF_TTL_MS = 30_000
+
+type TaskPhase = 'ready' | 'paused' | 'review' | 'stopping' | 'finished' | 'sealed' | 'lost'
+
+type TaskPlan = {
+  window?: number
+  group?:
+    | { existing: string }
+    | { name?: string; color?: string }
+    | { none: true }
+}
+
 type Task = {
   id: string
   mode: 'daily' | 'incognito' | 'isolated'
   profile?: string
-  plan: Input<'begin'>
+  preset?: PresetConfig
+  plan?: TaskPlan
   bridge?: Bridge
   opening?: Promise<void>
+  isolatedWorker?: PageProcess
   ended?: number
-  sealed?: boolean
+  sealed: boolean
+  sealedItems?: string[]
   stopping?: string
-  finishing?: boolean
+  finishing: boolean
+  stopEpoch: number
+  revision: number
   members: Map<string, Member>
-  history: Map<string, Report['pages'][number]>
-  shared: Map<string, PageProcess>
-  last: number
+  history: Map<string, ReportPage>
+  events: EventInfo[]
+  eventSeq: number
+  eventWaiters: Set<() => void>
   inflight: Set<Promise<unknown>>
   summary?: Report
-  revision: number
-  layout: Promise<void>
+  last: number
 }
+
 type Member = {
   task: Task
   item: string
-  tab: string
-  tabId?: number
-  worker?: PageProcess
-  context?: string
-  source: string
-  queue: Promise<void>
-  waiting: number
-  generation?: string
-  view?: string
-  lost?: string
-  closing?: boolean
-  parent?: Member
-  proof?: { key: string; expires: number; doc: string; revision: number }
-  uncertain?: boolean
-}
-type Remote = {
-  member: string
-  ticket: string
+  mode: 'daily' | 'isolated'
+  access: 'control' | 'layout' | 'lost'
+  source: 'borrowed' | 'temporary' | 'result' | 'isolated'
   page?: string
-  tabId: number
-  windowId: number
-  groupId?: number
+  oldPages: Set<string>
+  tabHandle?: string
+  tabId?: number
+  window?: number
+  group?: number
   placement?: string
   reason?: string
-  source: string
+  context?: string
+  worker?: PageProcess
+  extensionGen?: string
+  queue: Promise<void>
+  waiting: number
+  stopEpoch: number
+  lost?: string
+  closing: boolean
+  uncertain: boolean
+  pausedForReview: boolean
+  reviewToken?: string
+  reviewInspected: boolean
+  pendingPrompt?: {
+    prompt: PromptInfo
+    receipt: string
+    limitedPage: string
+  }
+  proof?: {
+    key: string
+    expires: number
+    doc: string
+    revision: number
+    stopEpoch: number
+  }
+  title?: string
+  url?: string
+  document?: string
+  after?: string
+}
+
+type PopupRecord = {
+  token: string
+  task: Task
+  opener: Member
+  isolated: boolean
+  candidateKey?: string
+  context?: string
+  tabId?: number
+  window?: number
+  title?: string
+  url?: string
+  document?: string
+  originKey?: string
+  reason?: string
+}
+
+type LinkTicketEntry = {
+  url: string
+  task: string
+  expiresAt: number
+}
+
+type RemoteMember = {
+  member: string
+  ticket?: string
+  page?: string
+  tabId?: number
+  windowId?: number
+  window?: number
+  groupId?: number
+  group?: number
+  placement?: string
+  reason?: string
+  source?: string
   active?: boolean
   location?: { documentId: string }
   document?: string
+  documentId?: string
   title?: string
   url?: string
   closeProof?: string
@@ -83,1030 +229,3313 @@ type Remote = {
   disposition?: string
   retained?: boolean
   detached?: boolean
+  humanActive?: boolean
 }
+
 type RemoteStatus = {
-  members: Remote[]
-  released: Remote[]
-  sealed: boolean
-  popups: (Row & { candidate: string })[]
+  members: RemoteMember[]
+  released?: RemoteMember[]
+  sealed?: boolean
+  popups?: Array<{
+    opener: string
+    openerItem?: string
+    tabId: number
+    window?: number
+    title?: string
+    url?: string
+    document?: string
+    candidate: string
+    originKey?: string
+    originOp?: string
+    reason?: string
+    gaps?: string[]
+  }>
 }
+
 type RemoteReport = {
-  pages: Remote[]
-  unmanaged?: { tabId: number; windowId: number; groupId: number }[]
+  pages?: RemoteMember[]
+  unmanaged?: Array<{ tabId: number; windowId?: number; window?: number; groupId?: number; group?: number }>
   delivered?: boolean
 }
-function place(r: Remote) {
+
+function toReportPage(r: RemoteMember): ReportPage {
+  const win = r.windowId ?? r.window
+  const grp = r.groupId ?? r.group
   return {
     item: r.member,
-    tabId: r.tabId,
-    window: r.windowId,
-    group: r.groupId,
-    placement: r.placement,
-    reason: r.reason,
+    retained: Boolean(r.retained),
+    ...(r.tabId !== undefined ? { tabId: r.tabId } : {}),
+    ...(win !== undefined ? { window: win } : {}),
+    ...(grp !== undefined ? { group: grp } : {}),
+    ...(r.reason ? { reason: r.reason } : {}),
+    disposition: r.disposition ?? (r.retained ? 'retained' : 'closed'),
+    ...(r.detached !== undefined ? { detached: r.detached } : {}),
   }
 }
-function disposition(r: Remote): Report['pages'][number] {
+
+function toReport(result: RemoteReport): Report {
+  const pages = (result.pages ?? []).map(toReportPage)
+  const unmanaged = result.unmanaged?.map((u) => ({
+    tabId: u.tabId,
+    window: u.windowId ?? u.window ?? 0,
+    group: u.groupId ?? u.group ?? -1,
+  }))
   return {
-    item: r.member,
-    tabId: r.tabId,
-    window: r.windowId,
-    group: r.groupId,
-    reason: r.reason,
-    retained: !!r.retained,
-    disposition: r.disposition ?? 'unknown',
-    detached: r.detached,
+    pages,
+    ...(result.delivered !== undefined ? { delivered: result.delivered } : {}),
+    ...(unmanaged ? { unmanaged } : {}),
   }
 }
-function report(result: RemoteReport): Report {
+
+function attachBridgeReport(error: unknown, stage: string): AsideError {
+  const err = failure(error, stage)
+  const retained = (error as { retained?: RemoteMember & RemoteReport })?.retained
+  if (!retained) return err
+  const rep: Report = retained.pages ? toReport(retained) : { pages: [toReportPage(retained)] }
+  return new AsideError({ ...err.fault, report: rep })
+}
+
+function extensionFromMime(mime: string): string {
+  switch (mime) {
+    case 'image/png':
+      return 'png'
+    case 'image/jpeg':
+      return 'jpeg'
+    case 'image/webp':
+      return 'webp'
+    case 'application/pdf':
+      return 'pdf'
+    case 'application/zip':
+      return 'zip'
+    case 'video/webm':
+      return 'webm'
+    case 'video/mp4':
+      return 'mp4'
+    case 'application/json':
+      return 'json'
+    case 'text/yaml':
+      return 'yaml'
+    case 'text/plain':
+      return 'txt'
+    default:
+      return 'bin'
+  }
+}
+
+function parseEventSeq(watermark: string | undefined): number {
+  if (!watermark) return 0
+  const m = /(\d+)$/.exec(watermark)
+  return m ? Number(m[1]) : 0
+}
+
+function sanitizeGateway(
+  cat: { protocol: number; install: string; preferred: string | undefined; coverage: CoverageEntry[] },
+  tasks: string[],
+) {
   return {
-    pages: result.pages.map(disposition),
-    delivered: result.delivered,
-    unmanaged: result.unmanaged?.map((p) => ({ tabId: p.tabId, window: p.windowId, group: p.groupId })),
+    protocol: cat.protocol,
+    coverage: cat.coverage,
+    tasks,
+    ...(cat.preferred ? { preferred: cat.preferred } : {}),
+    ...(cat.install !== undefined ? { install: cat.install } : {}),
+    recovery: 'connection' as const,
   }
 }
-function fact(p: Report['pages'][number]) {
-  return { item: p.item, tabId: p.tabId, retained: p.retained, reason: p.reason ?? p.disposition }
-}
-function route(error: unknown, stage: string) {
-  const e = failure(error, stage)
-  const retained = (error as { retained?: Remote & RemoteReport })?.retained
-  if (!retained) return e
-  const r = retained.pages ? report(retained) : { pages: [disposition(retained)] }
-  return new Failure({ ...e.fault, pages: r.pages.map(fact) }, r)
-}
-const transient = () => ({ state: 'queued', effect: 'none', op: '' }) as Receipt
 
 export class Session {
-  private ledger = new Ledger()
-  private pool = new DailyPool()
-  private tasks = new Map<string, Task>()
-  private members = new Map<string, Member>()
-  private views = new Map<string, Member>()
-  private popups = new Map<string, Member>()
-  private catalog = new Catalog(
-    (e) => this.event(e),
-    (b, reason) => {
-      for (const t of this.tasks.values()) if (t.bridge === b) this.loseTask(t, reason)
-    },
-  )
+  private readonly ledger: Ledger
+  private readonly pool = new DailyPool()
+  private readonly catalog: Catalog
+  private readonly tasks = new Map<string, Task>()
+  private readonly members = new Map<string, Member>()
+  private readonly byPage = new Map<string, Member>()
+  private readonly retiredPages = new Map<string, Member>()
+  private readonly byTabHandle = new Map<string, Member>()
+  private readonly popups = new Map<string, PopupRecord>()
+  private readonly linkTickets = new Map<string, LinkTicketEntry>()
   private initializing = 0
-  private readers = 0
   private closed = false
+
   constructor(
-    private policy: Policy,
-    private roots: () => Promise<string[]>,
-  ) {}
-  private event(e: Event) {
+    private readonly policy: Policy,
+    private readonly roots: () => Promise<string[]>,
+  ) {
+    this.ledger = new Ledger({
+      cacheBytes: policy.settings.cacheBytes,
+      outputBytes: policy.settings.outputBytes,
+    })
+    this.catalog = new Catalog(
+      (e) => this.onBridgeEvent(e),
+      (b, reason) => {
+        for (const t of this.tasks.values()) {
+          if (t.bridge === b) this.loseTask(t, reason)
+        }
+      },
+      { outputBytes: policy.settings.outputBytes },
+    )
+  }
+
+  // --- Bridge & Worker Lifecycle ---
+
+  private onBridgeEvent(e: Event): void {
     if (e.event === 'ended' && e.task) {
       const t = this.tasks.get(e.task)
       if (t) this.loseTask(t, e.reason ?? 'USER_STOPPED')
       return
     }
-    const m = this.members.get(e.page)
+    const m = this.byTabHandle.get(e.page)
     if (!m || m.lost) return
-    if (e.event === 'lost')
-      void this.forget(m, e.reason === 'STALE' ? 'STALE_REF' : (e.reason ?? 'STALE_REF'))
-    else m.worker?.receive(e.body)
-  }
-  private loseTask(t: Task, reason: string) {
-    t.stopping = reason
-    t.ended = Date.now()
-    this.ledger.expire(t.id)
-    for (const m of t.members.values()) void this.forget(m, reason)
-  }
-  private async forget(m: Member, reason = 'STALE_REF') {
-    if (m.lost) return
-    m.lost = reason
-    this.ledger.expire(m.tab)
-    const t = m.task
-    t.members.delete(m.tab)
-    t.revision++
-    for (const child of t.members.values()) if (child.parent === m) void this.forget(child, reason)
-    if (!m.worker) return
-    if (m.tabId) return this.pool.release(m.worker)
-    t.history.set(m.item, {
-      item: m.item,
-      disposition: 'closed',
-      retained: false,
-      detached: true,
-      reason: reason === 'STALE_REF' ? undefined : reason,
-    })
-    if (![...t.members.values()].some((p) => p.worker === m.worker)) {
-      for (const [name, w] of t.shared) if (w === m.worker) t.shared.delete(name)
-      await m.worker.close()
-    } else await m.worker.release(m.tab).catch(() => this.dropContext(t, m.worker!))
-  }
-  private dropContext(t: Task, worker: PageProcess) {
-    for (const [name, w] of t.shared) if (w === worker) t.shared.delete(name)
-    for (const p of t.members.values()) if (p.worker === worker) void this.forget(p, 'OUTCOME_UNKNOWN')
-  }
-  private verify(m: Member) {
-    if (m.lost || m.task.stopping) fail(m.lost ?? m.task.stopping!, 'owner')
-    if (m.closing || m.task.ended || this.closed) fail('TASK_ENDED', 'owner')
-  }
-  private get(id: string) {
-    const t = this.tasks.get(id)
-    if (!t) fail('TASK_ENDED', 'route')
-    return t
-  }
-  private member(tab: string, t?: Task) {
-    const m = this.members.get(tab)
-    if (!m || (t && m.task !== t)) fail('STALE_REF', 'route')
-    this.verify(m)
-    return m
-  }
-  private create(a: Input<'begin'>): Task {
-    if ([...this.tasks.values()].filter((t) => !t.ended).length >= 16) fail('CAPACITY', 'task')
-    const mode = a.mode ?? 'daily'
-    let profile: string | undefined
-    if (mode === 'isolated') {
-      if (a.window !== undefined || a.profile || a.group) fail('INVALID_ARGUMENT')
+    if (e.event === 'lost') {
+      const reason = e.reason === 'STALE' ? 'DETACHED' : (e.reason ?? 'DETACHED')
+      this.recordTaskEvent(m.task, { kind: reason === 'TARGET_CLOSED' ? 'closed' : 'detached', tab: m.item })
+      void this.forgetMember(m, reason)
     } else {
-      const { profiles, preferred } = this.catalog.state()
-      let group: string | undefined
-      if (a.group?.kind === 'existing') {
-        try {
-          group = this.catalog.resolve(a.group.ref).profile
-        } catch {
-          fail('STALE_GROUP')
+      m.worker?.receive(e.body)
+    }
+  }
+
+  private recordTaskEvent(t: Task, ev: Omit<EventInfo, 'seq'>): void {
+    const seq = ++t.eventSeq
+    t.events.push({ ...ev, seq })
+    if (t.events.length > MAX_TASK_EVENTS) {
+      t.events.splice(0, t.events.length - MAX_TASK_EVENTS)
+    }
+    for (const wake of t.eventWaiters) wake()
+  }
+
+  private mintPage(m: Member): string {
+    if (m.page) {
+      this.byPage.delete(m.page)
+      this.retiredPages.set(m.page, m)
+      m.oldPages.add(m.page)
+    }
+    const next = token('page')
+    m.page = next
+    this.byPage.set(next, m)
+    return next
+  }
+
+  private retirePage(m: Member): void {
+    if (m.page) {
+      this.byPage.delete(m.page)
+      this.retiredPages.set(m.page, m)
+      m.oldPages.add(m.page)
+      m.page = undefined
+    }
+  }
+
+  private rotateSiblingContextPages(t: Task, contextId: string | undefined, excludeItem: string): void {
+    if (!contextId) return
+    for (const sibling of t.members.values()) {
+      if (sibling.item === excludeItem || sibling.lost || sibling.mode !== 'isolated') continue
+      if (sibling.context === contextId && sibling.page) {
+        this.mintPage(sibling)
+      }
+    }
+  }
+
+  private detachSiblingContextMembers(t: Task, oldContextId: string | undefined, excludeItem: string): void {
+    if (!oldContextId) return
+    for (const sibling of [...t.members.values()]) {
+      if (sibling.item === excludeItem || sibling.lost || sibling.mode !== 'isolated') continue
+      if (sibling.context === oldContextId) {
+        sibling.lost = 'DETACHED'
+        sibling.access = 'lost'
+        this.retirePage(sibling)
+        t.members.delete(sibling.item)
+        t.revision++
+        t.history.set(sibling.item, {
+          item: sibling.item,
+          retained: false,
+          disposition: 'closed',
+          detached: true,
+          reason: 'DETACHED',
+        })
+      }
+    }
+  }
+
+  private loseTask(t: Task, reason: string): void {
+    if (t.ended) return
+    t.stopping = reason
+    t.stopEpoch++
+    t.ended = Date.now()
+    this.ledger.expireTask(t.id)
+    for (const wake of t.eventWaiters) wake()
+    for (const m of [...t.members.values()]) {
+      void this.forgetMember(m, reason)
+    }
+    if (t.isolatedWorker) {
+      const worker = t.isolatedWorker
+      t.isolatedWorker = undefined
+      void worker.close()
+    }
+  }
+
+  private async forgetMember(m: Member, reason = 'DETACHED', keepDailyTab = true): Promise<void> {
+    if (m.lost && m.access === 'lost') return
+    m.lost = reason
+    m.access = 'lost'
+    this.retirePage(m)
+    if (m.tabHandle) this.byTabHandle.delete(m.tabHandle)
+    const t = m.task
+    t.members.delete(m.item)
+    t.revision++
+
+    if (m.mode === 'daily') {
+      if (m.worker) {
+        const w = m.worker
+        m.worker = undefined
+        if (keepDailyTab) await w.release(m.item, true).catch(() => {})
+        await this.pool.release(w)
+      }
+      if (!t.history.has(m.item)) {
+        t.history.set(m.item, {
+          item: m.item,
+          ...(m.tabId !== undefined ? { tabId: m.tabId } : {}),
+          ...(m.window !== undefined ? { window: m.window } : {}),
+          ...(m.group !== undefined ? { group: m.group } : {}),
+          retained: keepDailyTab,
+          disposition: keepDailyTab ? 'retained' : 'closed',
+          detached: true,
+          ...(reason !== 'STALE_REF' ? { reason } : {}),
+        })
+      }
+      return
+    }
+
+    // Isolated member
+    if (!t.history.has(m.item)) {
+      t.history.set(m.item, {
+        item: m.item,
+        retained: false,
+        disposition: 'closed',
+        detached: true,
+        ...(reason !== 'STALE_REF' ? { reason } : {}),
+      })
+    }
+    const worker = m.worker
+    m.worker = undefined
+    if (worker) {
+      const hasOtherIsolated = [...t.members.values()].some((p) => p.worker === worker && !p.lost)
+      if (!hasOtherIsolated && (t.ended || t.stopping || t.finishing)) {
+        if (t.isolatedWorker === worker) t.isolatedWorker = undefined
+        await worker.close().catch(() => {})
+      } else {
+        await worker.release(m.item, false).catch(() => {})
+      }
+    }
+  }
+
+  private ensureIsolatedWorker(t: Task): PageProcess {
+    if (t.isolatedWorker) return t.isolatedWorker
+    const worker = new PageProcess()
+    worker.onLost(() => {
+      if (t.isolatedWorker === worker) t.isolatedWorker = undefined
+      for (const m of [...t.members.values()]) {
+        if (m.worker === worker) {
+          this.recordTaskEvent(t, { kind: 'crash', tab: m.item })
+          void this.forgetMember(m, 'CRASHED')
         }
       }
-      if (group && a.profile && group !== a.profile) fail('WRONG_PROFILE')
-      if (a.group?.kind === 'new' && (a.group.name?.length ?? 0) > 100) fail('INVALID_ARGUMENT')
-      profile = a.profile ?? group ?? preferred ?? (profiles.length === 1 ? profiles[0] : undefined)
-      if (!profile && profiles.length > 1) fail('PROFILE_REQUIRED')
-      if (!profile || !profiles.includes(profile)) fail('PROFILE_OFFLINE')
+    })
+    worker.onEvent((tab, event) => {
+      this.recordTaskEvent(t, { ...event, ...(event.tab ? {} : { tab }) })
+    })
+    t.isolatedWorker = worker
+    return worker
+  }
+
+  private resolvePreset(name: string | undefined): PresetConfig | undefined {
+    if (!name) return undefined
+    const found = this.policy.settings.presets.find((p) => p.name === name)
+    if (!found) fail('NOT_FOUND', 'locate', 'none', 'fix', { reason: `unknown preset: ${name}` })
+    return found
+  }
+
+  private resolveProfile(requested?: string, groupRef?: string): string {
+    const { profiles, preferred } = this.catalog.state()
+    let groupProfile: string | undefined
+    if (groupRef) {
+      groupProfile = this.catalog.resolveGroup(groupRef).profile
     }
-    const id = ticket('task', profile)
+    if (groupProfile && requested && groupProfile !== requested) {
+      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'profile conflicts with existing group' })
+    }
+    const profile =
+      requested ?? groupProfile ?? preferred ?? (profiles.length === 1 ? profiles[0] : undefined)
+    if (!profile) {
+      fail('NO_PROFILE', 'authorize', 'none', 'status')
+    }
+    if (!profiles.includes(profile)) {
+      fail('OFFLINE', 'authorize', 'none', 'status')
+    }
+    return profile
+  }
+
+  private createTask(opts: {
+    mode: 'daily' | 'incognito' | 'isolated'
+    profile?: string
+    preset?: PresetConfig
+    plan?: TaskPlan
+  }): Task {
+    const activeTasks = [...this.tasks.values()].filter((t) => !t.ended).length
+    if (activeTasks >= 16) fail('OVER_BUDGET', 'reserve', 'none', 'stop')
+    const id = ticket('task', opts.profile)
     const t: Task = {
       id,
-      mode,
-      profile,
-      plan: a,
+      mode: opts.mode,
+      profile: opts.profile,
+      preset: opts.preset,
+      plan: opts.plan,
+      sealed: false,
+      finishing: false,
+      stopEpoch: 0,
       revision: 0,
       members: new Map(),
       history: new Map(),
-      shared: new Map(),
-      last: Date.now(),
+      events: [],
+      eventSeq: 0,
+      eventWaiters: new Set(),
       inflight: new Set(),
-      layout: Promise.resolve(),
+      last: Date.now(),
     }
     this.tasks.set(id, t)
     return t
   }
-  private async activate(t: Task) {
-    if (!t.profile) return
-    if (!t.opening)
+
+  private async activateDailyTask(t: Task): Promise<Bridge> {
+    if (!t.profile) fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop')
+    if (!t.opening) {
       t.opening = (async () => {
-        const { window, group } = t.plan
-        const bridge = (t.bridge = await this.catalog.connection(t.profile!))
-        if (t.stopping || t.ended) fail(t.stopping ?? 'TASK_ENDED')
+        const bridge = await this.catalog.connection(t.profile!)
+        t.bridge = bridge
+        if (t.stopping || t.ended) fail('STOPPED', 'reserve', 'none', 'stop')
+        const group = t.plan?.group
+        let groupRef: string | undefined
+        let name: string | undefined
+        let color: string | undefined
+        if (group && 'existing' in group) {
+          groupRef = this.catalog.resolveGroup(group.existing).key
+        } else if (group && !('none' in group)) {
+          name = group.name ?? 'Aside'
+          color = group.color
+        }
         await bridge.request('begin', {
           task: t.id,
-          window,
+          window: t.plan?.window,
           sessionKind: t.mode === 'incognito' ? 'incognito' : 'normal',
-          groupRef: group?.kind === 'existing' ? this.catalog.resolve(group.ref).key : undefined,
-          name: group?.kind === 'new' ? (group.name ?? 'Aside') : undefined,
-          color: group?.kind === 'new' ? group.color : undefined,
+          groupRef,
+          name,
+          color,
         })
       })()
-    return t.opening
+    }
+    await t.opening
+    if (!t.bridge) fail('OFFLINE', 'authorize', 'none', 'status')
+    return t.bridge
   }
-  private remember(m: Member, view: string) {
-    if (m.view) this.views.delete(m.view)
-    this.views.set(view, m)
-    m.view = view
-  }
-  private register(t: Task, tab: string, item: string, source: string, tabId?: number, worker?: PageProcess) {
-    const m: Member = { tab, task: t, item, source, tabId, worker, queue: Promise.resolve(), waiting: 0 }
-    t.members.set(tab, m)
-    t.revision++
-    this.members.set(tab, m)
+
+  private registerMember(opts: {
+    task: Task
+    item: string
+    mode: 'daily' | 'isolated'
+    access: 'control' | 'layout'
+    source: Member['source']
+    tabHandle?: string
+    tabId?: number
+    window?: number
+    group?: number
+    placement?: string
+    reason?: string
+    context?: string
+    worker?: PageProcess
+    extensionGen?: string
+    title?: string
+    url?: string
+    document?: string
+  }): Member {
+    const m: Member = {
+      task: opts.task,
+      item: opts.item,
+      mode: opts.mode,
+      access: opts.access,
+      source: opts.source,
+      oldPages: new Set(),
+      tabHandle: opts.tabHandle,
+      tabId: opts.tabId,
+      window: opts.window,
+      group: opts.group,
+      placement: opts.placement,
+      reason: opts.reason,
+      context: opts.context,
+      worker: opts.worker,
+      extensionGen: opts.extensionGen,
+      queue: Promise.resolve(),
+      waiting: 0,
+      stopEpoch: opts.task.stopEpoch,
+      closing: false,
+      uncertain: false,
+      pausedForReview: false,
+      reviewInspected: false,
+      title: opts.title,
+      url: opts.url,
+      document: opts.document,
+    }
+    if (opts.access === 'control') {
+      this.mintPage(m)
+    }
+    opts.task.members.set(m.item, m)
+    opts.task.revision++
+    this.members.set(m.item, m)
+    if (m.tabHandle) this.byTabHandle.set(m.tabHandle, m)
     return m
   }
-  private grant(t: Task, alias: string, kind: 'field' | 'url', local: boolean) {
-    const g = authorize(this.policy, alias, local ? 'isolated' : t.profile!, kind)
-    if (g.kind === 'url' && new URL(destination(g.value)).origin !== g.origin) fail('DENIED')
-    g.uses--
-    return g.value
-  }
-  private async acquire(
-    t: Task,
-    src: Source,
-    op: string | undefined,
-    scope: string,
-    signal: AbortSignal,
-    parent?: Member,
-  ): Promise<Output<'bind'>> {
-    if (t.mode === 'incognito') fail('PRIVATE_READ_ONLY')
-    if (t.sealed) fail('SEALED')
-    if (
-      t.members.size >= 64 ||
-      this.initializing >= 4 ||
-      [...this.members.values()].filter((m) => m.worker && !m.lost).length + this.initializing >= 8
-    )
-      fail('CAPACITY')
-    this.initializing++
-    let m: Member | undefined, remote: Remote | undefined, prior: Member | undefined
-    const check = () => {
-      guard(signal)
-      if (parent) this.verify(parent)
-      if (t.stopping || t.ended || t.finishing || this.closed) fail(t.stopping ?? 'TASK_ENDED', 'commit')
+
+  private cacheLinksFromInspect(taskId: string, data: Record<string, unknown>): void {
+    const now = Date.now()
+    const add = (ticketId: unknown, href: unknown) => {
+      if (typeof ticketId !== 'string' || typeof href !== 'string' || !/^https?:\/\//i.test(href)) return
+      if (this.linkTickets.size >= MAX_LINK_TICKETS) {
+        const oldest = this.linkTickets.keys().next().value
+        if (oldest) this.linkTickets.delete(oldest)
+      }
+      this.linkTickets.set(ticketId, { url: href, task: taskId, expiresAt: now + LINK_TICKET_TTL_MS })
     }
-    const common = { task: t.id, scope, op }
-    try {
-      await this.activate(t)
-      check()
-      let tab =
-        src.kind === 'current'
-          ? await this.catalog.active(t.profile ?? fail('ISOLATED_ONLY'))
-          : src.kind === 'tab'
-            ? src.tab
-            : undefined
-      if (tab) prior = this.members.get(tab)
-      if (prior) {
-        this.member(prior.tab, t)
-        if (prior.worker) {
-          const state = await prior.worker.status()
-          const row = state.find((p) => p.tab === prior!.tab)!
-          if (!prior.view || !row || row.closed) fail('STALE_REF')
-          return {
-            op: op ?? '',
+    if (Array.isArray(data.links)) {
+      for (const l of data.links as Array<Record<string, unknown>>) {
+        add(l.link, l.href)
+      }
+    }
+    if (Array.isArray(data.nodes)) {
+      for (const n of data.nodes as Array<Record<string, unknown>>) {
+        add(n.link, n.href)
+      }
+    }
+  }
+
+  private resolveOpenUrl(
+    rawUrl: unknown,
+    profileOrIsolated: string,
+  ): { url: string; confidential: boolean } {
+    if (rawUrl === undefined) return { url: 'about:blank', confidential: false }
+    if (typeof rawUrl === 'string') {
+      const normalized = destination(rawUrl)
+      if (!originAllowed(this.policy.settings, normalized)) {
+        fail('DENIED', 'authorize', 'none', 'allow', { reason: 'origin is denied by policy' })
+      }
+      return { url: normalized, confidential: false }
+    }
+    if (rawUrl && typeof rawUrl === 'object') {
+      if ('grant' in rawUrl && typeof (rawUrl as { grant?: unknown }).grant === 'string') {
+        const alias = (rawUrl as { grant: string }).grant
+        const g = authorize(this.policy, alias, profileOrIsolated, 'url')
+        const normalized = destination(g.value)
+        if (g.kind !== 'url' || new URL(normalized).origin !== g.origin || !originAllowed(this.policy.settings, normalized)) {
+          fail('DENIED', 'authorize', 'none', 'allow')
+        }
+        g.uses--
+        return { url: normalized, confidential: true }
+      }
+      if ('link' in rawUrl && typeof (rawUrl as { link?: unknown }).link === 'string') {
+        const ticketId = (rawUrl as { link: string }).link
+        const entry = this.linkTickets.get(ticketId)
+        if (!entry || entry.expiresAt <= Date.now()) {
+          if (entry) this.linkTickets.delete(ticketId)
+          fail('STALE_REF', 'locate', 'none', 'inspect', { reason: 'unknown or expired link ticket' })
+        }
+        const normalized = destination(entry.url)
+        if (!originAllowed(this.policy.settings, normalized)) {
+          fail('DENIED', 'authorize', 'none', 'allow')
+        }
+        return { url: normalized, confidential: false }
+      }
+    }
+    fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+  }
+
+  private fieldRulesFor(m: Member): Rules[] {
+    const scopeProfile = m.mode === 'daily' ? m.task.profile : 'isolated'
+    return this.policy.grants.flatMap((g) => {
+      if (g.kind !== 'field' || g.profile !== scopeProfile) return []
+      const { value: _v, ...rule } = g
+      return [rule]
+    })
+  }
+
+  private storeArtifact(
+    reply: ActionReply,
+    meta: { task?: string; item?: string; kind: string },
+  ): ArtifactInfo | undefined {
+    if (!reply.artifactData) return undefined
+    const info = this.ledger.artifacts.put({
+      data: reply.artifactData.data,
+      mime: reply.artifactData.mime,
+      task: meta.task,
+      item: meta.item,
+      kind: meta.kind,
+      ariaYaml: reply.artifactData.ariaYaml,
+      filenameHint: reply.artifactData.extension,
+    })
+    return info
+  }
+
+  private activeDiscovery(): {
+    available: string[]
+    unavailable: Array<{ name: string; reason: string }>
+    packages: string[]
+  } {
+    const active = discover(this.policy.settings, { dedicatedHost: this.policy.dedicatedHost })
+    const availableSet = new Set<string>(active.map((t) => t.name))
+    const packages = [...new Set(toolCatalog.filter((e) => availableSet.has(e.tool.name)).map((e) => e.pack))]
+    const unavailable: Array<{ name: string; reason: string }> = []
+    for (const entry of toolCatalog) {
+      if (availableSet.has(entry.tool.name)) continue
+      let reason = `pack "${entry.pack}" not enabled`
+      if (entry.pack === 'research') reason = 'not available in 0.6.0-alpha'
+      else if (entry.pack === 'trusted') reason = 'requires dedicated trusted host and runLocal policy'
+      unavailable.push({ name: entry.tool.name, reason })
+    }
+    return { available: active.map((t) => t.name), unavailable, packages }
+  }
+
+  // --- Top-Level Dispatcher ---
+
+  async call(command: Command, signal: AbortSignal): Promise<Reply> {
+    if (this.closed) fail('STOPPED', 'reserve', 'none', 'stop')
+    guard(signal)
+
+    const { name, args } = command
+
+    if (name === 'debug' || name === 'record') {
+      fail('UNSUPPORTED', 'authorize', 'none', 'stop')
+    }
+
+    // Read-only non-page tools
+    switch (name) {
+      case 'tabs':
+        return { data: await this.catalog.tabs(args as Parameters<Catalog['tabs']>[0], undefined, signal) }
+      case 'read':
+        return { data: await this.catalog.read(args as Parameters<Catalog['read']>[0], signal) }
+      case 'config':
+        return { data: this.handleConfig(args) }
+      case 'outcome':
+        return { data: this.ledger.outcome(args as OutcomeQuery, inputValidators) }
+      case 'status':
+        return { data: await this.handleStatus(args, signal) }
+      case 'stop':
+        return { data: await this.handleStop(args, signal) }
+    }
+
+    // Root lifecycle tools
+    switch (name) {
+      case 'begin':
+        return this.handleBegin(args, signal)
+      case 'open':
+        return this.handleOpen(args, signal)
+      case 'attach':
+        return this.handleAttach(args, signal)
+      case 'review':
+        return this.handleReview(args)
+      case 'group':
+        return this.handleGroup(args, signal)
+      case 'deliver':
+        return this.handleDeliver(args, signal)
+      case 'release':
+        return this.handleRelease(args, signal)
+      case 'close':
+        return this.handleClose(args, signal)
+      case 'finish':
+        return this.handleFinish(args, signal)
+      case 'show':
+        return this.handleShow(args, signal)
+      case 'export_file':
+        return this.handleExportFile(args)
+      case 'download':
+        return this.handleDownload(args, signal)
+    }
+
+    // Page read tools (do NOT consume page ticket!)
+    if (PAGE_READ_TOOLS.has(name as PageToolName)) {
+      return this.handlePageRead(name as PageToolName, args, signal)
+    }
+
+    // Page write tools (reserve key + unique predecessor page, advance page generation)
+    if (PAGE_WRITE_TOOLS.has(name as PageToolName)) {
+      return this.handlePageWrite(name as PageToolName, args, signal)
+    }
+
+    fail('UNSUPPORTED', 'authorize', 'none', 'stop')
+  }
+
+  // --- Read Tools: `config`, `status` ---
+
+  private handleConfig(args: Record<string, unknown>): Record<string, unknown> {
+    const taskId = typeof args.task === 'string' ? args.task : undefined
+    let t: Task | undefined
+    if (taskId) {
+      t = this.tasks.get(taskId)
+      if (!t) fail('NOT_FOUND', 'locate', 'none', 'status')
+    }
+    const disc = this.activeDiscovery()
+    const preset = t?.preset
+    const effectiveMode: 'daily' | 'isolated' =
+      t ? (t.mode === 'isolated' ? 'isolated' : 'daily') : this.policy.settings.mode
+
+    const settings: Record<string, unknown> = {
+      version: '0.6.0-alpha',
+      engine: 'chromium',
+      mode: effectiveMode,
+      actionMs: this.policy.settings.actionMs,
+      navigationMs: this.policy.settings.navigationMs,
+      waitMs: this.policy.settings.waitMs,
+      outputBytes: this.policy.settings.outputBytes,
+      idleMs: this.policy.settings.idleMs,
+      packages: disc.packages,
+      grants: this.policy.grants.map((g) => g.alias),
+      ...(t?.profile ? { profile: t.profile } : {}),
+      ...(preset ? { preset: preset.name } : {}),
+      ...(preset?.viewport ? { viewport: preset.viewport } : {}),
+      ...(preset?.dpr !== undefined ? { dpr: preset.dpr } : {}),
+      ...(preset?.serviceWorkers ? { serviceWorkers: preset.serviceWorkers } : {}),
+    }
+
+    return {
+      ok: true,
+      settings,
+      available: disc.available,
+      unavailable: disc.unavailable,
+    }
+  }
+
+  private async collectTaskSnapshot(
+    t: Task,
+    opts: { proofFor?: string; signal: AbortSignal },
+  ): Promise<{
+    members: Array<Record<string, unknown>>
+    released: ReportPage[]
+    gaps: string[]
+  }> {
+    const gaps = new Set<string>()
+    const memberRows: Array<Record<string, unknown>> = []
+    const seenItems = new Set<string>()
+    const releasedMap = new Map<string, ReportPage>()
+
+    for (const [k, v] of t.history) releasedMap.set(k, v)
+
+    // 1. Daily bridge status (if active)
+    let remote: RemoteStatus | undefined
+    if (t.bridge && !t.ended) {
+      try {
+        remote = await t.bridge.request<RemoteStatus>(
+          'status',
+          {
             task: t.id,
-            tab: prior.tab,
-            item: prior.item,
-            tabId: prior.tabId,
-            view: prior.view,
-            title: row.title ?? '',
-            url: row.url,
-            document: row.document,
-          }
+            ...(opts.proofFor ? { proofFor: opts.proofFor } : {}),
+          },
+          opts.signal,
+        )
+      } catch {
+        // Task bridge may have disconnected; fall back to local state
+      }
+    }
+
+    if (remote?.released) {
+      for (const rel of remote.released) {
+        releasedMap.set(rel.member, toReportPage(rel))
+      }
+    }
+
+    // 2. Worker statuses for isolated + daily controlled members
+    const workers = new Set<PageProcess>()
+    if (t.isolatedWorker) workers.add(t.isolatedWorker)
+    for (const m of t.members.values()) {
+      if (m.worker) workers.add(m.worker)
+    }
+    const workerStates = (
+      await Promise.all([...workers].map((w) => w.status().catch(() => [] as PageState[])))
+    ).flat()
+    const stateByTab = new Map<string, PageState>()
+    const isolatedPopups: PageState[] = []
+    for (const st of workerStates) {
+      if (st.popup) isolatedPopups.push(st)
+      else stateByTab.set(st.tab, st)
+    }
+
+    // 3. Map live daily members from remote
+    const remoteByItem = new Map<string, RemoteMember>()
+    for (const r of remote?.members ?? []) {
+      remoteByItem.set(r.member, r)
+    }
+
+    for (const m of t.members.values()) {
+      seenItems.add(m.item)
+      const r = remoteByItem.get(m.item)
+      const st = stateByTab.get(m.item)
+
+      if (r) {
+        if (r.title !== undefined) m.title = clean(r.title)
+        if (r.url !== undefined) m.url = safeURL(r.url)
+        if (r.document || r.documentId) m.document = r.document ?? r.documentId
+        if (r.windowId !== undefined) m.window = r.windowId
+        if (r.groupId !== undefined) m.group = r.groupId
+        if (r.humanActive && !m.pausedForReview) {
+          m.pausedForReview = true
+          m.reviewToken ??= token('rev')
+          m.reviewInspected = false
         }
       }
-      const popup = tab ? this.popups.get(tab) : undefined
-      if (popup) {
-        this.verify(popup)
-        if (popup.task !== t) fail('WRONG_PROFILE')
-        parent = popup
+      if (st) {
+        if (st.title !== undefined) m.title = st.title
+        if (st.url !== undefined) m.url = st.url
+        if (st.document) m.document = st.document
+        if (st.after) m.after = st.after
       }
-      const context = src.kind === 'new' ? src.context : undefined
-      const isolated = t.mode === 'isolated' || !!context || (!!popup && !popup.tabId)
-      if (
-        isolated &&
-        src.kind === 'new' &&
-        (src.keep || src.window !== undefined || (context?.kind === 'fresh' && t.mode !== 'isolated'))
-      )
-        fail('ISOLATED_ONLY')
-      let url = 'about:blank'
-      if (src.kind === 'new' && src.url !== undefined)
-        url =
-          typeof src.url === 'string'
-            ? destination(src.url)
-            : destination(this.grant(t, src.url.alias, 'url', isolated))
-      check()
-      if (isolated) {
-        if (src.kind !== 'new' && !popup) fail('ISOLATED_ONLY')
-        const same = context?.kind === 'same' ? this.member(context.tab, t) : popup
-        if (same?.tabId || (same && !same.worker)) fail('ISOLATED_ONLY')
-        const shared = context?.kind === 'shared' ? context.name : same?.context
-        const worker = same?.worker ?? (shared ? t.shared.get(shared) : undefined) ?? new PageProcess()
-        worker.onLost(() => this.dropContext(t, worker))
-        if (shared) t.shared.set(shared, worker)
-        m = this.register(t, token('tab'), token('item'), 'isolated', undefined, worker)
-        m.context = shared
-      } else {
-        const c = tab && !prior ? this.catalog.resolve(tab) : undefined
-        if (c?.profile && c.profile !== t.profile) fail('WRONG_PROFILE')
-        if (c?.task && c.task !== t.id) fail('WRONG_PROFILE')
-        remote = await t.bridge!.request<Remote>(
-          src.kind === 'new' ? 'open' : 'claim',
-          {
-            ...common,
-            pageToken: ticket('tab', t.profile),
-            url,
-            candidate: c?.key,
-            member: prior?.item,
-            fromPage: parent?.tab,
-            generation: parent?.generation,
-            current: src.kind === 'current',
-            window: src.kind === 'new' ? src.window : undefined,
-            disposition: src.kind === 'new' ? src.keep : undefined,
-          },
-          signal,
-        )
-        if (!remote.page) fail('ROOT_MISMATCH', 'reserve')
-        const worker = (await this.pool.take()).bind(t.bridge!, remote.page, () => {
-          if (m && !m.lost) void this.stopLost(m)
-        })
-        m = this.register(t, remote.page, remote.member, remote.source, remote.tabId, worker)
+
+      // Fresh close proof for isolated member when requested or clean
+      let proof: string | undefined = r?.closeProof
+      if (m.mode === 'isolated') {
+        const eligible =
+          !m.lost &&
+          !m.closing &&
+          !m.uncertain &&
+          !m.pendingPrompt &&
+          !st?.prompt &&
+          !st?.closed &&
+          !m.waiting &&
+          !t.sealed &&
+          !t.stopping &&
+          Boolean(st?.document || m.document)
+        if (eligible && (opts.proofFor === m.item || opts.proofFor === undefined)) {
+          const doc = st?.document ?? m.document ?? ''
+          const now = Date.now()
+          if (
+            !m.proof ||
+            m.proof.doc !== doc ||
+            m.proof.revision !== t.revision ||
+            m.proof.stopEpoch !== m.stopEpoch ||
+            m.proof.expires <= now
+          ) {
+            m.proof = {
+              key: token('proof'),
+              doc,
+              revision: t.revision,
+              stopEpoch: m.stopEpoch,
+              expires: now + PROOF_TTL_MS,
+            }
+          }
+          proof = m.proof.key
+        } else if (!eligible) {
+          m.proof = undefined
+        }
       }
-      m.parent = parent
-      check()
-      const initial = await m.worker!.init({
-        tab: m.tab,
-        url: isolated ? url : 'about:blank',
-        tabId: m.tabId,
-        document: remote?.location?.documentId,
-        popup: isolated && popup ? tab : undefined,
-        confidential: src.kind === 'new' && typeof src.url === 'object',
-      })
-      check()
-      if (remote) {
-        const ready = await t.bridge!.request<{ generation: string }>('ready', { ...common, page: m.tab })
-        m.generation = ready.generation
-        if (prior) await this.forget(prior)
-      }
-      check()
-      this.verify(m)
-      m.parent = undefined
-      this.remember(m, initial.view)
-      return {
-        ...(remote ? place(remote) : {}),
-        op: op ?? '',
-        task: t.id,
-        tab: m.tab,
+
+      const activePrompt = m.pendingPrompt?.prompt ?? st?.prompt
+      const row: Record<string, unknown> = {
         item: m.item,
-        context: m.context,
-        ...initial,
+        access: m.lost ? 'lost' : m.access,
+        source: m.source,
+        mode: m.mode,
+        ...(m.access === 'control' && !m.lost && m.page ? { page: m.page } : {}),
+        ...(m.tabHandle ? { tab: m.tabHandle } : {}),
+        ...(m.tabId !== undefined ? { tabId: m.tabId } : {}),
+        ...(m.window !== undefined ? { window: m.window } : {}),
+        ...(m.group !== undefined ? { group: m.group } : {}),
+        ...(r?.active !== undefined ? { active: r.active } : {}),
+        ...(m.placement ? { placement: m.placement } : {}),
+        ...(m.reason ? { reason: m.reason } : {}),
+        ...(m.context ? { context: m.context } : {}),
+        ...(activePrompt ? { pending: activePrompt } : {}),
+        ...(proof ? { proof } : {}),
+        ...(m.pausedForReview && m.reviewToken ? { review: m.reviewToken } : {}),
+        ...(m.title !== undefined ? { title: m.title } : {}),
+        ...(m.url !== undefined ? { url: m.url } : {}),
+        ...(m.document ? { document: m.document } : {}),
       }
-    } catch (error) {
-      if (!m) throw route(error, 'reserve')
-      const err = failure(error, 'pageReady')
-      const reason =
-        t.stopping ?? parent?.lost ?? (m.lost && m.lost !== 'STALE' ? m.lost : undefined) ?? err.message
-      const stage = reason === 'ATTACH_FAILED' || reason === 'DEBUGGER_BUSY' ? 'attach' : err.fault.stage
-      const result = remote
-        ? await t
-            .bridge!.request<Remote>('abort', {
-              ...common,
+      memberRows.push(row)
+    }
+
+    // 4. Daily popups
+    for (const p of remote?.popups ?? []) {
+      const opener = this.byTabHandle.get(p.opener) ?? (p.openerItem ? t.members.get(p.openerItem) : undefined)
+      if (!opener || !t.profile) continue
+      const popupToken = this.catalog.registerTab({
+        profile: t.profile,
+        key: p.candidate,
+        tabId: p.tabId,
+        windowId: p.window ?? 0,
+        url: safeURL(p.url ?? ''),
+        documentId: p.document,
+        task: t.id,
+      })
+      if (seenItems.has(popupToken)) continue
+      seenItems.add(popupToken)
+      const unconfirmed = p.reason === 'ORIGIN_UNCONFIRMED' || !p.originKey
+      if (unconfirmed) gaps.add('ORIGIN_UNCONFIRMED')
+      this.popups.set(popupToken, {
+        token: popupToken,
+        task: t,
+        opener,
+        isolated: false,
+        candidateKey: p.candidate,
+        tabId: p.tabId,
+        window: p.window,
+        title: clean(p.title ?? ''),
+        url: safeURL(p.url ?? ''),
+        document: p.document,
+        originKey: unconfirmed ? undefined : p.originKey,
+        reason: unconfirmed ? 'ORIGIN_UNCONFIRMED' : undefined,
+      })
+      memberRows.push({
+        item: popupToken,
+        access: 'popup',
+        source: 'borrowed',
+        mode: 'daily',
+        tab: popupToken,
+        tabId: p.tabId,
+        ...(p.window !== undefined ? { window: p.window } : {}),
+        opener: opener.item,
+        ...(unconfirmed ? { reason: 'ORIGIN_UNCONFIRMED' } : { originKey: p.originKey }),
+        title: clean(p.title ?? ''),
+        url: safeURL(p.url ?? ''),
+        ...(p.document ? { document: p.document } : {}),
+      })
+    }
+
+    // 5. Isolated popups
+    for (const p of isolatedPopups) {
+      const popupToken = p.tab
+      if (seenItems.has(popupToken)) continue
+      seenItems.add(popupToken)
+      const opener = p.opener ? t.members.get(p.opener) : undefined
+      const unconfirmed = p.reason === 'ORIGIN_UNCONFIRMED' || !p.originKey
+      if (unconfirmed) gaps.add('ORIGIN_UNCONFIRMED')
+      if (opener) {
+        this.popups.set(popupToken, {
+          token: popupToken,
+          task: t,
+          opener,
+          isolated: true,
+          context: p.context,
+          title: p.title,
+          url: p.url,
+          document: p.document,
+          originKey: unconfirmed ? undefined : p.originKey,
+          reason: unconfirmed ? 'ORIGIN_UNCONFIRMED' : undefined,
+        })
+      }
+      memberRows.push({
+        item: popupToken,
+        access: 'popup',
+        source: 'isolated',
+        mode: 'isolated',
+        tab: popupToken,
+        ...(opener ? { opener: opener.item } : {}),
+        ...(p.context ? { context: p.context } : {}),
+        ...(unconfirmed ? { reason: 'ORIGIN_UNCONFIRMED' } : { originKey: p.originKey }),
+        ...(p.title !== undefined ? { title: p.title } : {}),
+        ...(p.url !== undefined ? { url: p.url } : {}),
+        ...(p.document ? { document: p.document } : {}),
+      })
+    }
+
+    return {
+      members: memberRows,
+      released: [...releasedMap.values()],
+      gaps: [...gaps],
+    }
+  }
+
+  private async handleStatus(args: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
+    const cat = await this.catalog.status(signal)
+    const activeTasks = [...this.tasks.values()].filter((t) => !t.ended).map((t) => t.id)
+    const gateway = sanitizeGateway(cat, activeTasks)
+
+    // Variant 2: history by root key
+    if (typeof args.key === 'string') {
+      const page = this.ledger.history(
+        { key: args.key, cursor: typeof args.cursor === 'string' ? args.cursor : undefined },
+        { outputBytes: this.policy.settings.outputBytes },
+      )
+      return {
+        ok: true,
+        kind: 'history',
+        ...gateway,
+        history: page.history,
+        ...(page.more ? { more: page.more } : {}),
+      }
+    }
+
+    // Variant 1: summary
+    if (typeof args.task !== 'string') {
+      return {
+        ok: true,
+        kind: 'summary',
+        ...gateway,
+      }
+    }
+
+    // Variants 3-7: task details
+    const t = this.tasks.get(args.task)
+    if (!t) fail('NOT_FOUND', 'locate', 'none', 'status')
+
+    const after = typeof args.after === 'string' ? args.after : undefined
+    const fromKey = typeof args.from === 'string' ? args.from : undefined
+    const openerFilter = typeof args.opener === 'string' ? args.opener : undefined
+    const proofFor = typeof args.proofFor === 'string' ? args.proofFor : undefined
+    const waitMs = typeof args.waitMs === 'number' ? args.waitMs : 0
+
+    if (proofFor && !t.members.has(proofFor)) {
+      fail('NOT_FOUND', 'locate', 'none', 'status')
+    }
+
+    // Optional wait for task events after watermark
+    if (after && waitMs > 0) {
+      const afterSeq = parseEventSeq(after)
+      const deadline = Date.now() + waitMs
+      while (t.eventSeq <= afterSeq && Date.now() < deadline && !t.ended && !t.stopping) {
+        guard(signal)
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        await new Promise<void>((resolve) => {
+          let settled = false
+          const finish = () => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            t.eventWaiters.delete(finish)
+            signal.removeEventListener('abort', finish)
+            resolve()
+          }
+          const timer = setTimeout(finish, Math.min(remaining, 250))
+          t.eventWaiters.add(finish)
+          signal.addEventListener('abort', finish, { once: true })
+        })
+      }
+    }
+
+    // Optional wait for popup matching `from`
+    let snap = await this.collectTaskSnapshot(t, { proofFor, signal })
+    if (fromKey && waitMs > 0) {
+      const matchesPopup = (rows: Array<Record<string, unknown>>) =>
+        rows.some(
+          (r) =>
+            r.access === 'popup' &&
+            (!openerFilter || r.opener === openerFilter) &&
+            (r.originKey === fromKey || r.reason === 'ORIGIN_UNCONFIRMED'),
+        )
+      const deadline = Date.now() + waitMs
+      while (!matchesPopup(snap.members) && Date.now() < deadline && !t.ended && !t.stopping) {
+        guard(signal)
+        await delay(Math.min(75, Math.max(1, deadline - Date.now())), undefined, { signal })
+        snap = await this.collectTaskSnapshot(t, { proofFor, signal })
+      }
+    }
+
+    let phase: TaskPhase = 'ready'
+    if (t.stopping) phase = t.ended ? 'finished' : 'stopping'
+    else if (t.ended) phase = 'finished'
+    else if (t.sealed) phase = 'sealed'
+    else if ([...t.members.values()].some((m) => m.pausedForReview)) phase = 'review'
+
+    const afterSeq = parseEventSeq(after)
+    const filteredEvents = after
+      ? t.events.filter((ev) => ev.seq > afterSeq).slice(-128)
+      : t.events.slice(-128)
+    const latestAfter = `tev_${t.eventSeq}`
+    const history = this.ledger.taskHistory(t.id, 64)
+
+    return {
+      ok: true,
+      kind: 'task',
+      ...gateway,
+      task: t.id,
+      members: snap.members,
+      phase,
+      ...(t.sealed ? { sealed: true } : {}),
+      ...(snap.released.length ? { released: { pages: snap.released } } : {}),
+      ...(filteredEvents.length ? { events: filteredEvents } : {}),
+      after: latestAfter,
+      ...(history.length ? { history } : {}),
+      ...(snap.gaps.length ? { gaps: snap.gaps } : {}),
+    }
+  }
+
+  // --- Independent High-Priority Fence: `stop` ---
+
+  private async handleStop(args: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
+    const taskId = args.task as string
+    const itemId = typeof args.item === 'string' ? args.item : undefined
+    const t = this.tasks.get(taskId)
+    if (!t) fail('NOT_FOUND', 'locate', 'none', 'status')
+
+    const receipt = token('rcpt')
+
+    // Stop single member
+    if (itemId) {
+      const m = t.members.get(itemId)
+      if (!m) fail('NOT_FOUND', 'locate', 'none', 'status')
+
+      m.stopEpoch++
+      m.lost = 'USER_STOPPED'
+      this.retirePage(m)
+      this.recordTaskEvent(t, { kind: 'detached', tab: m.item })
+
+      const pages: ReportPage[] = []
+      if (m.mode === 'isolated') {
+        const w = m.worker
+        if (w) {
+          await w.fenceStop(m.item)
+          await w.release(m.item, false).catch(() => {})
+        }
+        const pageRep: ReportPage = {
+          item: m.item,
+          retained: false,
+          disposition: 'stopped',
+          detached: true,
+          reason: 'USER_STOPPED',
+        }
+        t.history.set(m.item, pageRep)
+        m.worker = undefined
+        m.access = 'lost'
+        t.members.delete(m.item)
+        t.revision++
+        pages.push(pageRep)
+      } else {
+        // Daily member: urgent stop fence on bridge, NEVER closes daily tab!
+        let remotePage: ReportPage | undefined
+        if (t.bridge) {
+          const res = await t.bridge.stop<RemoteMember>({ task: t.id, member: m.item }, signal).catch(() => undefined)
+          if (res) remotePage = toReportPage({ ...res, retained: true })
+        }
+        await this.forgetMember(m, 'USER_STOPPED', true)
+        pages.push(
+          remotePage ?? {
+            item: m.item,
+            ...(m.tabId !== undefined ? { tabId: m.tabId } : {}),
+            ...(m.window !== undefined ? { window: m.window } : {}),
+            ...(m.group !== undefined ? { group: m.group } : {}),
+            retained: true,
+            disposition: 'retained',
+            detached: true,
+            reason: 'USER_STOPPED',
+          },
+        )
+      }
+
+      return {
+        ok: true,
+        receipt,
+        effect: 'done',
+        report: { pages },
+      }
+    }
+
+    // Stop whole task immediately (preserves sibling tasks, NEVER closes daily tabs!)
+    t.stopEpoch++
+    t.stopping = 'USER_STOPPED'
+    for (const wake of t.eventWaiters) wake()
+
+    const liveMembers = [...t.members.values()]
+    for (const m of liveMembers) {
+      m.stopEpoch++
+      m.lost = 'USER_STOPPED'
+      this.retirePage(m)
+    }
+
+    const fenceOps: Array<Promise<unknown>> = []
+    let dailyReport: Report | undefined
+
+    if (t.isolatedWorker) {
+      const worker = t.isolatedWorker
+      fenceOps.push(
+        worker
+          .fenceStop()
+          .then(() => worker.close())
+          .catch(() => {}),
+      )
+      t.isolatedWorker = undefined
+    }
+
+    if (t.bridge) {
+      fenceOps.push(
+        t.bridge
+          .stop<RemoteReport>({ task: t.id }, signal)
+          .then((res) => {
+            dailyReport = toReport(res)
+          })
+          .catch(() => {}),
+      )
+    }
+
+    await Promise.all(fenceOps)
+
+    const pagesMap = new Map<string, ReportPage>()
+    for (const p of dailyReport?.pages ?? []) pagesMap.set(p.item, { ...p, retained: true })
+
+    for (const m of liveMembers) {
+      if (m.mode === 'daily') {
+        if (m.worker) {
+          const w = m.worker
+          m.worker = undefined
+          await this.pool.release(w).catch(() => {})
+        }
+        if (m.tabHandle) this.byTabHandle.delete(m.tabHandle)
+        if (!pagesMap.has(m.item)) {
+          pagesMap.set(m.item, {
+            item: m.item,
+            ...(m.tabId !== undefined ? { tabId: m.tabId } : {}),
+            ...(m.window !== undefined ? { window: m.window } : {}),
+            ...(m.group !== undefined ? { group: m.group } : {}),
+            retained: true,
+            disposition: 'retained',
+            detached: true,
+            reason: 'USER_STOPPED',
+          })
+        }
+      } else {
+        m.worker = undefined
+        if (!pagesMap.has(m.item)) {
+          pagesMap.set(m.item, {
+            item: m.item,
+            retained: false,
+            disposition: 'stopped',
+            detached: true,
+            reason: 'USER_STOPPED',
+          })
+        }
+      }
+      m.access = 'lost'
+      t.members.delete(m.item)
+      t.history.set(m.item, pagesMap.get(m.item)!)
+    }
+
+    for (const [k, v] of t.history) {
+      if (!pagesMap.has(k)) pagesMap.set(k, v)
+    }
+
+    t.ended = Date.now()
+    const finalReport: Report = {
+      pages: [...pagesMap.values()],
+      ...(dailyReport?.unmanaged ? { unmanaged: dailyReport.unmanaged } : {}),
+    }
+    t.summary = finalReport
+    this.ledger.expireTask(t.id)
+
+    return {
+      ok: true,
+      receipt,
+      effect: 'done',
+      report: finalReport,
+    }
+  }
+
+  // --- Root Tools: `begin`, `open`, `attach`, `review`, `group`, `deliver`, `release`, `close`, `finish`, `show`, `export_file`, `download` ---
+
+  private async runRootOp(
+    tool: Name,
+    args: Record<string, unknown>,
+    opts: { scope: string; task?: string; item?: string; profile?: string },
+    exec: (receipt: string) => Promise<Reply>,
+  ): Promise<Reply> {
+    const key = args.key as string
+    const res = this.ledger.reserve({
+      scope: opts.scope,
+      key,
+      tool,
+      args,
+      task: opts.task,
+      item: opts.item,
+      profile: opts.profile,
+    })
+
+    if (res.status === 'replay') return res.reply
+    if (res.status === 'in_flight') {
+      fail('BUSY', 'reserve', 'none', 'wait', {
+        key,
+        receipt: res.record.receipt,
+        ...(opts.task ? { task: opts.task } : {}),
+        ...(opts.item ? { item: opts.item } : {}),
+      })
+    }
+    if (res.status === 'pending') {
+      fail('PROMPT', 'dispatch', 'unknown', 'answer', {
+        key,
+        receipt: res.record.receipt,
+        ...(res.record.entry.task ? { task: res.record.entry.task } : {}),
+        ...(res.record.entry.item ? { item: res.record.entry.item } : {}),
+        page: res.record.entry.page,
+        pending: res.record.entry.pending,
+        needs: 'answer',
+      })
+    }
+
+    const receipt = res.record.receipt
+    try {
+      const reply = await exec(receipt)
+      this.ledger.settle(receipt, reply)
+      return reply
+    } catch (e) {
+      const currentEntry = this.ledger.getByReceipt(receipt)
+      const wasDispatched = currentEntry?.state === 'sent' || currentEntry?.state === 'pending'
+      const fault = project(e, tool, {
+        key,
+        receipt,
+        task: opts.task ?? currentEntry?.task,
+        item: opts.item ?? currentEntry?.item,
+        ...(wasDispatched ? { effect: e instanceof AsideError && e.fault.effect !== 'none' ? e.fault.effect : 'unknown' } : {}),
+      })
+      if (!wasDispatched && fault.effect === 'none') {
+        this.ledger.releasePredecessorOnNotSent(receipt, { data: fault }, { code: fault.code, stage: fault.stage, next: fault.next })
+      } else {
+        this.ledger.settle(receipt, { data: fault })
+      }
+      throw new AsideError(fault)
+    }
+  }
+
+  private async handleBegin(args: Record<string, unknown>, _signal: AbortSignal): Promise<Reply> {
+    return this.runRootOp('begin', args, { scope: 'root' }, async (receipt) => {
+      const key = args.key as string
+      const hasDailyArgs =
+        args.profile !== undefined || args.window !== undefined || args.group !== undefined
+      const mode =
+        (args.mode as 'daily' | 'incognito' | 'isolated' | undefined) ??
+        (hasDailyArgs ? 'daily' : this.policy.settings.mode)
+
+      let profile: string | undefined
+      let preset: PresetConfig | undefined
+      let plan: TaskPlan | undefined
+
+      if (mode === 'isolated') {
+        preset = this.resolvePreset(typeof args.preset === 'string' ? args.preset : undefined)
+      } else {
+        const group = args.group as TaskPlan['group']
+        const existingRef = group && 'existing' in group ? group.existing : undefined
+        profile = this.resolveProfile(
+          typeof args.profile === 'string' ? args.profile : undefined,
+          existingRef,
+        )
+        plan = {
+          window: typeof args.window === 'number' ? args.window : undefined,
+          group,
+        }
+      }
+
+      const t = this.createTask({ mode, profile, preset, plan })
+      this.ledger.bindTask(receipt, t.id, undefined, profile)
+      this.ledger.markSent(receipt, { task: t.id, profile })
+
+      if (mode !== 'isolated') {
+        try {
+          await this.activateDailyTask(t)
+        } catch (e) {
+          this.loseTask(t, errorCode(e))
+          throw attachBridgeReport(e, 'begin')
+        }
+      }
+
+      return {
+        data: {
+          ok: true,
+          key,
+          receipt,
+          effect: 'done',
+          task: t.id,
+          mode: t.mode,
+          ...(t.profile ? { profile: t.profile } : {}),
+        },
+      }
+    })
+  }
+
+  private async openMemberInTask(opts: {
+    t: Task
+    mode: 'daily' | 'isolated'
+    url: string
+    confidential: boolean
+    preset?: PresetConfig
+    context?: ContextSelector
+    keep?: 'temporary' | 'result'
+    window?: number
+    opKey: string
+    scope: string
+    signal: AbortSignal
+  }): Promise<Member> {
+    const { t, mode, url, confidential, preset, context, keep, window, opKey, scope, signal } = opts
+    if (t.mode === 'incognito') fail('PRIVATE_READ_ONLY', 'authorize', 'none', 'stop')
+    if (t.sealed) fail('PROTECTED', 'authorize', 'none', 'handoff')
+    if (t.stopping || t.ended || t.finishing || this.closed) fail('STOPPED', 'reserve', 'none', 'stop')
+
+    const activeWorkers = [...this.members.values()].filter((m) => m.worker && !m.lost).length
+    if (t.members.size >= 64 || this.initializing >= 4 || activeWorkers + this.initializing >= 16) {
+      fail('OVER_BUDGET', 'reserve', 'none', 'stop')
+    }
+
+    this.initializing++
+    let m: Member | undefined
+    let remote: RemoteMember | undefined
+    try {
+      guard(signal)
+
+      if (mode === 'isolated') {
+        const worker = this.ensureIsolatedWorker(t)
+        const item = token('item')
+        const effectiveContext: ContextSelector | undefined =
+          context ?? (this.policy.settings.isolation === 'fresh' ? { fresh: true } : undefined)
+        const roots = preset?.storageFile ? await this.roots() : undefined
+        const init = await worker.init({
+          tab: item,
+          url,
+          mode: 'isolated',
+          confidential,
+          context: effectiveContext,
+          preset,
+          roots,
+          policy: { replace: this.policy.replace, settings: this.policy.settings },
+        })
+        if (t.stopping || t.ended || t.finishing) {
+          await worker.release(item, false).catch(() => {})
+          fail('STOPPED', 'reserve', 'none', 'stop')
+        }
+        m = this.registerMember({
+          task: t,
+          item,
+          mode: 'isolated',
+          access: 'control',
+          source: 'isolated',
+          context: init.context,
+          worker,
+          title: init.title,
+          url: init.url,
+          document: init.document,
+        })
+        return m
+      }
+
+      // Daily mode open
+      const bridge = await this.activateDailyTask(t)
+      guard(signal)
+      const pageToken = ticket('tab', t.profile)
+      remote = await bridge.request<RemoteMember>(
+        'open',
+        {
+          task: t.id,
+          scope,
+          op: opKey,
+          pageToken,
+          url,
+          window,
+          disposition: keep,
+        },
+        signal,
+      )
+      if (!remote.page || remote.tabId === undefined) fail('TOOL_FAILED', 'reserve', 'unknown', 'outcome')
+
+      const worker = (await this.pool.take()).bind(bridge, remote.page, () => {
+        if (m && !m.lost) {
+          void bridge.stop({ task: t.id, member: m.item }).catch(() => {})
+          void this.forgetMember(m, 'OUTCOME_UNKNOWN', true)
+        }
+      })
+
+      m = this.registerMember({
+        task: t,
+        item: remote.member,
+        mode: 'daily',
+        access: 'control',
+        source: (remote.source as Member['source']) ?? (keep === 'result' ? 'result' : 'temporary'),
+        tabHandle: remote.page,
+        tabId: remote.tabId,
+        window: remote.windowId ?? remote.window,
+        group: remote.groupId ?? remote.group,
+        placement: remote.placement,
+        reason: remote.reason,
+        worker,
+      })
+
+      const init = await worker.init({
+        tab: m.item,
+        url: 'about:blank',
+        mode: 'daily',
+        tabId: m.tabId,
+        document: remote.location?.documentId ?? remote.document,
+        confidential,
+        policy: { replace: this.policy.replace, settings: this.policy.settings },
+        profile: t.profile,
+      })
+      guard(signal)
+
+      const ready = await bridge.request<{ generation: string }>('ready', {
+        task: t.id,
+        scope,
+        op: opKey,
+        page: m.tabHandle,
+      })
+      m.extensionGen = ready.generation
+      m.title = init.title
+      m.url = init.url
+      m.document = init.document
+      return m
+    } catch (e) {
+      if (m) {
+        if (remote && t.bridge) {
+          await t.bridge
+            .request('abort', {
+              task: t.id,
+              scope,
+              op: opKey,
               member: m.item,
-              preserveMember: !!prior,
-              cause: reason,
-              stage,
+              cause: errorCode(e),
+              stage: 'pageReady',
             })
-            .catch(() => undefined)
-        : undefined
-      await this.forget(m, reason)
-      const p = result
-        ? disposition(result)
-        : { item: m.item, tabId: m.tabId, retained: !!m.tabId, disposition: m.tabId ? 'unknown' : 'closed' }
-      throw new Failure({ code: reason, stage, effect: err.fault.effect, pages: [fact(p)] }, { pages: [p] })
+            .catch(() => {})
+        }
+        await this.forgetMember(m, errorCode(e), mode === 'daily')
+      }
+      throw attachBridgeReport(e, 'pageReady')
     } finally {
       this.initializing--
     }
   }
-  private async stopLost(m: Member) {
-    await m.task.bridge?.request('stop', { task: m.task.id, member: m.item }).catch(() => {})
-    await this.forget(m, 'OUTCOME_UNKNOWN')
-  }
-  private async list(
-    t: Task,
-    from?: Member,
-  ): Promise<Pick<Output<'status'>, 'tabs' | 'sealed' | 'released'>> {
-    // An action only needs its popup hints. Don't wait for unrelated executors.
-    const remote =
-      t.bridge && (!from || from.tabId)
-        ? await t.bridge.request<RemoteStatus>('status', { task: t.id })
-        : undefined
-    const rows: Row[] = []
-    const members = !from ? [...t.members.values()] : from.tabId ? [] : [from]
-    const engines = new Set(members.map((m) => m.worker).filter((w): w is PageProcess => !!w))
-    const states = (await Promise.all([...engines].map((w) => w.status()))).flat()
-    for (const r of from ? [] : (remote?.members ?? [])) {
-      const tab = r.page ?? r.ticket
-      const state = states.find((s) => s.tab === tab)
-      if (state?.prompt) this.views.set(state.prompt.view, this.member(tab, t))
-      rows.push({
-        ...place(r),
-        tab,
-        source: r.source,
-        access: r.page ? 'control' : 'layout',
-        title: clean(r.title ?? ''),
-        url: safeURL(r.url ?? ''),
-        document: r.document,
-        active: r.active,
-        closeProof: r.closeProof,
-        prompt: state?.prompt,
-      })
-    }
-    for (const { candidate, ...row } of remote?.popups ?? []) {
-      const source = t.members.get(row.opener!)
-      if (!source) continue
-      const tab = this.catalog.register(t.profile!, candidate, { opener: source.tab, task: t.id })
-      this.popups.set(tab, source)
-      rows.push({
-        ...row,
-        tab,
-        source: 'borrowed',
-        access: 'popup',
-        title: clean(row.title ?? ''),
-        url: safeURL(row.url ?? ''),
-      })
-    }
-    for (const state of states) {
-      const { tab, prompt, closed, opener, ...rest } = state
-      if (closed || (from && !opener)) continue
-      if (opener) {
-        const source = t.members.get(opener)
-        if (source) {
-          this.popups.set(tab, source)
-          rows.push({ ...rest, tab, opener, source: 'isolated', access: 'popup', context: source.context })
+
+  private async handleOpen(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    const existingTaskId = typeof args.task === 'string' ? args.task : undefined
+    const scope = existingTaskId ? `task:${existingTaskId}` : 'root'
+
+    return this.runRootOp('open', args, { scope, task: existingTaskId }, async (receipt) => {
+      const key = args.key as string
+      let t: Task
+      let createdNewTask = false
+
+      if (existingTaskId) {
+        const found = this.tasks.get(existingTaskId)
+        if (!found) fail('NOT_FOUND', 'locate', 'none', 'status')
+        if (found.ended || found.stopping || found.finishing) fail('STOPPED', 'reserve', 'none', 'stop')
+        if (found.mode === 'incognito') fail('PRIVATE_READ_ONLY', 'authorize', 'none', 'stop')
+        if (found.sealed) fail('PROTECTED', 'authorize', 'none', 'handoff')
+        t = found
+      } else {
+        const hasDailyArgs =
+          args.profile !== undefined ||
+          args.window !== undefined ||
+          args.group !== undefined ||
+          args.keep !== undefined
+        const requestedMode = args.mode as 'daily' | 'isolated' | undefined
+        const mode: 'daily' | 'isolated' =
+          requestedMode ?? (hasDailyArgs ? 'daily' : this.policy.settings.mode)
+
+        let profile: string | undefined
+        let preset: PresetConfig | undefined
+        let plan: TaskPlan | undefined
+
+        if (mode === 'isolated') {
+          if (args.keep !== undefined || args.window !== undefined || args.profile || args.group) {
+            fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+          }
+          preset = this.resolvePreset(typeof args.preset === 'string' ? args.preset : undefined)
+        } else {
+          const group = args.group as TaskPlan['group']
+          const existingRef = group && 'existing' in group ? group.existing : undefined
+          profile = this.resolveProfile(
+            typeof args.profile === 'string' ? args.profile : undefined,
+            existingRef,
+          )
+          plan = {
+            window: typeof args.window === 'number' ? args.window : undefined,
+            group,
+          }
         }
-        continue
+        t = this.createTask({ mode, profile, preset, plan })
+        createdNewTask = true
       }
-      const m = t.members.get(tab)
-      if (!m || m.tabId) continue
-      if (prompt) this.views.set(prompt.view, m)
-      if (prompt || m.uncertain || m.closing || m.waiting || t.sealed) m.proof = undefined
-      else if (
-        !m.proof ||
-        m.proof.doc !== state.document ||
-        m.proof.revision !== t.revision ||
-        m.proof.expires <= Date.now()
+
+      const targetMode: 'daily' | 'isolated' =
+        args.mode === 'isolated'
+          ? 'isolated'
+          : args.mode === 'daily'
+            ? 'daily'
+            : t.mode === 'isolated'
+              ? 'isolated'
+              : 'daily'
+
+      if (targetMode === 'daily' && t.mode === 'isolated') {
+        fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop')
+      }
+      if (targetMode === 'isolated' && (args.keep !== undefined || args.window !== undefined)) {
+        fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+      }
+
+      const preset =
+        typeof args.preset === 'string' ? this.resolvePreset(args.preset) : t.preset
+      const { url, confidential } = this.resolveOpenUrl(
+        args.url,
+        targetMode === 'isolated' ? 'isolated' : t.profile!,
       )
-        m.proof = {
-          key: token('proof'),
-          doc: state.document,
-          expires: Date.now() + 30000,
-          revision: t.revision,
+      const context = args.context as ContextSelector | undefined
+      const keep = args.keep as 'temporary' | 'result' | undefined
+      const window = typeof args.window === 'number' ? args.window : undefined
+
+      this.ledger.bindTask(receipt, t.id, undefined, t.profile)
+      this.ledger.markSent(receipt, { task: t.id, profile: t.profile })
+
+      try {
+        const m = await this.openMemberInTask({
+          t,
+          mode: targetMode,
+          url,
+          confidential,
+          preset,
+          context,
+          keep,
+          window,
+          opKey: key,
+          scope: `task:${t.id}`,
+          signal,
+        })
+
+        this.ledger.bindTask(receipt, t.id, m.item, t.profile)
+
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            page: m.page!,
+            task: t.id,
+            item: m.item,
+            mode: m.mode,
+            ...(m.context ? { context: m.context } : {}),
+            ...(m.tabId !== undefined ? { tabId: m.tabId } : {}),
+            ...(m.group !== undefined ? { group: m.group } : {}),
+            ...(m.window !== undefined ? { window: m.window } : {}),
+            ...(m.placement ? { placement: m.placement } : {}),
+            ...(m.reason ? { reason: m.reason } : {}),
+            ...(m.title !== undefined ? { title: m.title } : {}),
+            ...(m.url !== undefined ? { url: m.url } : {}),
+            ...(m.document ? { document: m.document } : {}),
+            recovery: 'connection',
+          },
         }
-      rows.push({
-        ...rest,
-        tab,
-        item: m.item,
-        prompt,
-        source: m.source,
-        context: m.context,
-        access: 'control',
-        closeProof: m.proof?.key,
-      })
-    }
-    return {
-      tabs: rows,
-      released: [...(remote?.released ?? []).map(disposition), ...t.history.values()],
-      sealed: !!t.sealed,
-    }
-  }
-  private async status(a: Input<'status'>, signal: AbortSignal) {
-    const status = {
-      ...(await this.catalog.status()),
-      tasks: [...this.tasks.values()].filter((t) => !t.ended).map((t) => t.id),
-    }
-    if (!a.task) return status
-    const t = this.get(a.task)
-    if (t.ended) fail(t.stopping ?? 'TASK_ENDED')
-    const p = a.popup
-    if (p) this.member(p.from, t)
-    const until = Date.now() + (p?.ms ?? 0)
-    for (;;) {
-      guard(signal)
-      const list = await this.list(t)
-      if (!p || list.tabs?.some((r) => r.opener === p.from && r.originOp === p.op) || Date.now() >= until)
-        return { ...status, ...list }
-      await delay(75, undefined, { signal })
-    }
-  }
-  private async group(t: Task, a: Input<'group'>, signal: AbortSignal): Promise<Output<'group'>> {
-    if (!t.profile) fail('ISOLATED_ONLY')
-    if (t.sealed) fail('SEALED')
-    if (t.stopping || t.finishing || t.ended) fail(t.stopping ?? 'TASK_ENDED')
-    const action = a.action
-    if ('name' in action && (action.name?.length ?? 0) > 100) fail('INVALID_ARGUMENT')
-    await this.activate(t)
-    const tab = 'tab' in action ? action.tab : undefined
-    const m = tab ? this.members.get(tab) : undefined
-    if (m) {
-      this.member(m.tab, t)
-      if (!m.tabId) fail('ISOLATED_ONLY')
-    }
-    const c = tab && !m ? this.catalog.resolve(tab) : undefined
-    if (c && c.profile !== t.profile) fail('WRONG_PROFILE')
-    const keep = action.kind === 'keep' || action.kind === 'seal'
-    const expected = action.kind === 'seal' ? action.expected.map((id) => this.member(id, t).item) : undefined
-    const r = await t
-      .bridge!.request<
-        Remote & {
-          members?: Remote[]
-          unmanaged?: Remote[]
-          groups?: number[]
-          name?: string
-          color?: string
+      } catch (e) {
+        if (createdNewTask && t.members.size === 0) {
+          this.loseTask(t, errorCode(e))
         }
-      >(
-        keep ? 'keep' : 'group',
+        throw e
+      }
+    })
+  }
+
+  private async handleAttach(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    const existingTaskId = typeof args.task === 'string' ? args.task : undefined
+    const scope = existingTaskId ? `task:${existingTaskId}` : 'root'
+
+    return this.runRootOp('attach', args, { scope, task: existingTaskId }, async (receipt) => {
+      const key = args.key as string
+      const tabToken = args.tab as string
+      const requireCurrent = args.requireCurrent === true
+
+      // 1. Check popup candidate adoption
+      const popup = this.popups.get(tabToken)
+      if (popup) {
+        if (!existingTaskId || popup.task.id !== existingTaskId) {
+          fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', {
+            reason: 'attaching a popup requires its owning task ID',
+          })
+        }
+        const t = popup.task
+        if (t.ended || t.stopping || t.finishing) fail('STOPPED', 'reserve', 'none', 'stop')
+        if (t.sealed) fail('PROTECTED', 'authorize', 'none', 'handoff')
+
+        this.ledger.bindTask(receipt, t.id, undefined, t.profile)
+        this.ledger.markSent(receipt, { task: t.id, profile: t.profile })
+        this.popups.delete(tabToken)
+
+        if (popup.isolated) {
+          const worker = this.ensureIsolatedWorker(t)
+          const item = token('item')
+          const init = await worker.init({
+            tab: item,
+            url: 'about:blank',
+            mode: 'isolated',
+            popup: tabToken,
+            confidential: false,
+            policy: { replace: this.policy.replace, settings: this.policy.settings },
+          })
+          const m = this.registerMember({
+            task: t,
+            item,
+            mode: 'isolated',
+            access: 'control',
+            source: 'isolated',
+            context: init.context,
+            worker,
+            title: init.title,
+            url: init.url,
+            document: init.document,
+          })
+          this.ledger.bindTask(receipt, t.id, m.item)
+          return {
+            data: {
+              ok: true,
+              key,
+              receipt,
+              effect: 'done',
+              page: m.page!,
+              task: t.id,
+              item: m.item,
+              mode: 'isolated',
+              ...(m.context ? { context: m.context } : {}),
+              title: m.title,
+              url: m.url,
+              document: m.document,
+              recovery: 'connection',
+            },
+          }
+        }
+
+        // Daily popup adoption
+        const bridge = await this.activateDailyTask(t)
+        const m = await this.claimDailyTab({
+          t,
+          bridge,
+          candidateKey: popup.candidateKey,
+          fromPage: popup.opener.tabHandle,
+          generation: popup.opener.extensionGen,
+          requireCurrent,
+          opKey: key,
+          scope: `task:${t.id}`,
+          signal,
+        })
+        this.ledger.bindTask(receipt, t.id, m.item, t.profile)
+        return this.startReply(key, receipt, m)
+      }
+
+      // 2. Check existing layout member in task
+      const layoutMember = this.byTabHandle.get(tabToken) ?? this.members.get(tabToken)
+      if (layoutMember && layoutMember.mode === 'daily') {
+        const t = layoutMember.task
+        if (existingTaskId && t.id !== existingTaskId) fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+        if (t.ended || t.stopping || t.finishing) fail('STOPPED', 'reserve', 'none', 'stop')
+        if (t.mode === 'incognito') fail('PRIVATE_READ_ONLY', 'authorize', 'none', 'stop')
+        if (t.sealed) fail('PROTECTED', 'authorize', 'none', 'handoff')
+
+        if (layoutMember.access === 'control' && layoutMember.worker && layoutMember.page && !layoutMember.lost) {
+          this.ledger.bindTask(receipt, t.id, layoutMember.item, t.profile)
+          this.ledger.markSent(receipt, { task: t.id, item: layoutMember.item, profile: t.profile })
+          return this.startReply(key, receipt, layoutMember)
+        }
+
+        this.ledger.bindTask(receipt, t.id, layoutMember.item, t.profile)
+        this.ledger.markSent(receipt, { task: t.id, item: layoutMember.item, profile: t.profile })
+        const bridge = await this.activateDailyTask(t)
+        const upgraded = await this.claimDailyTab({
+          t,
+          bridge,
+          prior: layoutMember,
+          requireCurrent,
+          opKey: key,
+          scope: `task:${t.id}`,
+          signal,
+        })
+        return this.startReply(key, receipt, upgraded)
+      }
+
+      // 3. Existing Chrome tab candidate from `tabs`
+      const cand = this.catalog.resolveTab(tabToken)
+      if (cand.incognito) fail('PRIVATE_READ_ONLY', 'authorize', 'none', 'stop')
+
+      let t: Task
+      let createdNewTask = false
+      if (existingTaskId) {
+        const found = this.tasks.get(existingTaskId)
+        if (!found) fail('NOT_FOUND', 'locate', 'none', 'status')
+        if (found.ended || found.stopping || found.finishing) fail('STOPPED', 'reserve', 'none', 'stop')
+        if (found.mode !== 'daily') fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop')
+        if (found.profile !== cand.profile) fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+        if (found.sealed) fail('PROTECTED', 'authorize', 'none', 'handoff')
+        t = found
+      } else {
+        t = this.createTask({ mode: 'daily', profile: cand.profile })
+        createdNewTask = true
+      }
+
+      this.ledger.bindTask(receipt, t.id, undefined, t.profile)
+      this.ledger.markSent(receipt, { task: t.id, profile: t.profile })
+
+      try {
+        const bridge = await this.activateDailyTask(t)
+        const m = await this.claimDailyTab({
+          t,
+          bridge,
+          candidateKey: cand.key,
+          requireCurrent,
+          opKey: key,
+          scope: `task:${t.id}`,
+          signal,
+        })
+        this.ledger.bindTask(receipt, t.id, m.item, t.profile)
+        return this.startReply(key, receipt, m)
+      } catch (e) {
+        if (createdNewTask && t.members.size === 0) {
+          this.loseTask(t, errorCode(e))
+        }
+        throw e
+      }
+    })
+  }
+
+  private async claimDailyTab(opts: {
+    t: Task
+    bridge: Bridge
+    candidateKey?: string
+    prior?: Member
+    fromPage?: string
+    generation?: string
+    requireCurrent: boolean
+    opKey: string
+    scope: string
+    signal: AbortSignal
+  }): Promise<Member> {
+    const { t, bridge, candidateKey, prior, fromPage, generation, requireCurrent, opKey, scope, signal } = opts
+    let remote: RemoteMember | undefined
+    let m: Member | undefined
+    try {
+      remote = await bridge.request<RemoteMember>(
+        'claim',
         {
-          ...action,
-          layoutToken: ticket('tab', t.profile),
-          op: a.op,
           task: t.id,
-          action: action.kind,
-          candidate: c?.key,
-          member: m?.item,
-          scope: action.kind === 'seal' ? 'group' : undefined,
-          expected,
+          scope,
+          op: opKey,
+          pageToken: ticket('tab', t.profile),
+          candidate: candidateKey,
+          member: prior?.item,
+          fromPage,
+          generation,
+          requireCurrent,
+          current: requireCurrent,
         },
         signal,
       )
-      .catch((e) => {
-        throw route(e, 'layout')
+      if (!remote.page || remote.tabId === undefined) fail('TOOL_FAILED', 'reserve', 'unknown', 'outcome')
+
+      const worker = (await this.pool.take()).bind(bridge, remote.page, () => {
+        if (m && !m.lost) {
+          void bridge.stop({ task: t.id, member: m.item }).catch(() => {})
+          void this.forgetMember(m, 'OUTCOME_UNKNOWN', true)
+        }
       })
-    if (action.kind === 'seal') t.sealed = true
-    if (action.kind === 'remove' && m && !m.worker) await this.forget(m)
-    if (action.kind === 'add' && !m) this.register(t, r.ticket, r.member, r.source, r.tabId)
-    return {
-      op: a.op,
-      ...place(r),
-      tab: r.page ?? r.ticket,
-      removedGroup: r.removedGroupId,
-      removedWindow: r.removedWindowId,
-      members: r.members?.map((x) => x.page ?? x.ticket),
-      groups: r.groups,
-      name: r.name,
-      color: r.color,
-      unmanaged: r.unmanaged?.map((x) => x.tabId),
-      disposition: r.disposition,
+
+      m = this.registerMember({
+        task: t,
+        item: remote.member,
+        mode: 'daily',
+        access: 'control',
+        source: (remote.source as Member['source']) ?? 'borrowed',
+        tabHandle: remote.page,
+        tabId: remote.tabId,
+        window: remote.windowId ?? remote.window,
+        group: remote.groupId ?? remote.group,
+        placement: remote.placement,
+        reason: remote.reason,
+        worker,
+      })
+
+      const init = await worker.init({
+        tab: m.item,
+        url: 'about:blank',
+        mode: 'daily',
+        tabId: m.tabId,
+        document: remote.location?.documentId ?? remote.document,
+        confidential: false,
+        policy: { replace: this.policy.replace, settings: this.policy.settings },
+        profile: t.profile,
+      })
+      guard(signal)
+
+      const ready = await bridge.request<{ generation: string }>('ready', {
+        task: t.id,
+        scope,
+        op: opKey,
+        page: m.tabHandle,
+      })
+      m.extensionGen = ready.generation
+      m.title = init.title
+      m.url = init.url
+      m.document = init.document
+      return m
+    } catch (e) {
+      if (m) {
+        if (remote) {
+          await bridge
+            .request('abort', {
+              task: t.id,
+              scope,
+              op: opKey,
+              member: m.item,
+              preserveMember: Boolean(prior),
+              cause: errorCode(e),
+              stage: 'pageReady',
+            })
+            .catch(() => {})
+        }
+        await this.forgetMember(m, errorCode(e), true)
+      }
+      throw attachBridgeReport(e, 'attach')
     }
   }
-  private async end(t: Task, a: Input<'end'>): Promise<Output<'end'>> {
-    const action = a.action,
-      stopping = action.kind === 'stop'
-    const tab = 'tab' in action ? action.tab : undefined
-    if (t.ended && t.summary && !tab) return { op: a.op, ...t.summary }
-    const m = tab ? this.member(tab, t) : undefined
-    if (!stopping && (t.finishing || m?.closing)) fail('BUSY')
-    if (t.ended) fail(t.stopping ?? 'TASK_ENDED')
-    // Never seal an in-flight page just to wait for a destructive close.
-    if (action.kind === 'close' && (!m?.worker || m.waiting || m.uncertain || t.sealed)) fail('TAB_PROTECTED')
-    if (!m) {
-      t.finishing = true
-      if (stopping) t.stopping = 'USER_STOPPED'
-    } else m.closing = true
-    try {
-      if (action.kind === 'close' && m && !m.tabId) {
-        const proof = m.proof
-        m.proof = undefined
-        const state = (await m.worker!.status()).find((s) => s.tab === m.tab)
-        if (
-          !proof ||
-          proof.key !== action.closeProof ||
-          proof.expires <= Date.now() ||
-          proof.revision !== t.revision ||
-          proof.doc !== state?.document ||
-          state.closed ||
-          state.prompt ||
-          m.lost ||
-          m.uncertain ||
-          t.sealed ||
-          t.stopping
-        )
-          fail('TAB_PROTECTED')
+
+  private startReply(key: string, receipt: string, m: Member): Reply {
+    return {
+      data: {
+        ok: true,
+        key,
+        receipt,
+        effect: 'done',
+        page: m.page!,
+        task: m.task.id,
+        item: m.item,
+        mode: m.mode,
+        ...(m.context ? { context: m.context } : {}),
+        ...(m.tabId !== undefined ? { tabId: m.tabId } : {}),
+        ...(m.group !== undefined ? { group: m.group } : {}),
+        ...(m.window !== undefined ? { window: m.window } : {}),
+        ...(m.placement ? { placement: m.placement } : {}),
+        ...(m.reason ? { reason: m.reason } : {}),
+        ...(m.title !== undefined ? { title: m.title } : {}),
+        ...(m.url !== undefined ? { url: m.url } : {}),
+        ...(m.document ? { document: m.document } : {}),
+        recovery: 'connection',
+      },
+    }
+  }
+
+  private async handleReview(args: Record<string, unknown>): Promise<Reply> {
+    const taskId = args.task as string
+    const itemId = args.item as string
+    const reviewToken = args.review as string
+    return this.runRootOp('review', args, { scope: `task:${taskId}`, task: taskId, item: itemId }, async (receipt) => {
+      const key = args.key as string
+      const t = this.tasks.get(taskId)
+      const m = t?.members.get(itemId)
+      if (!t || !m || m.lost || t.ended || t.stopping || m.stopEpoch !== t.stopEpoch) {
+        fail('STOPPED', 'authorize', 'none', 'stop')
       }
-      if (!stopping && action.kind !== 'close') {
-        const draining = m ? [m.queue] : [...t.inflight]
+      // NEVER unlock uncertain/unresolved operations via review!
+      if (m.uncertain) {
+        fail('UNRESOLVED', 'reserve', 'none', 'outcome', {
+          reason: 'review cannot unlock an operation with unknown outcome',
+        })
+      }
+      if (!m.pausedForReview || m.reviewToken !== reviewToken) {
+        fail('STALE_REF', 'locate', 'none', 'status')
+      }
+      if (!m.reviewInspected) {
+        fail('NOT_RETURNED', 'authorize', 'none', 'handoff', {
+          reason: 're-inspect the page after human return before acknowledging review',
+        })
+      }
+
+      this.ledger.markSent(receipt, { task: t.id, item: m.item })
+      m.pausedForReview = false
+      m.reviewToken = undefined
+      m.reviewInspected = false
+      const nextPage = this.mintPage(m)
+
+      return {
+        data: {
+          ok: true,
+          key,
+          receipt,
+          effect: 'done',
+          page: nextPage,
+          task: t.id,
+          item: m.item,
+          ...(m.title !== undefined ? { title: m.title } : {}),
+          ...(m.url !== undefined ? { url: m.url } : {}),
+          ...(m.document ? { document: m.document } : {}),
+        },
+      }
+    })
+  }
+
+  private async handleGroup(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    const taskId = args.task as string
+    return this.runRootOp('group', args, { scope: `task:${taskId}`, task: taskId }, async (receipt) => {
+      const key = args.key as string
+      const t = this.tasks.get(taskId)
+      if (!t) fail('NOT_FOUND', 'locate', 'none', 'status')
+      if (!t.profile) fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop')
+      if (t.sealed) fail('PROTECTED', 'authorize', 'none', 'handoff')
+      if (t.ended || t.stopping || t.finishing) fail('STOPPED', 'reserve', 'none', 'stop')
+
+      const change = args.change as Record<string, unknown>
+      const bridge = await this.activateDailyTask(t)
+
+      if ('add' in change && typeof change.add === 'string') {
+        const cand = this.catalog.resolveTab(change.add)
+        if (cand.profile !== t.profile) fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+        this.ledger.markSent(receipt, { task: t.id, profile: t.profile })
+        const r = await bridge
+          .request<RemoteMember>(
+            'group',
+            {
+              task: t.id,
+              action: 'add',
+              candidate: cand.key,
+              moveWindow: change.moveWindow,
+              permanent: change.permanent,
+              name: change.name,
+              color: change.color,
+              layoutToken: ticket('tab', t.profile),
+              op: key,
+            },
+            signal,
+          )
+          .catch((e) => {
+            throw attachBridgeReport(e, 'layout')
+          })
+        if (!t.members.has(r.member)) {
+          this.registerMember({
+            task: t,
+            item: r.member,
+            mode: 'daily',
+            access: 'layout',
+            source: (r.source as Member['source']) ?? 'borrowed',
+            tabHandle: r.ticket ?? r.page,
+            tabId: r.tabId,
+            window: r.windowId ?? r.window,
+            group: r.groupId ?? r.group,
+            placement: r.placement,
+            reason: r.reason,
+          })
+        }
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            item: r.member,
+            ...(r.ticket || r.page ? { tab: r.page ?? r.ticket } : {}),
+            ...(r.tabId !== undefined ? { tabId: r.tabId } : {}),
+            ...(r.windowId !== undefined ? { window: r.windowId } : {}),
+            ...(r.placement ? { placement: r.placement } : {}),
+            ...(r.reason ? { reason: r.reason } : {}),
+          },
+        }
+      }
+
+      if ('remove' in change && typeof change.remove === 'string') {
+        const m = t.members.get(change.remove)
+        if (!m || m.mode !== 'daily') fail('NOT_FOUND', 'locate', 'none', 'status')
+        this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+        const r = await bridge
+          .request<RemoteMember>('group', { task: t.id, action: 'remove', member: m.item, op: key }, signal)
+          .catch((e) => {
+            throw attachBridgeReport(e, 'layout')
+          })
+        if (m.access === 'layout') await this.forgetMember(m, 'STALE_REF', true)
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            item: m.item,
+            ...(r.tabId !== undefined ? { tabId: r.tabId } : {}),
+            ...(r.removedWindowId !== undefined ? { removedWindow: r.removedWindowId } : {}),
+            ...(r.removedGroupId !== undefined ? { removedGroup: r.removedGroupId } : {}),
+            ...(r.disposition ? { disposition: r.disposition } : {}),
+          },
+        }
+      }
+
+      if ('update' in change && change.update && typeof change.update === 'object') {
+        const upd = change.update as { name?: string; color?: string }
+        this.ledger.markSent(receipt, { task: t.id, profile: t.profile })
+        const r = await bridge
+          .request<{ name?: string; color?: string }>('group', { task: t.id, action: 'update', ...upd, op: key }, signal)
+          .catch((e) => {
+            throw attachBridgeReport(e, 'layout')
+          })
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            ...(r.name ? { name: r.name } : {}),
+            ...(r.color ? { color: r.color } : {}),
+          },
+        }
+      }
+
+      if ('keep' in change && typeof change.keep === 'string') {
+        const m = t.members.get(change.keep)
+        if (!m || m.mode !== 'daily') fail('NOT_FOUND', 'locate', 'none', 'status')
+        this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+        await bridge
+          .request('keep', { task: t.id, action: 'keep', member: m.item, op: key }, signal)
+          .catch((e) => {
+            throw attachBridgeReport(e, 'layout')
+          })
+        m.source = 'result'
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            item: m.item,
+            ...(m.tabId !== undefined ? { tabId: m.tabId } : {}),
+            disposition: 'result',
+          },
+        }
+      }
+
+      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+    })
+  }
+
+  private async handleDeliver(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    const taskId = args.task as string
+    const expected = args.expected as string[]
+    const includeBorrowed = args.includeBorrowed === true
+
+    return this.runRootOp('deliver', args, { scope: `task:${taskId}`, task: taskId }, async (receipt) => {
+      const key = args.key as string
+      const t = this.tasks.get(taskId)
+      if (!t) fail('NOT_FOUND', 'locate', 'none', 'status')
+      if (!t.profile) fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop')
+      if (t.sealed) fail('PROTECTED', 'authorize', 'none', 'handoff')
+      if (t.ended || t.stopping || t.finishing) fail('STOPPED', 'reserve', 'none', 'stop')
+
+      const bridge = await this.activateDailyTask(t)
+      this.ledger.markSent(receipt, { task: t.id, profile: t.profile })
+
+      const res = await bridge
+        .request<{
+          sealed: true
+          members: RemoteMember[]
+          groups: number[]
+          unmanaged?: Array<{ tabId: number; windowId?: number; window?: number; groupId?: number; group?: number }>
+        }>(
+          'deliver',
+          {
+            task: t.id,
+            expected,
+            includeBorrowed,
+            op: key,
+            scope: 'group',
+          },
+          signal,
+        )
+        .catch((e) => {
+          throw attachBridgeReport(e, 'deliver')
+        })
+
+      t.sealed = true
+      t.sealedItems = [...expected]
+      t.revision++
+
+      const unmanaged = (res.unmanaged ?? []).map((u) => ({
+        tabId: u.tabId,
+        window: u.windowId ?? u.window ?? 0,
+        group: u.groupId ?? u.group ?? -1,
+      }))
+
+      return {
+        data: {
+          ok: true,
+          key,
+          receipt,
+          effect: 'done',
+          members: [...expected],
+          unmanaged,
+          groups: res.groups ?? [],
+          sealed: true,
+        },
+      }
+    })
+  }
+
+  private async handleRelease(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    const taskId = args.task as string
+    const itemId = args.item as string
+    return this.runRootOp('release', args, { scope: `task:${taskId}`, task: taskId, item: itemId }, async (receipt) => {
+      const key = args.key as string
+      const t = this.tasks.get(taskId)
+      const m = t?.members.get(itemId)
+      if (!t || !m) fail('NOT_FOUND', 'locate', 'none', 'status')
+      if (m.closing || t.finishing) fail('BUSY', 'reserve', 'none', 'wait')
+      if (t.ended || t.stopping) fail('STOPPED', 'reserve', 'none', 'stop')
+
+      m.closing = true
+      this.retirePage(m)
+      this.ledger.markSent(receipt, { task: t.id, item: m.item })
+
+      try {
         const timer = new AbortController()
         try {
-          await Promise.race([Promise.allSettled(draining), delay(5000, undefined, { signal: timer.signal })])
+          await Promise.race([m.queue.catch(() => {}), delay(5000, undefined, { signal: timer.signal })])
         } finally {
           timer.abort()
         }
-      }
-      const reason = stopping ? 'USER_STOPPED' : 'STALE_REF'
-      const list = m ? [m] : [...t.members.values()]
-      const local = list.filter((p) => !p.tabId)
-      const closing = Promise.all(local.map((p) => this.forget(p, reason)))
-      const result: Report = { pages: [] }
-      if (t.bridge && (!m || m.tabId)) {
-        const response = await t.bridge.request<RemoteReport & Remote>(
-          action.kind === 'close' ? 'closeTab' : action.kind,
-          {
-            task: t.id,
-            page: m?.tab,
-            member: m?.item,
-            op: a.op,
-            closeProof: action.kind === 'close' ? action.closeProof : undefined,
+
+        let pageRep: ReportPage
+        if (m.mode === 'daily' && t.bridge) {
+          // Restore emulation before detaching, NEVER close the daily tab
+          if (m.worker) {
+            const w = m.worker
+            m.worker = undefined
+            await w.release(m.item, true).catch(() => {})
+            await this.pool.release(w).catch(() => {})
+          }
+          const r = await t.bridge
+            .request<RemoteMember>('release', { task: t.id, member: m.item, op: key }, signal)
+            .catch((e) => {
+              throw attachBridgeReport(e, 'release')
+            })
+          pageRep = toReportPage(r)
+          await this.forgetMember(m, 'STALE_REF', true)
+        } else {
+          await this.forgetMember(m, 'STALE_REF', false)
+          pageRep = {
+            item: m.item,
+            retained: false,
+            disposition: 'released',
+            detached: true,
+          }
+        }
+        t.history.set(m.item, pageRep)
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            report: { pages: [pageRep] },
           },
-        )
-        if (m) result.pages.push(disposition(response))
-        else Object.assign(result, report(response))
+        }
+      } catch (e) {
+        m.closing = false
+        throw e
       }
-      await closing
-      await Promise.all(list.filter((p) => p.tabId).map((p) => this.forget(p, reason)))
-      result.pages.push(...[...t.history.values()].filter((p) => !m || p.item === m.item))
-      if (!m) {
-        t.ended = Date.now()
-        t.summary = result
-        this.ledger.expire(t.id)
+    })
+  }
+
+  private async handleClose(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    const taskId = args.task as string
+    const itemId = args.item as string
+    const proofTicket = args.proof as string
+
+    return this.runRootOp('close', args, { scope: `task:${taskId}`, task: taskId, item: itemId }, async (receipt) => {
+      const key = args.key as string
+      const t = this.tasks.get(taskId)
+      const m = t?.members.get(itemId)
+      if (!t || !m) fail('NOT_FOUND', 'locate', 'none', 'status')
+      if (t.ended || t.stopping) fail('STOPPED', 'reserve', 'none', 'stop')
+      if (m.closing || t.finishing) fail('BUSY', 'reserve', 'none', 'wait')
+      if (t.sealed || m.uncertain || m.pendingPrompt || m.waiting) {
+        fail('PROTECTED', 'authorize', 'none', 'handoff')
       }
-      if (result.delivered === false && !stopping)
-        throw new Failure(
-          { code: 'DELIVERY_MISMATCH', stage: 'finish', effect: 'partial', pages: result.pages.map(fact) },
-          result,
-        )
-      return { op: a.op, ...result }
+
+      if (m.mode === 'isolated') {
+        const saved = m.proof
+        m.proof = undefined
+        const states = m.worker ? await m.worker.status().catch(() => [] as PageState[]) : []
+        const st = states.find((s) => s.tab === m.item)
+        if (
+          !saved ||
+          saved.key !== proofTicket ||
+          saved.expires <= Date.now() ||
+          saved.revision !== t.revision ||
+          saved.stopEpoch !== m.stopEpoch ||
+          !st ||
+          st.closed ||
+          st.prompt ||
+          saved.doc !== st.document
+        ) {
+          fail('STALE_PROOF', 'locate', 'none', 'status')
+        }
+
+        m.closing = true
+        this.retirePage(m)
+        this.ledger.markSent(receipt, { task: t.id, item: m.item })
+        await this.forgetMember(m, 'TARGET_CLOSED', false)
+        const pageRep: ReportPage = {
+          item: m.item,
+          retained: false,
+          disposition: 'closed',
+          detached: true,
+        }
+        t.history.set(m.item, pageRep)
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            report: { pages: [pageRep] },
+          },
+        }
+      }
+
+      // Daily member close: verified via Chrome extension full-frame witness & fresh <=30s proof
+      if (!t.bridge) fail('OFFLINE', 'authorize', 'none', 'status')
+      m.closing = true
+      this.ledger.markSent(receipt, { task: t.id, item: m.item })
+      try {
+        const res = await t.bridge
+          .request<RemoteMember>(
+            'closeTab',
+            {
+              task: t.id,
+              page: m.tabHandle,
+              member: m.item,
+              closeProof: proofTicket,
+              proof: proofTicket,
+              op: key,
+            },
+            signal,
+          )
+          .catch((e) => {
+            throw attachBridgeReport(e, 'close')
+          })
+        const pageRep = toReportPage(res)
+        await this.forgetMember(m, 'TARGET_CLOSED', false)
+        t.history.set(m.item, pageRep)
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            report: { pages: [pageRep] },
+          },
+        }
+      } catch (e) {
+        m.closing = false
+        throw e
+      }
+    })
+  }
+
+  private async handleFinish(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    const taskId = args.task as string
+    return this.runRootOp('finish', args, { scope: `task:${taskId}`, task: taskId }, async (receipt) => {
+      const key = args.key as string
+      const t = this.tasks.get(taskId)
+      if (!t) fail('NOT_FOUND', 'locate', 'none', 'status')
+      if (t.ended && t.summary) {
+        this.ledger.markSent(receipt, { task: t.id })
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            report: t.summary,
+          },
+        }
+      }
+      if (t.finishing) fail('BUSY', 'reserve', 'none', 'wait')
+
+      t.finishing = true
+      for (const m of t.members.values()) this.retirePage(m)
+
+      const timer = new AbortController()
+      try {
+        await Promise.race([
+          Promise.allSettled([...t.inflight]),
+          delay(5000, undefined, { signal: timer.signal }),
+        ])
+      } finally {
+        timer.abort()
+      }
+
+      this.ledger.markSent(receipt, { task: t.id })
+
+      const liveMembers = [...t.members.values()]
+      const pagesMap = new Map<string, ReportPage>()
+
+      // 1. Close isolated worker cleanly
+      if (t.isolatedWorker) {
+        const worker = t.isolatedWorker
+        t.isolatedWorker = undefined
+        await worker.close().catch(() => {})
+      }
+      for (const m of liveMembers) {
+        if (m.mode === 'isolated') {
+          m.worker = undefined
+          m.lost = 'TASK_ENDED'
+          m.access = 'lost'
+          t.members.delete(m.item)
+          const pageRep: ReportPage = {
+            item: m.item,
+            retained: false,
+            disposition: 'closed',
+            detached: true,
+          }
+          t.history.set(m.item, pageRep)
+          pagesMap.set(m.item, pageRep)
+        }
+      }
+
+      // 2. Finish daily task on extension (retains results & borrowed tabs, closes only provably clean temporary tabs)
+      let dailyReport: Report | undefined
+      if (t.bridge) {
+        // Release Playwright daily workers cleanly before extension finish
+        for (const m of liveMembers) {
+          if (m.mode === 'daily' && m.worker) {
+            const w = m.worker
+            m.worker = undefined
+            await w.release(m.item, true).catch(() => {})
+            await this.pool.release(w).catch(() => {})
+          }
+        }
+        const raw = await t.bridge
+          .request<RemoteReport>('finish', { task: t.id, op: key }, signal)
+          .catch((e) => {
+            throw attachBridgeReport(e, 'finish')
+          })
+        dailyReport = toReport(raw)
+        for (const p of dailyReport.pages) {
+          pagesMap.set(p.item, p)
+          t.history.set(p.item, p)
+        }
+        for (const m of liveMembers) {
+          if (m.mode === 'daily') {
+            if (m.tabHandle) this.byTabHandle.delete(m.tabHandle)
+            m.lost = 'TASK_ENDED'
+            m.access = 'lost'
+            t.members.delete(m.item)
+          }
+        }
+      }
+
+      for (const [k, v] of t.history) {
+        if (!pagesMap.has(k)) pagesMap.set(k, v)
+      }
+
+      const finalReport: Report = {
+        pages: [...pagesMap.values()],
+        ...(dailyReport?.delivered !== undefined ? { delivered: dailyReport.delivered } : {}),
+        ...(dailyReport?.unmanaged ? { unmanaged: dailyReport.unmanaged } : {}),
+      }
+
+      t.ended = Date.now()
+      t.summary = finalReport
+      this.ledger.expireTask(t.id)
+
+      if (finalReport.delivered === false) {
+        throw new AsideError({
+          ok: false,
+          code: 'DELIVERY_MISMATCH',
+          stage: 'finish',
+          effect: 'partial',
+          next: 'status',
+          key,
+          receipt,
+          task: t.id,
+          report: finalReport,
+        })
+      }
+
+      return {
+        data: {
+          ok: true,
+          key,
+          receipt,
+          effect: 'done',
+          report: finalReport,
+        },
+      }
+    })
+  }
+
+  private async handleShow(args: Record<string, unknown>, signal: AbortSignal): Promise<Reply> {
+    return this.runRootOp('show', args, { scope: 'root' }, async (receipt) => {
+      const key = args.key as string
+      const tabRef = args.tab as string
+
+      // Match active member (by item, page, or tabHandle)
+      const m = this.members.get(tabRef) ?? this.byPage.get(tabRef) ?? this.byTabHandle.get(tabRef)
+      if (m) {
+        if (m.lost || m.task.ended || m.task.stopping) fail('STOPPED', 'reserve', 'none', 'stop')
+        if (m.mode === 'isolated') fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop')
+        const bridge = await this.activateDailyTask(m.task)
+        this.ledger.bindTask(receipt, m.task.id, m.item, m.task.profile)
+        this.ledger.markSent(receipt, { task: m.task.id, item: m.item, profile: m.task.profile })
+
+        const res = await bridge
+          .request<{
+            shown: boolean
+            active: boolean
+            focused: boolean
+            tabId: number
+            window: number
+            state: string
+            at: number
+            reason?: string
+          }>('show', { member: m.item, task: m.task.id, scope: tabRef, op: key }, signal)
+          .catch((e) => {
+            throw attachBridgeReport(e, 'show')
+          })
+
+        if (m.access === 'control') {
+          m.pausedForReview = true
+          m.reviewToken = token('rev')
+          m.reviewInspected = false
+        }
+
+        return {
+          data: {
+            ok: true,
+            key,
+            receipt,
+            effect: 'done',
+            shown: res.shown,
+            active: res.active,
+            focused: res.focused,
+            tabId: res.tabId,
+            window: res.window,
+            state: res.state,
+            at: res.at,
+            ...(res.reason ? { reason: res.reason } : {}),
+          },
+        }
+      }
+
+      // Catalog tab candidate
+      const cand = this.catalog.resolveTab(tabRef)
+      const bridge = await this.catalog.connection(cand.profile)
+      this.ledger.markSent(receipt, { profile: cand.profile })
+      const res = await bridge
+        .request<{
+          shown: boolean
+          active: boolean
+          focused: boolean
+          tabId: number
+          window: number
+          state: string
+          at: number
+          reason?: string
+        }>('show', { candidate: cand.key, scope: tabRef, op: key }, signal)
+        .catch((e) => {
+          throw attachBridgeReport(e, 'show')
+        })
+
+      return {
+        data: {
+          ok: true,
+          key,
+          receipt,
+          effect: 'done',
+          shown: res.shown,
+          active: res.active,
+          focused: res.focused,
+          tabId: res.tabId,
+          window: res.window,
+          state: res.state,
+          at: res.at,
+          ...(res.reason ? { reason: res.reason } : {}),
+        },
+      }
+    })
+  }
+
+  private async handleExportFile(args: Record<string, unknown>): Promise<Reply> {
+    return this.runRootOp('export_file', args, { scope: 'root' }, async (receipt) => {
+      const key = args.key as string
+      const artifactId = args.artifact as string
+      const pathArg = typeof args.path === 'string' ? args.path : 'auto'
+      const format = (args.format as 'original' | 'aria-yaml' | undefined) ?? 'original'
+
+      const cached = this.ledger.artifacts.get(artifactId)
+
+      let payload: Buffer
+      let mime: string
+      let ext: string
+
+      if (format === 'aria-yaml') {
+        if (cached.ariaYaml === undefined) {
+          fail('UNSUPPORTED', 'validate', 'none', 'fix', {
+            reason: 'artifact does not have an aria-yaml representation',
+          })
+        }
+        payload = Buffer.from(cached.ariaYaml, 'utf8')
+        mime = 'text/yaml'
+        ext = 'yaml'
+      } else {
+        payload = cached.data
+        mime = cached.info.mime
+        ext = cached.filenameHint ?? extensionFromMime(mime)
+      }
+
+      const roots = await this.roots()
+      checkOutput(roots, pathArg)
+
+      this.ledger.markSent(receipt)
+      const pub = publish(roots, pathArg, ext, payload)
+      const sha256 = createHash('sha256').update(payload).digest('hex')
+
+      const info: ArtifactInfo = {
+        artifact: cached.info.artifact,
+        bytes: payload.byteLength,
+        mime,
+        sha256,
+        file: pub.file,
+        uri: pub.uri,
+        expiresAt: cached.info.expiresAt,
+      }
+
+      return {
+        data: {
+          ok: true,
+          key,
+          receipt,
+          effect: 'done',
+          artifact: info,
+        },
+        uri: pub.uri,
+      }
+    })
+  }
+
+  private async handleDownload(args: Record<string, unknown>, _signal: AbortSignal): Promise<Reply> {
+    const taskId = args.task as string
+    const downloadId = args.download as string
+    const pathArg = typeof args.path === 'string' ? args.path : 'auto'
+    const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined
+
+    return this.runRootOp('download', args, { scope: `task:${taskId}`, task: taskId }, async (receipt) => {
+      const key = args.key as string
+      const t = this.tasks.get(taskId)
+      if (!t) fail('NOT_FOUND', 'locate', 'none', 'status')
+      if (t.ended || t.stopping) fail('STOPPED', 'reserve', 'none', 'stop')
+      if (!t.isolatedWorker) {
+        fail('UNSUPPORTED', 'authorize', 'none', 'stop', {
+          reason: 'download export is only supported for isolated tasks',
+        })
+      }
+
+      const dl = await t.isolatedWorker.getDownload(downloadId, timeoutMs)
+      if (dl.state === 'in_progress') {
+        fail('INCOMPLETE', 'publish', 'none', 'reconcile', { reason: 'download is still in progress' })
+      }
+      if (dl.state !== 'completed' || !dl.path) {
+        fail('NOT_CAPTURED', 'publish', 'none', 'status', {
+          reason: dl.error ?? `download state is ${dl.state}`,
+        })
+      }
+
+      const data = readFileSync(dl.path)
+      const roots = await this.roots()
+      checkOutput(roots, pathArg)
+
+      const rawExt = extname(dl.suggestedFilename).replace(/^\./, '').toLowerCase()
+      const ext = rawExt && /^[a-z0-9]{1,12}$/.test(rawExt) ? rawExt : 'bin'
+
+      this.ledger.markSent(receipt, { task: t.id, item: dl.item })
+      const pub = publish(roots, pathArg, ext, data)
+
+      const stored = this.ledger.artifacts.put({
+        data,
+        mime: 'application/octet-stream',
+        task: t.id,
+        item: dl.item,
+        kind: 'download',
+        filenameHint: ext,
+      })
+
+      const info: ArtifactInfo = {
+        ...stored,
+        file: pub.file,
+        uri: pub.uri,
+      }
+
+      return {
+        data: {
+          ok: true,
+          key,
+          receipt,
+          effect: 'done',
+          artifact: info,
+        },
+        uri: pub.uri,
+      }
+    })
+  }
+
+  // --- Page Read Tools (NEVER consume `page` ticket) ---
+
+  private resolvePageMember(pageToken: string): { member: Member; isCurrent: boolean; isLimitedPrompt: boolean } {
+    const live = this.byPage.get(pageToken)
+    if (live) {
+      return {
+        member: live,
+        isCurrent: live.page === pageToken,
+        isLimitedPrompt: live.pendingPrompt?.limitedPage === pageToken,
+      }
+    }
+    const retired = this.retiredPages.get(pageToken)
+    if (retired) {
+      return { member: retired, isCurrent: false, isLimitedPrompt: false }
+    }
+    fail('STALE_PAGE', 'locate', 'none', 'inspect')
+  }
+
+  private async handlePageRead(
+    name: PageToolName,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<Reply> {
+    const pageToken = args.page as string
+    const { member: m, isCurrent, isLimitedPrompt } = this.resolvePageMember(pageToken)
+
+    if (!isCurrent && !isLimitedPrompt) {
+      fail('STALE_PAGE', 'locate', 'none', 'inspect')
+    }
+    if (m.lost || m.task.stopping || m.task.ended || m.closing || this.closed) {
+      fail('STOPPED', 'authorize', 'none', 'stop')
+    }
+    if (!m.worker) fail('STALE_PAGE', 'locate', 'none', 'inspect')
+
+    const t = m.task
+    const bridge = m.mode === 'daily' ? t.bridge : undefined
+    let auth: { key: string; generation: string; document?: string } | undefined
+
+    if (bridge) {
+      auth = await bridge.request<{ key: string; generation: string; document?: string }>(
+        'action',
+        {
+          page: m.tabHandle,
+          task: t.id,
+          tool: name,
+          readOnly: true,
+          budget: Math.max(5000, this.policy.settings.waitMs + 5000),
+        },
+        signal,
+      )
+    }
+
+    const settings: PageSettings = {
+      roots: [],
+      rules: this.fieldRulesFor(m),
+      replace: this.policy.replace,
+      runLocal: false,
+      settings: this.policy.settings,
+      profile: m.mode === 'daily' ? t.profile : 'isolated',
+      actionKey: auth?.key,
+      page: pageToken,
+      document: auth?.document,
+    }
+
+    try {
+      const reply = await m.worker.run(
+        m.item,
+        { name, args },
+        settings,
+        signal,
+        async (req: Control): Promise<ControlReply> => {
+          if (req.kind === 'context_epoch') return {}
+          fail('DENIED', 'authorize', 'none', 'allow')
+        },
+      )
+
+      if (bridge && auth) {
+        const done = await bridge
+          .request<{ generation: string }>('complete', {
+            page: m.tabHandle,
+            task: t.id,
+            key: auth.key,
+            effect: 'done',
+          })
+          .catch(() => undefined)
+        if (done?.generation) m.extensionGen = done.generation
+      }
+
+      if (name === 'inspect') {
+        this.cacheLinksFromInspect(t.id, reply.data)
+        if (m.pausedForReview) m.reviewInspected = true
+        if (typeof reply.data.title === 'string') m.title = reply.data.title
+        if (typeof reply.data.url === 'string') m.url = reply.data.url
+        if (typeof reply.data.document === 'string') m.document = reply.data.document
+      }
+
+      const artifact = this.storeArtifact(reply, { task: t.id, item: m.item, kind: name })
+      const data: Record<string, unknown> = {
+        ok: true,
+        ...reply.data,
+        ...(artifact ? { artifact } : {}),
+      }
+
+      return { data }
     } catch (e) {
-      if (!t.ended) {
-        if (m) m.closing = false
-        else t.finishing = false
+      if (bridge && auth) {
+        await bridge
+          .request('complete', {
+            page: m.tabHandle,
+            task: t.id,
+            key: auth.key,
+            effect: 'none',
+          })
+          .catch(() => {})
       }
       throw e
     }
   }
-  private async show(a: Input<'show'>, signal: AbortSignal) {
-    const m = this.members.get(a.tab)
-    if (m) {
-      this.verify(m)
-      if (!m.tabId) fail('ISOLATED_ONLY')
-      return m.task.bridge!.request<Output<'show'>>(
-        'show',
-        { member: m.item, task: m.task.id, scope: a.tab, op: a.op },
-        signal,
-      )
-    }
-    const c = this.catalog.resolve(a.tab)
-    const bridge = await this.catalog.connection(c.profile)
-    return bridge.request<Output<'show'>>('show', { candidate: c.key, scope: a.tab, op: a.op }, signal)
-  }
-  private async receipt(a: Input<'receipt'>) {
-    const known = this.ledger.lookup(a.scope, a.op)
-    if (known) return known
-    const profile = receiptProfile(a.scope)
-    if (!profile) fail('OUTCOME_UNKNOWN', 'receipt', 'unknown')
-    const result = await (await this.catalog.connection(profile)).request<Receipt>('receipt', a)
-    return { ...result, op: a.op }
-  }
-  private async page(m: Member, c: PageCall, signal: AbortSignal, receipt: Receipt): Promise<Reply> {
-    const { task: t, worker, tab } = m
-    if (!worker) fail('STALE_REF', 'route')
-    this.verify(m)
-    if (m.waiting >= 32) fail('CAPACITY', 'queue')
-    m.waiting++
-    const readOnly = c.name === 'snapshot' || c.name === 'trace' || c.name === 'screenshot'
-    const budget =
-      c.name === 'snapshot'
-        ? Math.max(5500, (c.args.wait?.ms ?? 0) + 5000)
-        : c.name === 'screenshot'
-          ? (c.args.after?.ms ?? 0) + 10000
-          : ['navigate', 'run_local', 'fill', 'evaluate'].includes(c.name)
-            ? 30000
-            : 8000
-    const deadline = Date.now() + budget
-    const run = async (): Promise<Reply> => {
-      guard(signal)
-      this.verify(m)
-      if (t.finishing) fail('TASK_ENDED', 'queue')
-      if (m.uncertain && !readOnly && c.name !== 'respond') fail('OUTCOME_UNKNOWN', 'queue', 'unknown')
-      if (t.sealed && !readOnly) fail('SEALED')
-      if (deadline <= Date.now()) fail('WAIT_TIMEOUT', 'queue')
-      if ('view' in c.args && c.args.view !== m.view && c.name !== 'respond') fail('STALE_REF', 'view')
-      if (c.name === 'run_local' && !this.policy.runLocal) fail('DENIED', 'policy')
-      const bridge = m.tabId ? t.bridge : undefined
-      const op = receipt.op || undefined
-      const withFiles =
-        ('save' in c.args && c.args.save) ||
-        ('file' in c.args && c.args.file) ||
-        (c.name === 'respond' && ['upload', 'drop'].includes(c.args.answer.kind)) ||
-        (c.name === 'run_local' && c.args.source.kind === 'file')
-      const roots = withFiles ? await this.roots() : []
-      const rules: Rules[] = this.policy.grants.flatMap((g) => {
-        if (g.kind !== 'field' || g.profile !== (m.tabId ? t.profile : 'isolated')) return []
-        const { value, ...rule } = g
-        return [rule]
-      })
-      this.verify(m)
-      guard(signal)
-      const auth = await bridge?.request<{ key: string; generation: string; document?: string }>('action', {
-        page: tab,
+
+  // --- Page Write Tools (Key + Unique Predecessor + Advance Page Ticket) ---
+
+  private async handlePageWrite(
+    name: PageToolName,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<Reply> {
+    const key = args.key as string
+    const inputPage = args.page as string
+    const { member: m, isCurrent, isLimitedPrompt } = this.resolvePageMember(inputPage)
+    const t = m.task
+    const taskScope = `task:${t.id}`
+
+    // 1. Reserve (key, predecessor) FIRST so exact retries replay even after page rotated!
+    const res = this.ledger.reserve({
+      scope: taskScope,
+      key,
+      tool: name,
+      args,
+      task: t.id,
+      item: m.item,
+      page: inputPage,
+      profile: t.profile,
+    })
+
+    if (res.status === 'replay') return res.reply
+    if (res.status === 'in_flight') {
+      fail('BUSY', 'reserve', 'none', 'wait', {
+        key,
+        receipt: res.record.receipt,
         task: t.id,
-        op,
-        tool: c.name,
-        readOnly,
-        budget,
-        generation: readOnly || c.name === 'respond' ? undefined : m.generation,
+        item: m.item,
       })
-      const settings: Settings = {
-        roots,
-        runLocal: this.policy.runLocal,
-        rules,
-        key: auth?.key,
-        document: auth?.document,
-      }
-      const expiry = new AbortController()
-      const active = AbortSignal.any([signal, expiry.signal])
-      const control = async (r: Control): Promise<string> => {
-        guard(active)
-        this.verify(m)
-        if (r.kind === 'grant') {
-          const field =
-            c.name === 'fill' &&
-            c.args.fields.some((f) => f.value.kind === 'grant' && f.value.alias === r.alias)
-          if (!field && !(c.name === 'navigate' && c.args.to.kind === 'grant' && c.args.to.alias === r.alias))
-            fail('DENIED')
-          return this.grant(t, r.alias, field ? 'field' : 'url', !m.tabId)
-        }
-        if (
-          !bridge ||
-          (r.kind === 'navigate' && c.name !== 'navigate') ||
-          (r.kind === 'reset' && c.name !== 'emulate')
-        )
-          fail('DENIED')
-        await bridge.request(r.kind, {
-          page: tab,
-          task: t.id,
-          key: auth?.key,
-          url: r.kind === 'navigate' ? r.url : undefined,
-        })
-        return ''
-      }
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let success = false
-      let interrupt: (() => void) | undefined
-      const finish = (extra: object) =>
-        bridge?.request<{ generation: string; hasPopup: boolean }>('complete', {
-          page: tab,
-          task: t.id,
-          key: auth?.key,
-          op,
+    }
+    if (res.status === 'pending') {
+      fail('PROMPT', 'dispatch', 'unknown', 'answer', {
+        key,
+        receipt: res.record.receipt,
+        task: t.id,
+        item: m.item,
+        page: res.record.entry.page,
+        pending: res.record.entry.pending,
+        needs: 'answer',
+      })
+    }
+
+    const receipt = res.record.receipt
+
+    const abortPreDispatch = (
+      code: string,
+      stage?: string,
+      next?: Parameters<typeof fail>[3],
+      extra?: Parameters<typeof fail>[4],
+    ): never => {
+      const fault = project(
+        new AsideError({
+          ok: false,
+          code,
+          stage: stage ?? 'authorize',
+          effect: 'none',
+          next: next ?? 'status',
           ...extra,
-        })
-      try {
-        this.verify(m)
-        guard(signal)
-        receipt.state = 'dispatched'
-        if (!readOnly) {
-          m.view = undefined
-          m.proof = undefined
+        }),
+        name,
+        { key, receipt, task: t.id, item: m.item, effect: 'none' },
+      )
+      this.ledger.releasePredecessorOnNotSent(receipt, { data: fault }, {
+        code: fault.code,
+        stage: fault.stage,
+        next: fault.next,
+      })
+      throw new AsideError(fault)
+    }
+
+    // 2. Pre-dispatch live-state & authorization checks
+    if (m.lost === 'USER_STOPPED' || t.stopping || t.ended || m.closing || this.closed) {
+      abortPreDispatch('STOPPED', 'reserve', 'stop')
+    }
+    if (m.lost || !m.worker) {
+      abortPreDispatch('DETACHED', 'locate', 'status')
+    }
+    if (t.sealed) {
+      abortPreDispatch('PROTECTED', 'authorize', 'handoff')
+    }
+    if (name === 'run_local' && (!this.policy.runLocal || !this.policy.dedicatedHost)) {
+      abortPreDispatch('DENIED', 'authorize', 'allow')
+    }
+
+    // Prompt vs regular write ticket check
+    if (name === 'answer') {
+      const promptId = args.prompt as string
+      if (m.pendingPrompt) {
+        if (inputPage !== m.pendingPrompt.limitedPage && inputPage !== m.page) {
+          abortPreDispatch('STALE_PAGE', 'locate', 'inspect')
         }
-        const timeout = new Promise<never>((_, reject) => {
-          if (!readOnly) {
-            interrupt = () => reject(new Failure({ code: 'CANCELLED', effect: 'unknown', stage: 'cancel' }))
-            signal.addEventListener('abort', interrupt, { once: true })
-          }
-          timer = setTimeout(
-            () => {
-              expiry.abort()
-              reject(
-                new Failure({
-                  code: readOnly ? 'WAIT_TIMEOUT' : 'OUTCOME_UNKNOWN',
-                  effect: readOnly ? 'none' : 'unknown',
-                  stage: 'deadline',
-                }),
-              )
-            },
-            Math.max(1, deadline - Date.now()),
-          )
-        })
-        const result = await Promise.race([worker.run(tab, c, settings, active, control), timeout])
-        clearTimeout(timer)
-        if (result.open) {
-          const child = await this.acquire(
-            t,
-            { kind: 'new', task: t.id, url: result.open.url, keep: result.open.keep },
-            undefined,
-            t.id,
-            signal,
-            m,
-          )
-          result.data = { ...result.data, newTab: child.tab }
+        if (promptId !== m.pendingPrompt.prompt.id) {
+          abortPreDispatch('STALE_PROMPT', 'locate', 'status')
         }
-        if (op && jsonBytes(result.data) > inlineLimit) fail('PAYLOAD_TOO_LARGE', 'output', 'done')
-        success = true
-        const done = await finish({
-          effect: 'done',
-          completed: 'completed' in result.data ? result.data.completed : undefined,
+      } else if (!isCurrent) {
+        abortPreDispatch('STALE_PAGE', 'locate', 'inspect')
+      }
+    } else {
+      if (m.uncertain) {
+        abortPreDispatch('UNRESOLVED', 'reserve', 'outcome', {
+          reason: 'a previous write on this page has unknown outcome; check outcome first',
         })
-        this.verify(m)
-        if (done) m.generation = done.generation
-        if (
-          'view' in result.data &&
-          typeof result.data.view === 'string' &&
-          !('cursor' in c.args && c.args.cursor)
-        )
-          this.remember(m, result.data.view)
-        if (op && c.name !== 'emulate' && !readOnly && (!bridge || done?.hasPopup)) {
-          const hints = await this.list(t, m).catch(() => undefined)
-          this.verify(m)
-          const popupTabs = hints?.tabs
-            ?.filter((row) => row.opener === tab && row.originOp === op)
-            .map((row) => row.tab)
-          if (popupTabs?.length && jsonBytes({ ...result.data, popupTabs }) <= inlineLimit)
-            result.data = { ...result.data, popupTabs }
-        }
-        return result
-      } catch (error) {
-        const lost = t.stopping ?? m.lost
-        const original = failure(error, c.name, readOnly ? 'none' : 'unknown')
-        const err = lost
-          ? new Failure(
-              { ...original.fault, code: lost, stage: c.name, effect: readOnly ? 'none' : 'unknown' },
-              original.report,
-            )
-          : original
-        if (err.fault.effect === 'unknown' && !readOnly) m.uncertain = true
-        if (!success)
-          await finish({
-            effect: err.fault.effect,
-            cause: err.message,
-            stage: err.fault.stage,
-            completed: err.fault.completed,
-          })?.catch(() => {})
-        if (
-          !readOnly &&
-          (err.fault.stage === 'deadline' || (signal.aborted && err.fault.effect === 'unknown'))
-        )
-          await this.stopLost(m)
-        throw err
-      } finally {
-        clearTimeout(timer)
-        if (interrupt) signal.removeEventListener('abort', interrupt)
+      }
+      if (m.pendingPrompt) {
+        abortPreDispatch('PENDING', 'observe', 'wait', {
+          reason: 'a prompt is pending on this page; answer it first',
+        })
+      }
+      if (m.pausedForReview) {
+        abortPreDispatch('HUMAN_ACTIVE', 'authorize', 'handoff', {
+          review: m.reviewToken,
+          reason: 'page is paused for human review; inspect and call review first',
+        })
+      }
+      if (!isCurrent && !isLimitedPrompt) {
+        abortPreDispatch('STALE_PAGE', 'locate', 'inspect')
       }
     }
-    const result = m.queue.then(run)
-    m.queue = result.then(
+
+    if (m.waiting >= 32) {
+      abortPreDispatch('OVER_BUDGET', 'reserve', 'wait')
+    }
+
+    // 3. Serialize per-member execution queue
+    m.waiting++
+    const runOp = async (): Promise<Reply> => {
+      let dispatched = false
+      let auth: { key: string; generation: string; document?: string } | undefined
+      const bridge = m.mode === 'daily' ? t.bridge : undefined
+      const answeredPending = name === 'answer' ? m.pendingPrompt : undefined
+      const oldContext = m.context
+      let restoredNewContext: string | undefined
+
+      try {
+        guard(signal)
+        if (m.lost || t.stopping || t.ended || t.finishing || m.closing || this.closed) {
+          fail('STOPPED', 'reserve', 'none', 'stop')
+        }
+        if (name !== 'answer' && m.page !== inputPage) {
+          fail('STALE_PAGE', 'locate', 'none', 'inspect')
+        }
+
+        const needsRoots =
+          name === 'drop' ||
+          name === 'state' ||
+          (name === 'answer' && Boolean((args.answer as Record<string, unknown>)?.files)) ||
+          (name === 'run_local' && typeof args.file === 'string')
+        const roots = needsRoots ? await this.roots() : []
+
+        const budget =
+          name === 'go' || name === 'run_local' || name === 'fill' || name === 'evaluate'
+            ? Math.max(this.policy.settings.navigationMs, 15000)
+            : Math.max(this.policy.settings.actionMs, 8000)
+
+        if (bridge) {
+          auth = await bridge.request<{ key: string; generation: string; document?: string }>(
+            'action',
+            {
+              page: m.tabHandle,
+              task: t.id,
+              op: key,
+              tool: name,
+              readOnly: false,
+              budget,
+              generation: name === 'answer' ? undefined : m.extensionGen,
+            },
+            signal,
+          )
+        }
+
+        const settings: PageSettings = {
+          roots,
+          rules: this.fieldRulesFor(m),
+          replace: this.policy.replace,
+          runLocal: this.policy.runLocal,
+          dedicatedHost: this.policy.dedicatedHost,
+          settings: this.policy.settings,
+          profile: m.mode === 'daily' ? t.profile : 'isolated',
+          key,
+          actionKey: auth?.key,
+          receipt,
+          page: inputPage,
+          document: auth?.document,
+        }
+
+        const control = async (req: Control): Promise<ControlReply> => {
+          guard(signal)
+          if (m.lost || t.stopping || t.ended) fail('STOPPED', 'dispatch', dispatched ? 'unknown' : 'none', 'stop')
+
+          if (req.kind === 'dispatched') {
+            if (!dispatched) {
+              dispatched = true
+              this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+              if (answeredPending) {
+                this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
+              }
+            }
+            return {}
+          }
+
+          if (req.kind === 'grant') {
+            const scopeProfile = m.mode === 'daily' ? t.profile! : 'isolated'
+            const g = authorize(this.policy, req.alias, scopeProfile, req.grantKind)
+            if (req.grantKind === 'url') {
+              const normalized = destination(g.value)
+              if (g.kind !== 'url' || new URL(normalized).origin !== g.origin || !originAllowed(this.policy.settings, normalized)) {
+                fail('DENIED', 'authorize', 'none', 'allow')
+              }
+            }
+            g.uses--
+            return { value: g.value }
+          }
+
+          if (req.kind === 'navigate') {
+            if (!bridge || !auth) fail('UNSUPPORTED', 'authorize', 'none', 'stop')
+            await bridge.request('go', {
+              page: m.tabHandle,
+              task: t.id,
+              key: auth.key,
+              url: req.url,
+            })
+            return {}
+          }
+
+          if (req.kind === 'reset') {
+            if (bridge && auth) {
+              await bridge.request('reset', { page: m.tabHandle, task: t.id, key: auth.key })
+            }
+            return {}
+          }
+
+          if (req.kind === 'context_epoch') {
+            this.rotateSiblingContextPages(t, m.context, m.item)
+            return {}
+          }
+
+          if (req.kind === 'open_new') {
+            const newContext: ContextSelector | undefined =
+              m.mode === 'isolated'
+                ? this.policy.settings.isolation === 'fresh'
+                  ? { fresh: true }
+                  : { same: m.item }
+                : undefined
+            const child = await this.openMemberInTask({
+              t,
+              mode: m.mode,
+              url: req.url,
+              confidential: false,
+              preset: t.preset,
+              context: newContext,
+              keep: req.keep,
+              opKey: key,
+              scope: taskScope,
+              signal,
+            })
+            const opened: OpenedPageInfo = {
+              task: t.id,
+              item: child.item,
+              mode: child.mode,
+              page: child.page!,
+              ...(child.context ? { context: child.context } : {}),
+              ...(child.tabId !== undefined ? { tabId: child.tabId } : {}),
+              ...(child.group !== undefined ? { group: child.group } : {}),
+              ...(child.window !== undefined ? { window: child.window } : {}),
+              ...(child.placement ? { placement: child.placement } : {}),
+              ...(child.reason ? { reason: child.reason } : {}),
+            }
+            return { opened }
+          }
+
+          fail('DENIED', 'authorize', 'none', 'allow')
+        }
+
+        const actionReply = await m.worker!.run(m.item, { name, args }, settings, signal, control)
+        if (actionReply.dispatched && !dispatched) {
+          dispatched = true
+          this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+          if (answeredPending) {
+            this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
+          }
+        }
+        // Even if a tool returned without firing onDispatch (e.g. no-op or immediate action), transition queued->sent before settling done!
+        if (!dispatched) {
+          dispatched = true
+          this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+          if (answeredPending) {
+            this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
+          }
+        }
+
+        if (bridge && auth) {
+          const done = await bridge
+            .request<{ generation: string }>('complete', {
+              page: m.tabHandle,
+              task: t.id,
+              key: auth.key,
+              effect: 'done',
+            })
+            .catch(() => undefined)
+          if (done?.generation) m.extensionGen = done.generation
+        }
+
+        // Advance page ticket
+        const nextPage = this.mintPage(m)
+        if (typeof actionReply.data.title === 'string') m.title = actionReply.data.title
+        if (typeof actionReply.data.url === 'string') m.url = actionReply.data.url
+        if (typeof actionReply.data.document === 'string') m.document = actionReply.data.document
+        if (typeof actionReply.data.after === 'string') m.after = actionReply.data.after
+
+        // Handle answered prompt settlement
+        if (answeredPending) {
+          m.pendingPrompt = undefined
+          m.uncertain = false
+          this.ledger.settle(answeredPending.receipt, {
+            data: {
+              ok: false,
+              code: 'OUTCOME_UNKNOWN',
+              stage: 'dispatch',
+              effect: 'unknown',
+              next: 'reconcile',
+              key: this.ledger.getByReceipt(answeredPending.receipt)?.key,
+              receipt: answeredPending.receipt,
+              task: t.id,
+              item: m.item,
+            },
+          })
+        }
+
+        // If the settled op itself left a NEW prompt active
+        const newPrompt = actionReply.data.pending as PromptInfo | undefined
+        if (newPrompt?.id) {
+          m.pendingPrompt = { prompt: newPrompt, receipt, limitedPage: nextPage }
+        }
+
+        // Handle context mutations
+        if (name === 'state' && actionReply.data.action === 'restore' && typeof actionReply.data.context === 'string') {
+          restoredNewContext = actionReply.data.context
+          m.context = restoredNewContext
+          this.detachSiblingContextMembers(t, oldContext, m.item)
+        } else if (CONTEXT_MUTATING_TOOLS.has(name)) {
+          this.rotateSiblingContextPages(t, m.context, m.item)
+        }
+
+        const artifact = this.storeArtifact(actionReply, { task: t.id, item: m.item, kind: name })
+
+        // Respect policy.settings.images for screenshot inline images
+        let image = actionReply.image
+        if (name === 'screenshot') {
+          if (this.policy.settings.images === 'omit') image = undefined
+          else if (
+            this.policy.settings.images === 'include' &&
+            !image &&
+            args.inline !== false &&
+            actionReply.artifactData
+          ) {
+            image = {
+              type: 'image',
+              data: actionReply.artifactData.data.toString('base64'),
+              mimeType: actionReply.artifactData.mime,
+            }
+          }
+        }
+
+        const data: Record<string, unknown> = {
+          ok: true,
+          key,
+          receipt,
+          effect: 'done',
+          page: nextPage,
+          ...actionReply.data,
+          ...(artifact ? { artifact } : {}),
+        }
+        const reply: Reply = {
+          data,
+          ...(image ? { image } : {}),
+          ...(actionReply.uri ? { uri: actionReply.uri } : {}),
+        }
+
+        this.ledger.settle(receipt, reply)
+        return reply
+      } catch (e) {
+        const rawErr = failure(e, dispatched ? 'dispatch' : name, dispatched ? 'unknown' : 'none')
+
+        // Check PROMPT interruption on dispatched write
+        if (rawErr.fault.code === 'PROMPT' && rawErr.fault.pending?.id) {
+          if (!dispatched) {
+            dispatched = true
+            this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+          }
+          const limitedPage = this.mintPage(m)
+          m.pendingPrompt = {
+            prompt: rawErr.fault.pending,
+            receipt,
+            limitedPage,
+          }
+          this.ledger.markPending(receipt, rawErr.fault.pending, limitedPage, {
+            task: t.id,
+            item: m.item,
+            title: rawErr.fault.title,
+            url: rawErr.fault.url,
+            document: rawErr.fault.document,
+            events: rawErr.fault.events,
+            after: rawErr.fault.after,
+          })
+          if (bridge && auth) {
+            await bridge
+              .request('complete', {
+                page: m.tabHandle,
+                task: t.id,
+                key: auth.key,
+                effect: 'unknown',
+              })
+              .catch(() => {})
+          }
+          const fault = project(
+            new AsideError({
+              ...rawErr.fault,
+              code: 'PROMPT',
+              stage: 'dispatch',
+              effect: 'unknown',
+              next: 'answer',
+              needs: 'answer',
+              page: limitedPage,
+            }),
+            name,
+            { key, receipt, task: t.id, item: m.item, page: limitedPage },
+          )
+          throw new AsideError(fault)
+        }
+
+        // Enforce post-dispatch safety: once dispatched, effect is NEVER 'none'
+        let effect = rawErr.fault.effect
+        if (dispatched && effect === 'none') {
+          effect = 'unknown'
+        }
+        if ((name === 'evaluate' || name === 'run_local') && (rawErr.fault.code === 'SCRIPT_ERROR' || rawErr.fault.code === 'ENCODE_FAILED')) {
+          if (!dispatched) {
+            dispatched = true
+            this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+          }
+          if (effect === 'none') effect = 'unknown'
+        }
+
+        if (bridge && auth) {
+          await bridge
+            .request('complete', {
+              page: m.tabHandle,
+              task: t.id,
+              key: auth.key,
+              effect,
+            })
+            .catch(() => {})
+        }
+
+        // On settled partial with clean failedIndex (no uncertainIndex), advance page so agent can inspect prefix
+        let nextPageForFault: string | undefined
+        if (effect === 'partial' && rawErr.fault.uncertainIndex === undefined) {
+          nextPageForFault = this.mintPage(m)
+        } else if (dispatched && effect === 'unknown') {
+          m.uncertain = true
+          this.retirePage(m)
+        }
+
+        const fault = project(
+          new AsideError({
+            ...rawErr.fault,
+            effect,
+            ...(nextPageForFault ? { page: nextPageForFault } : {}),
+          }),
+          name,
+          {
+            key,
+            receipt,
+            task: t.id,
+            item: m.item,
+            ...(nextPageForFault ? { page: nextPageForFault } : {}),
+            effect,
+          },
+        )
+
+        if (!dispatched && fault.effect === 'none') {
+          this.ledger.releasePredecessorOnNotSent(receipt, { data: fault }, {
+            code: fault.code,
+            stage: fault.stage,
+            next: fault.next,
+          })
+        } else {
+          if (!dispatched) {
+            this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+          }
+          this.ledger.settle(receipt, { data: fault })
+        }
+
+        throw new AsideError(fault)
+      }
+    }
+
+    const job = m.queue.catch(() => {}).then(runOp)
+    m.queue = job.then(
       () => {},
       () => {},
     )
+    t.inflight.add(m.queue)
     try {
-      return await result
+      return await job
     } finally {
       m.waiting--
+      t.inflight.delete(m.queue)
     }
   }
-  private track(t: Task, work: () => Promise<Reply>) {
-    if (t.ended || t.stopping || t.finishing) fail(t.stopping ?? 'TASK_ENDED', 'admit')
-    t.last = Date.now()
-    const result = work()
-    t.inflight.add(result)
-    const release = () => {
-      t.inflight.delete(result)
-      t.last = Date.now()
-    }
-    void result.then(release, release)
-    return result
-  }
-  private readonly janitor = setInterval(() => this.prune(), 30000).unref()
-  private prune() {
-    for (const t of this.tasks.values()) {
-      if (!t.ended && !t.finishing && !t.members.size && !t.inflight.size && Date.now() - t.last > 120000) {
-        t.ended = Date.now()
-        this.ledger.expire(t.id)
-        void t.bridge?.request('finish', { task: t.id }).catch(() => {})
-      }
-      if (t.ended && Date.now() - t.ended > 900000) {
-        for (const map of [this.members, this.views, this.popups])
-          for (const [id, m] of map) if (m.task === t) map.delete(id)
-        this.tasks.delete(t.id)
-      }
-    }
-  }
-  private valid(reply: Reply) {
-    const data = reply.data
-    if ('tab' in data && typeof data.tab === 'string') {
-      const m = this.members.get(data.tab)
-      if (!m || m.lost || m.task.ended) return false
-      if ('view' in data && data.view && data.view !== m.view) return false
-    }
-    return true
-  }
-  async call(c: Command, signal: AbortSignal): Promise<Reply> {
-    guard(signal)
-    this.catalog.state()
-    this.prune()
-    const valid = (r: Reply) => this.valid(r)
-    switch (c.name) {
-      case 'status':
-        return { data: await this.status(c.args, signal) }
-      case 'tabs':
-        return { data: await this.catalog.tabs(c.args) }
-      case 'read': {
-        if (this.readers >= 8) fail('CAPACITY')
-        this.readers++
-        try {
-          return { data: await this.catalog.read(c.args) }
-        } finally {
-          this.readers--
-        }
-      }
-      case 'receipt':
-        return { data: await this.receipt(c.args) }
-      case 'begin': {
-        const t = this.create(c.args)
-        try {
-          if (t.mode === 'daily' && !t.plan.group) await this.pool.prepare()
-          if (t.plan.group?.kind === 'existing') await this.activate(t)
-        } catch (e) {
-          this.tasks.delete(t.id)
-          throw e
-        }
-        return { data: { task: t.id, mode: t.mode, profile: t.profile } }
-      }
-      case 'show': {
-        const a = c.args
-        return this.ledger.run(
-          a.tab,
-          a.op,
-          c,
-          async (r) => {
-            r.state = 'dispatched'
-            try {
-              return { data: await this.show(a, signal) }
-            } finally {
-              if (!this.members.has(a.tab)) this.ledger.expire(a.tab)
-            }
-          },
-          () => true,
-        )
-      }
-      case 'bind': {
-        const { op, source } = c.args
-        const scope = source.task ?? (source.kind === 'tab' ? source.tab : fail('INVALID_ARGUMENT'))
-        return this.ledger.run(
-          scope,
-          op,
-          c,
-          async (r) => {
-            let implicit: Task | undefined
-            try {
-              if (
-                !source.task &&
-                (source.kind !== 'tab' || this.members.has(source.tab) || this.popups.has(source.tab))
-              )
-                fail('INVALID_ARGUMENT')
-              const task = source.task
-                ? this.get(source.task)
-                : (implicit = this.create({ profile: this.catalog.resolve(scope).profile }))
-              return await this.track(task, async () => {
-                r.state = 'dispatched'
-                return { data: await this.acquire(task, source, op, scope, signal) }
-              })
-            } catch (e) {
-              if (implicit) {
-                await implicit.bridge?.request('finish', { task: implicit.id }).catch(() => {})
-                implicit.ended = Date.now()
-              }
-              throw e
-            } finally {
-              if (!source.task && !this.members.has(scope)) this.ledger.expire(scope)
-            }
-          },
-          valid,
-        )
-      }
-      case 'group': {
-        const a = c.args,
-          t = this.get(a.task)
-        return this.ledger.run(
-          t.id,
-          a.op,
-          c,
-          async (r) =>
-            this.track(t, () => {
-              const prior = a.action.kind === 'seal' ? [...t.inflight] : []
-              const work = t.layout.then(async () => {
-                await Promise.allSettled(prior)
-                guard(signal)
-                r.state = 'dispatched'
-                return { data: await this.group(t, a, signal) }
-              })
-              t.layout = work.then(
-                () => {},
-                () => {},
-              )
-              return work
-            }),
-          valid,
-        )
-      }
-      case 'end': {
-        const a = c.args,
-          t = this.get(a.task)
-        return this.ledger.run(
-          t.id,
-          a.op,
-          c,
-          async (r) => {
-            r.state = 'dispatched'
-            return { data: await this.end(t, { ...a, op: r.op }) }
-          },
-          () => true,
-          a.action.kind === 'stop',
-        )
-      }
-      default: {
-        const a = c.args
-        const m = 'tab' in a ? this.members.get(a.tab) : this.views.get(a.view)
-        if (!m) fail('STALE_REF', 'route')
-        const op = 'op' in a ? a.op : a.save?.op
-        const execute = (r: Receipt) => this.track(m.task, () => this.page(m, c, signal, r))
-        return op ? this.ledger.run(m.task.id, op, c, execute, valid) : execute(transient())
-      }
-    }
-  }
-  async close() {
+
+  // --- Clean Shutdown ---
+
+  async close(): Promise<void> {
+    if (this.closed) return
     this.closed = true
-    clearInterval(this.janitor)
+    const closeOps: Array<Promise<unknown>> = []
+    for (const t of this.tasks.values()) {
+      t.stopping = 'STOPPED'
+      t.stopEpoch++
+      for (const wake of t.eventWaiters) wake()
+      if (t.isolatedWorker) {
+        const w = t.isolatedWorker
+        t.isolatedWorker = undefined
+        closeOps.push(w.close().catch(() => {}))
+      }
+      for (const m of t.members.values()) {
+        if (m.mode === 'daily' && m.worker) {
+          const w = m.worker
+          m.worker = undefined
+          closeOps.push(
+            w
+              .release(m.item, true)
+              .catch(() => {})
+              .then(() => this.pool.release(w))
+              .catch(() => {}),
+          )
+        }
+      }
+    }
+    await Promise.all(closeOps)
+    await this.pool.close().catch(() => {})
     this.catalog.close()
-    await this.pool.close()
-    const workers = new Set([...this.members.values()].map((m) => m.worker))
-    await Promise.allSettled([...workers].map((w) => w?.close()))
+    this.ledger.artifacts.clear()
   }
 }

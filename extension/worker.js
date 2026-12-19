@@ -11,6 +11,7 @@ import {
   lookup,
   issueCandidate,
   versions,
+  getLayoutRevision,
   displayUrl,
   documentFor,
   inventory,
@@ -25,14 +26,20 @@ import {
   group,
   acquire,
   keep,
+  deliverTask,
   release,
   end,
   lose,
+  fenceStop,
   observeLayout,
   describe,
   show,
   observedScroll,
   downgrade,
+  syncWitness,
+  recordWitnessEvent,
+  assertCurrentTab,
+  safeRemoveTab,
 } from './layout.js'
 import { route, generation, recovered } from './session.js'
 
@@ -72,49 +79,153 @@ function drop(sid) {
   for (const x of leases.values()) if (x.reading && (!sid || x.task.sid === sid)) x.task.stopping = true
   for (const task of tasks.values()) if (!sid || task.sid === sid) void end(task, true, 'CONNECTION_LOST')
 }
-const proofState = (x, t) =>
-  [x.task.revision, versions.get(x.id), t.windowId, t.groupId, t.index, t.pinned].join('/')
+const READ_ONLY_OBSERVE_TOOLS = new Set([
+  'inspect',
+  'logs',
+  'storage',
+  'verify',
+  'wait',
+  'snapshot',
+  'trace',
+])
 const protectedTab = (x, t) =>
   x.touched ||
   t.pinned ||
   x.keptGroup ||
   x.dialog ||
+  x.beforeunloadPending ||
+  x.beforeunloadDismissed ||
   x.uncertain ||
   x.pending ||
   x.action ||
   x.task.sealed ||
+  x.humanActive ||
   splitTab(t)
 function splitTab(t) {
   return t.splitViewId !== undefined && t.splitViewId !== -1
 }
+function isCleanForClose(x, t, witness) {
+  return !!(
+    !protectedTab(x, t) &&
+    x.source !== 'borrowed' &&
+    x.fromCreation &&
+    !x.exposed &&
+    !x.viewed &&
+    !x.dirty &&
+    !x.userEdited &&
+    !x.foreignEdit &&
+    witness?.ok &&
+    witness.allFrames &&
+    !witness.beforeunload &&
+    !witness.humanActive &&
+    witness.edits === x.agentWitnessEdits
+  )
+}
+function proofMatches(proof, x, t, doc, witness, now) {
+  return !!(
+    proof &&
+    now >= proof.issuedAt &&
+    now < proof.expires &&
+    proof.expires - proof.issuedAt <= 30000 &&
+    proof.tabId === x.id &&
+    proof.documentId === doc?.documentId &&
+    proof.url === t.url &&
+    proof.revision === x.task.revision &&
+    proof.navVersion === (versions.get(x.id) || 0) &&
+    proof.editEpoch === x.editEpoch &&
+    proof.witnessEdits === witness.edits &&
+    proof.stopEpoch === x.stopEpoch &&
+    proof.taskStopEpoch === x.task.stopEpoch &&
+    proof.windowId === t.windowId &&
+    proof.groupId === t.groupId &&
+    proof.index === t.index &&
+    proof.pinned === t.pinned
+  )
+}
 
-async function report(task) {
+async function report(task, a = {}) {
   const members = [],
     popups = []
+  const proofTargets =
+    a.proofFor === undefined ? null : new Set(Array.isArray(a.proofFor) ? a.proofFor : [a.proofFor])
   for (const x of task.members.values()) {
     if (x.done) continue
     const tab = await current(x)
     const frame = await documentFor(x.id)
+    const witness = await syncWitness(x, tab)
     check(x)
-    if (!protectedTab(x, tab) && frame?.documentId) {
-      const state = proofState(x, tab)
-      if (
-        !x.proof ||
-        state !== x.proof.state ||
-        x.proof.expires < Date.now() ||
-        x.proof.document !== frame.documentId
-      )
-        x.proof = { key: 'proof_' + uuid(), state, document: frame.documentId, expires: Date.now() + 30000 }
-    } else x.proof = undefined
+    const clean = isCleanForClose(x, tab, witness)
+    const requested =
+      proofTargets !== null &&
+      (proofTargets.has(x.member) || proofTargets.has(x.page) || proofTargets.has(x.id))
+    const canIssueProof =
+      !!frame?.documentId &&
+      !x.task.sealed &&
+      !x.pending &&
+      !x.action &&
+      !x.dialog &&
+      !x.beforeunloadPending &&
+      (requested || clean)
+    const now = Date.now()
+    if (canIssueProof) {
+      if (!proofMatches(x.proof, x, tab, frame, witness, now)) {
+        x.proof = {
+          key: 'proof_' + uuid(),
+          tabId: x.id,
+          documentId: frame.documentId,
+          url: tab.url,
+          revision: x.task.revision,
+          navVersion: versions.get(x.id) || 0,
+          editEpoch: x.editEpoch,
+          layoutRevision: getLayoutRevision(),
+          stopEpoch: x.stopEpoch,
+          taskStopEpoch: x.task.stopEpoch,
+          witnessEdits: witness.edits,
+          windowId: tab.windowId,
+          groupId: tab.groupId,
+          index: tab.index,
+          pinned: tab.pinned,
+          issuedAt: now,
+          expires: now + 30000,
+        }
+      }
+    } else if (!requested) x.proof = undefined
     members.push({
       ...describe(x),
       groupId: tab.groupId,
       windowId: tab.windowId,
+      index: tab.index,
+      pinned: tab.pinned,
       active: tab.active,
       title: tab.title,
       url: displayUrl(tab.url),
       document: frame?.documentId,
+      documentId: frame?.documentId,
+      revision: x.task.revision,
+      layoutRevision: getLayoutRevision(),
+      editEpoch: x.editEpoch,
+      stopEpoch: x.stopEpoch,
+      dirty: !!x.dirty,
+      userEdited: !!x.userEdited,
+      exposed: !!(x.exposed || x.viewed),
+      humanActive: !!x.humanActive,
+      dialog: !!x.dialog,
+      pendingPrompt: !!(x.dialog || x.beforeunloadPending),
+      beforeunloadDismissed: !!x.beforeunloadDismissed,
+      borrowed: x.source === 'borrowed',
+      clean,
       closeProof: x.proof?.key,
+      closeProofMeta: x.proof
+        ? {
+            tabId: x.proof.tabId,
+            documentId: x.proof.documentId,
+            revision: x.proof.revision,
+            editEpoch: x.proof.editEpoch,
+            layoutRevision: x.proof.layoutRevision,
+            issuedAt: x.proof.issuedAt,
+            expires: x.proof.expires,
+          }
+        : undefined,
     })
     for (const [id, p] of x.popups) {
       if (leases.has(id) || p.at + 120000 < Date.now()) continue
@@ -128,18 +239,29 @@ async function report(task) {
       }
       popups.push({
         opener: x.page,
+        openerItem: x.member,
         tabId: id,
         window: popup.windowId,
         title: popup.title,
         url: displayUrl(popup.url),
         document,
-        originOp: p.op,
         candidate: p.key,
+        ...(p.confirmed && p.originKey
+          ? { originKey: p.originKey, originOp: p.originKey }
+          : { reason: 'ORIGIN_UNCONFIRMED', gaps: ['ORIGIN_UNCONFIRMED'] }),
       })
     }
   }
   taskFor(task.sid, task.id)
-  return { members, popups, released: [...task.history.values()], sealed: !!task.sealed }
+  return {
+    members,
+    popups,
+    released: [...task.history.values()],
+    sealed: !!task.sealed,
+    revision: task.revision,
+    layoutRevision: getLayoutRevision(),
+    stopEpoch: task.stopEpoch,
+  }
 }
 
 async function execute(sid, op, a, respond) {
@@ -154,6 +276,7 @@ async function execute(sid, op, a, respond) {
       return begin(sid, a, respond, badge)
     case 'show':
       return show(sid, a)
+    case 'go':
     case 'navigate':
     case 'reset': {
       const x = mine(sid, a.page)
@@ -168,7 +291,8 @@ async function execute(sid, op, a, respond) {
         await chrome.debugger.sendCommand({ tabId: x.id }, 'Emulation.clearDeviceMetricsOverride')
         return {}
       }
-      if (op !== 'navigate' || x.action.tool !== 'navigate' || !ordinary(a.url)) fail('DENIED')
+      if (!['go', 'navigate'].includes(op) || !['go', 'navigate'].includes(x.action.tool) || !ordinary(a.url))
+        fail('DENIED')
       await chrome.tabs.update(x.id, { url: a.url })
       return ready(x)
     }
@@ -182,6 +306,7 @@ async function execute(sid, op, a, respond) {
         now.url !== x.location.url
       )
         fail('TARGET_CHANGED')
+      if (x.requireCurrent) await assertCurrentTab(x)
       check(x)
       if (x.openedFrom) {
         check(x.openedFrom)
@@ -204,7 +329,7 @@ async function execute(sid, op, a, respond) {
       check(x)
       if (x.task.id !== a.task || x.action || x.pending) fail('BUSY')
       if (!ordinary(t.url) && t.url !== 'about:blank') fail('RESTRICTED_TARGET')
-      if (x.dialog && a.tool !== 'respond') fail('DIALOG_PENDING')
+      if (x.dialog && a.tool !== 'answer') fail('DIALOG_PENDING')
       if (!a.readOnly && (x.task.sealed || x.uncertain)) fail(x.task.sealed ? 'SEALED' : 'OUTCOME_UNKNOWN')
       if (a.generation && a.generation !== generation(x)) fail('STALE_REF')
       if (a.cancelled()) fail('CANCELLED')
@@ -213,6 +338,7 @@ async function execute(sid, op, a, respond) {
         request: a.request,
         op: a.op,
         tool: a.tool,
+        readOnly: !!a.readOnly,
         generation: generation(x),
         expires: performance.now() + a.budget,
       }
@@ -223,10 +349,11 @@ async function execute(sid, op, a, respond) {
       if (x.task.id !== a.task || x.action?.key !== a.key) fail('STALE_REF')
       if (a.effect === 'unknown') x.uncertain = true
       if (x.action.op) x.lastOp = x.action.op
-      const { tool } = x.action
+      const { tool, readOnly } = x.action
       x.action = undefined
+      if (!x.dialog) await syncWitness(x, undefined, { afterAgentAction: !readOnly })
       // Pure observations must not claim any intervening user scroll as our own.
-      if (!x.dialog && tool !== 'snapshot' && tool !== 'trace') await observedScroll(x)
+      if (!x.dialog && !READ_ONLY_OBSERVE_TOOLS.has(tool)) await observedScroll(x)
       check(x)
       return { generation: generation(x), hasPopup: x.popups.size > 0 }
     }
@@ -235,48 +362,100 @@ async function execute(sid, op, a, respond) {
   if (task.sealed && !['finish', 'release', 'abort', 'status'].includes(op)) fail('SEALED')
   switch (op) {
     case 'status':
-      return report(task)
+      return report(task, a)
+    case 'close':
     case 'closeTab': {
-      const x = mine(sid, a.page)
+      const x = a.page
+        ? mine(sid, a.page)
+        : task.members.get(a.member ?? a.item)
+      check(x)
       if (x.task !== task) fail('STALE')
       const proof = x.proof
       x.proof = undefined
-      const doc = await documentFor(x.id)
-      const t = await current(x)
+      const [doc, t] = await Promise.all([documentFor(x.id), current(x)])
+      const witness = await syncWitness(x, t)
+      check(x)
+      if (a.cancelled()) fail('CANCELLED')
+      const ticket = a.closeProof ?? a.proof
+      const now = Date.now()
+      if (!proof || !ticket || proof.key !== ticket || !proofMatches(proof, x, t, doc, witness, now))
+        fail('STALE_PROOF')
       if (
-        !proof ||
-        proof.key !== a.closeProof ||
-        proof.expires < Date.now() ||
-        doc?.documentId !== proof.document ||
-        protectedTab(x, t) ||
-        proof.state !== proofState(x, t) ||
-        a.cancelled()
+        x.dialog ||
+        x.beforeunloadPending ||
+        x.beforeunloadDismissed ||
+        x.humanActive ||
+        x.task.sealed ||
+        x.pending ||
+        x.action ||
+        x.uncertain ||
+        x.keptGroup ||
+        t.pinned ||
+        splitTab(t) ||
+        x.touched ||
+        !witness.ok ||
+        !witness.allFrames ||
+        witness.beforeunload
       )
-        fail('TAB_PROTECTED')
-      await chrome.tabs.remove(x.id)
-      if (await lookup(x.id)) fail('OUTCOME_UNKNOWN')
+        fail(x.dialog || x.beforeunloadPending ? 'DIALOG_PENDING' : 'PROTECTED')
+      const clean = isCleanForClose(x, t, witness)
+      if (!clean) {
+        const ap = a.approval
+        const approved = !!(
+          ap &&
+          ap.userConfirmed === true &&
+          ap.forProof === ticket &&
+          ap.purpose === 'discard-this-page' &&
+          (!a.op || !ap.intent || ap.intent === a.op) &&
+          Number.isSafeInteger(ap.issued) &&
+          Number.isSafeInteger(ap.expires) &&
+          ap.issued >= proof.issuedAt &&
+          now >= ap.issued &&
+          now < ap.expires &&
+          ap.expires - ap.issued <= 30000
+        )
+        if (!approved) fail('PROTECTED')
+      }
+      const removed = await safeRemoveTab(x, a)
+      if (!removed.closed) {
+        const retained = {
+          ...describe(x),
+          retained: true,
+          detached: false,
+          disposition: 'retained',
+          reason: removed.reason,
+        }
+        throw Object.assign(
+          new Error(removed.uncertain ? 'OUTCOME_UNKNOWN' : removed.reason || 'PROTECTED'),
+          { retained },
+        )
+      }
       const result = await (x.done ?? lose(x.id, 'TARGET_CLOSED'))
       return { ...result, disposition: 'closed', retained: false }
     }
+    case 'attach':
     case 'claim':
     case 'open':
-      return acquire(task, a, op)
+      return acquire(task, a, op === 'attach' ? 'claim' : op)
     case 'group':
       return group(task, a)
+    case 'deliver':
+      return deliverTask(task, a)
     case 'keep':
       return keep(task, a)
     case 'finish':
       return end(task, false)
     case 'release':
     case 'abort': {
-      const x = task.members.get(a.member)
+      const ref = a.member ?? a.item
+      const x = task.members.get(ref)
       if (op === 'abort') {
         if (x?.done) return x.done
-        if (!x && task.history.has(a.member)) return task.history.get(a.member)
+        if (!x && task.history.has(ref)) return task.history.get(ref)
       }
       check(x)
       if (op === 'abort' && a.preserveMember) return downgrade(x)
-      return release(x, op === 'abort' && x.source !== 'borrowed')
+      return release(x, op === 'abort' && x.source !== 'borrowed', { closeTemporary: false })
     }
     default:
       fail('DENIED')
@@ -341,7 +520,8 @@ async function dispatch(m, connection) {
     let result
     if (stopNow) {
       const task = taskFor(sid, a.task)
-      result = await stop(task, a.member)
+      // Immediately advance stopEpoch & close CDP channels synchronously before any async work.
+      result = await stop(task, a.member ?? a.item)
     }
     if (a.op) {
       key = await receiptKey(a)
@@ -378,7 +558,7 @@ async function dispatch(m, connection) {
       if (a.cancelled()) fail('CANCELLED')
       result = await execute(sid, op, a, respond)
     }
-    if (key && !['open', 'claim', 'action'].includes(op)) {
+    if (key && !['open', 'claim', 'attach', 'action'].includes(op)) {
       const extra = {
         effect: a.effect ?? (result.shown === false ? 'partial' : 'done'),
         cause: a.cause,
@@ -386,41 +566,67 @@ async function dispatch(m, connection) {
         completed: a.completed,
       }
       if (op === 'abort') extra.effect = a.effect ?? 'none'
-      if (result.pages && ['stop', 'finish'].includes(op))
+      if (result.pages && ['stop', 'finish', 'deliver', 'keep'].includes(op))
         extra.report = {
           pages: result.pages.map(disposition),
           delivered: result.delivered,
-          unmanaged: result.unmanaged?.map((p) => ({ tabId: p.tabId, window: p.windowId, group: p.groupId })),
+          unmanaged: result.unmanaged?.map((p) => ({
+            tabId: p.tabId,
+            window: p.windowId ?? p.window,
+            group: p.groupId ?? p.group,
+          })),
         }
-      else if (['release', 'abort', 'closeTab', 'stop'].includes(op))
+      else if (['release', 'abort', 'closeTab', 'close', 'stop'].includes(op))
         extra.report = { pages: [disposition(result)] }
       await record(key, 'settled', extra)
     }
     respond({ sid, id, value: result })
   } catch (error) {
     const code = cleanError(error)
-    if (key && owns && !['OP_CONFLICT', 'STALE'].includes(code) && !pendingRevoke)
-      await record(key, 'settled', {
+    if (key && owns && !['OP_CONFLICT', 'STALE'].includes(code) && !pendingRevoke) {
+      const failedExtra = {
         cause: code,
         effect: code === 'OUTCOME_UNKNOWN' ? 'unknown' : 'none',
         stage: op,
-      }).catch(() => {})
+      }
+      if (error.retained) {
+        failedExtra.report = error.retained.pages
+          ? {
+              pages: error.retained.pages.map(disposition),
+              delivered: error.retained.delivered,
+              unmanaged: error.retained.unmanaged?.map((p) => ({
+                tabId: p.tabId,
+                window: p.windowId ?? p.window,
+                group: p.groupId ?? p.group,
+              })),
+            }
+          : { pages: [disposition(error.retained)] }
+      }
+      await record(key, 'settled', failedExtra).catch(() => {})
+    }
     respond({ sid, id, error: code, retained: error.retained })
   } finally {
     if (owns) running.delete(key)
   }
 }
 
-function stop(task, member) {
-  if (!member)
+function stop(task, memberRef) {
+  if (!memberRef) {
+    fenceStop(task)
     return end(task, true, 'USER_STOPPED').then((result) => ({
       ...result,
       stopped: true,
+      stopEpoch: task.stopEpoch,
       reason: 'USER_STOPPED',
     }))
-  const x = task.members.get(member)
-  if (!x) fail('STALE')
-  return lose(x.id, 'USER_STOPPED').then((result) => ({ ...result, stopped: true, reason: 'USER_STOPPED' }))
+  }
+  const x = fenceStop(task, memberRef)
+  return lose(x.id, 'USER_STOPPED').then((result) => ({
+    ...result,
+    stopped: true,
+    stopEpoch: x.stopEpoch,
+    reason: 'USER_STOPPED',
+  }))
 }
 
 function badge() {
@@ -558,6 +764,10 @@ async function panel(m) {
   }
 }
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  if (sender.id === chrome.runtime.id && sender.tab?.id !== undefined && m?.asideWitness) {
+    recordWitnessEvent(sender.tab.id, m)
+    return
+  }
   if (sender.url !== chrome.runtime.getURL('popup.html')) return
   void panel(m).then(reply)
   return true
