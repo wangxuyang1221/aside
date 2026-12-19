@@ -37,8 +37,9 @@ export function cases(root){
    const all=Object.fromEntries(fields.map(([k,x])=>[k,pick(k,x)]))
    const keys=new Set(schema.required??[])
    for(const [k] of fields)if(keys.size<(schema.minProperties??0))keys.add(k)
-   const minimum=Object.fromEntries([...keys].map(k=>[k,all[k]]))
-   const values=[minimum,all]
+   const alternatives=schema.anyOf??[{required:[]}]
+   const values=alternatives.map(({required})=>Object.fromEntries([...keys,...required].map(k=>[k,all[k]])))
+   values.push(all)
    for(const [k,opts] of fields)for(const val of opts){
      const object={...all,[k]:val}
      if(object.format==='png')delete object.quality
@@ -59,6 +60,9 @@ const invalid=[
  ['fill',{...W,target:'#pass',value:{grant:'TEST',typing:false,clearFirst:true}}],
  ['inspect',{page:'x',when:{conditions:[]}}],['inspect',{page:'x',cursor:'1',when:{conditions:[{text:'done'}]}}],
  ['inspect',{page:'x',kind:'exists',target:'#w',when:{conditions:[{role:'button'}]}}],
+ ...[[],['a','a'],Array.from({length:17},(_,i)=>String(i))].map(append=>['group',{key:'k',existing:'g',append}]),
+ ['group',{...T,change:{keep:'i'},existing:'g',append:['a']}],
+ ['group',{key:'k',append:['a']}],['group',{key:'k',existing:'g'}],
  ['group',{...T,change:{update:{name:'x'.repeat(101)}}}],
  ['open',{}],['open',{...W,mode:'daily'}],['open',{key:'K',mode:'isolated',window:1}],['open',{key:'k',url:'file:///tmp/demo'}],
  ['begin',{key:'k',mode:'incognito',group:{none:true}}],['attach',{key:'x'}],['tabs',{cursor:'C',query:'u'}],['tabs',{limit:0}],
@@ -114,6 +118,7 @@ const valid=[
  ['export_file',{key:'k',artifact:'cached',format:'aria-yaml'}],
  ['begin',{key:'k',mode:'incognito',group:{existing:'G'}}],
  ['group',{...T,change:{update:{name:''}}}],
+ ['group',{key:'k',existing:'g',append:['a','b'],moveWindow:true,permanent:false}],
  ['attach',{key:'C',tab:'old',requireCurrent:true}],
  ['fill',{...W,target:'#pass',value:{grant:'TEST',typing:true,clearFirst:true}}],
  ['inspect',{page:'p',when:{match:'any',conditions:[{role:'button'},{text:'Ship'},{gone:'Loading'}]}}],
@@ -186,6 +191,13 @@ export function check(){
  const inspect={ok:true,page:'P',version:'v'}
  for(const kind of ['tree','exists','diff','text','links'])assert(!outputs.get('inspect')({...inspect,kind}))
  assert(outputs.get('inspect')({...inspect,kind:'exists',exists:false}))
+ const tree={...inspect,kind:'tree',nodes:[{role:'iframe',childFrame:'F'}]}
+ const gap={code:'FRAME_UNAVAILABLE',reason:'probe_failed'}
+ const fragment={part:'node',index:0,offset:0,data:'{',last:false}
+ assert(outputs.get('inspect')({...tree,frameGaps:[{...gap,frame:'F'}],fragments:[fragment]}))
+ for(const invalid of [{frameGaps:[gap]},{nodes:[{role:'iframe',childFrame:''}]},{fragments:[fragment,fragment]},
+   {fragments:[{...fragment,data:''}]},{fragments:[{...fragment,offset:-1}]}])
+   assert(!outputs.get('inspect')({...tree,...invalid}))
  assert(!outputs.get('verify')({ok:true,kind:'locator',matched:true}))
  assert(outputs.get('verify')({ok:true,kind:'check',matched:false}))
  assert(outputs.get('show')({ok:true,key:'k',receipt:'rc',effect:'done',active:true,shown:true,focused:true,tabId:5,window:2,state:'normal',at:1797635816134}))

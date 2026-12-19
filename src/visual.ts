@@ -3,7 +3,7 @@
 
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { JSHandle } from 'playwright-core'
+import type { ElementHandle, JSHandle } from 'playwright-core'
 import { fail, guard, token } from './errors.js'
 import { Observations, type NodeTarget } from './observe.js'
 import type { FocusInfo } from './tools.js'
@@ -91,6 +91,14 @@ type StoredPhoto = ImageGeometrySnapshot & {
   raw: Buffer
 }
 
+export type PreparedScreenshot = {
+  options: ScreenshotOptions
+  stamp: string
+  geometry: ViewportGeometry
+  handle?: ElementHandle<Element>
+  baseline?: { base: StoredPhoto; region: Rect }
+}
+
 const MAX_IMAGES = 16
 const IMAGE_TTL_MS = 90_000
 const MAX_PIXELS = 12_000_000
@@ -120,7 +128,27 @@ function geometriesEqual(a: ViewportGeometry, b: ViewportGeometry): boolean {
   )
 }
 
-function assertRectWithin(width: number, height: number, r: Rect, stage = 'validate'): void {
+// A plain viewport has no fixed coordinates. Chrome can resize it as the
+// debugger notice appears on a newly attached tab.
+function liveViewport(options: ScreenshotOptions): boolean {
+  return (options.area ?? 'viewport') === 'viewport' && !options.after
+}
+
+function matchesPreparation(options: ScreenshotOptions, a: ViewportGeometry, b: ViewportGeometry): boolean {
+  return liveViewport(options)
+    ? a.document === b.document && a.emulateEpoch === b.emulateEpoch
+    : geometriesEqual(a, b)
+}
+
+function checkPixels(w: number, h: number, dpr: number, scale?: ScreenshotOptions['scale']): void {
+  if (![w, h, dpr].every(n => Number.isFinite(n) && n > 0)) fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+  const ratio = scale === 'device' ? dpr : 1
+  if (Math.floor(w * ratio) * Math.floor(h * ratio) > MAX_PIXELS) {
+    fail('OVER_BUDGET', 'validate', 'none', 'fix', { reason: 'Reduce the capture area or scale to at most 12000000 pixels.' })
+  }
+}
+
+function assertRectWithin(width: number, height: number, r: Rect, label = 'image region', units = 'image pixels'): void {
   if (
     !Number.isFinite(r.x) ||
     !Number.isFinite(r.y) ||
@@ -133,7 +161,17 @@ function assertRectWithin(width: number, height: number, r: Rect, stage = 'valid
     r.x + r.w > width ||
     r.y + r.h > height
   ) {
-    fail('INVALID_ARGUMENT', stage, 'none', 'fix', { reason: 'rectangle is degenerate or out of bounds' })
+    const x = Number.isFinite(r.x) ? Math.min(Math.max(r.x, 0), width - 1) : 0
+    const y = Number.isFinite(r.y) ? Math.min(Math.max(r.y, 0), height - 1) : 0
+    const w = Math.min(width - x, r.w > 0 ? r.w : 1)
+    const h = Math.min(height - y, r.h > 0 ? r.h : 1)
+    const axes = [
+      r.x + r.w > width && `x+w=${r.x + r.w} > ${width}`,
+      r.y + r.h > height && `y+h=${r.y + r.h} > ${height}`,
+    ].filter(Boolean).join(', ') || 'invalid origin or size'
+    fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', {
+      reason: `${label} exceeds the ${width}x${height} ${units} (${axes}). At (${x},${y}) use w <= ${width - x} and h <= ${height - y}. Try x=${x} y=${y} w=${w} h=${h}.`,
+    })
   }
 }
 
@@ -317,21 +355,25 @@ export class Visual {
     scale: 'css' | 'device',
     omitBackground: boolean,
     signal?: AbortSignal,
+    prepared?: PreparedScreenshot,
   ): Promise<StoredPhoto> {
     const page = this.obs.page
+    const handle = prepared?.handle
     const isClip = typeof area === 'object' && area !== null && 'clip' in area
     const isTarget = typeof area === 'object' && area !== null && 'target' in area
     const isFull = area === 'full'
 
-    const resolvedTarget = isTarget ? await this.obs.resolveTarget(area.target, { signal }) : undefined
+    if (signal) guard(signal)
+    if (isTarget && !handle) fail('STALE_TARGET', 'locate', 'unknown', 'outcome')
     const before = await this.readGeometry()
 
     let clipRect: Rect
     if (isClip) {
-      assertRectWithin(before.viewportW, before.viewportH, area.clip, 'validate')
+      assertRectWithin(before.viewportW, before.viewportH, area.clip, 'area.clip', 'CSS px viewport')
       clipRect = { x: area.clip.x, y: area.clip.y, w: area.clip.w, h: area.clip.h }
     } else {
       clipRect = { x: 0, y: 0, w: before.viewportW, h: before.viewportH }
+      if (!isFull && !isTarget) checkPixels(clipRect.w, clipRect.h, before.dpr, scale)
     }
 
     const mask = page.frames().map((f) => f.locator(this.obs.maskedFields))
@@ -344,8 +386,8 @@ export class Visual {
       timeout: 5000,
     }
 
-    const png = resolvedTarget
-      ? await resolvedTarget.locator.screenshot(shotOptions)
+    const png = handle
+      ? await handle.screenshot(shotOptions)
       : await page.screenshot({
           ...shotOptions,
           fullPage: isFull,
@@ -361,6 +403,11 @@ export class Visual {
     const { default: sharp } = await import('sharp')
     const raw = await sharp(png).removeAlpha().greyscale().raw().toBuffer()
     const after = await this.readGeometry()
+    const resized = before.viewportW !== after.viewportW || before.viewportH !== after.viewportH ||
+      before.dpr !== after.dpr || before.visualScale !== after.visualScale
+    if (resized && !(prepared && liveViewport(prepared.options))) {
+      fail('GEOMETRY_CHANGED', 'dispatch', 'unknown', 'outcome')
+    }
 
     const pointable =
       !isFull &&
@@ -395,7 +442,13 @@ export class Visual {
     return this.captureRaw(area, base.scale, false, signal)
   }
 
-  async screenshot(options: ScreenshotOptions = {}, signal?: AbortSignal): Promise<ScreenshotResult> {
+  async prepareScreenshot(options: ScreenshotOptions = {}, signal?: AbortSignal): Promise<PreparedScreenshot> {
+    if (signal) guard(signal)
+    const ms = options.after?.ms ?? 3000
+    if (!['css', 'device'].includes(options.scale ?? 'css') ||
+        !['png', 'jpeg', 'webp'].includes(options.format ?? 'png') ||
+        [options.inline, options.omitBackground].some(v => v !== undefined && typeof v !== 'boolean') ||
+        !Number.isInteger(ms) || ms < 1 || ms > 30000) fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
     const format = options.format ?? 'png'
     if (options.quality !== undefined && format === 'png') {
       fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'quality is only supported for jpeg and webp' })
@@ -408,21 +461,58 @@ export class Visual {
       fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'grid must be an integer between 20 and 400' })
     }
 
-    const scale = options.scale ?? 'css'
-    const omitBackground = Boolean(options.omitBackground)
     const stamp = this.obs.stamp
-    let change: 'none' | 'changing' | 'settled' | undefined
+    const area = options.area ?? 'viewport'
+    const target = typeof area === 'object' && 'target' in area
+      ? await this.obs.resolveTarget(area.target, { signal }) : undefined
+    const handle = await target?.locator.elementHandle({ timeout: 2000 })
+    if (target && !handle) fail('STALE_TARGET', 'locate', 'none', 'inspect')
+    try {
+      const geometry = await this.readGeometry()
+      const { viewportW, viewportH, dpr } = geometry
+      if (typeof area === 'object' && 'clip' in area) {
+        assertRectWithin(viewportW, viewportH, area.clip, 'area.clip', 'CSS px viewport')
+        checkPixels(area.clip.w, area.clip.h, dpr, options.scale)
+      } else if (handle) {
+        const box = await handle.boundingBox()
+        if (!box) fail('STALE_TARGET', 'locate', 'none', 'inspect')
+        checkPixels(box.width, box.height, dpr, options.scale)
+      } else if (area === 'full') {
+        const size = await this.obs.page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight])
+        checkPixels(Math.max(viewportW, size[0]), Math.max(viewportH, size[1]), dpr, options.scale)
+      } else checkPixels(viewportW, viewportH, dpr, options.scale)
 
-    if (options.after) {
-      const base = this.receiptBaselines.get(options.after.receipt)
-      if (!base) {
-        fail('IMAGE_CHANGED', 'locate', 'none', 'inspect', {
-          reason: 'no baseline screenshot recorded for the supplied receipt',
-        })
+      let baseline: PreparedScreenshot['baseline']
+      if (options.after) {
+        const base = this.receiptBaselines.get(options.after.receipt)
+        if (!base) fail('IMAGE_CHANGED', 'locate', 'none', 'inspect', { reason: 'No baseline screenshot for that receipt.' })
+        const region = options.after.region ?? { x: 0, y: 0, w: base.width, h: base.height }
+        assertRectWithin(base.width, base.height, region, 'after.region', 'baseline image pixels')
+        if (base.clipped) assertRectWithin(viewportW, viewportH, base.clip, 'baseline clip', 'CSS px viewport')
+        checkPixels(base.clipped ? base.clip.w : viewportW, base.clipped ? base.clip.h : viewportH, dpr, base.scale)
+        baseline = { base, region }
       }
-      const region = options.after.region ?? { x: 0, y: 0, w: base.width, h: base.height }
-      assertRectWithin(base.width, base.height, region, 'validate')
+      if (target && handle) await this.obs.verifyElementWitness(handle, target.witness, { frame: target.frame })
+      if (!matchesPreparation(options, geometry, await this.readGeometry()) || stamp !== this.obs.stamp) {
+        fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect')
+      }
+      if (signal) guard(signal)
+      return { stamp, geometry, options, handle, baseline }
+    } catch (error) {
+      await handle?.dispose().catch(() => {})
+      throw error
+    }
+  }
 
+  async capturePrepared(prepared: PreparedScreenshot, signal?: AbortSignal): Promise<ScreenshotResult> {
+    const { options, stamp, geometry, baseline } = prepared
+    const { format = 'png', quality, scale = 'css', omitBackground = false } = options
+    if (!matchesPreparation(options, geometry, await this.readGeometry()) || stamp !== this.obs.stamp) {
+      fail('GEOMETRY_CHANGED', 'dispatch', 'unknown', 'outcome')
+    }
+    let change: ScreenshotResult['change']
+    if (baseline && options.after) {
+      const { base, region } = baseline
       let last = base
       let quietSince = 0
       change = 'none'
@@ -452,10 +542,10 @@ export class Visual {
     this.disposeEvidence()
     this.evidence = await this.obs.page.evaluateHandle(installScreenEvidence).catch(() => undefined)
 
-    let photo = await this.captureRaw(options.area, scale, omitBackground, signal)
+    let photo = await this.captureRaw(options.area, scale, omitBackground, signal, prepared)
     if (!photo.pointable && (!options.area || options.area === 'viewport')) {
       const liveGeom = await this.readGeometry()
-      if (!geometriesEqual(photo, liveGeom)) {
+      if (stamp === this.obs.stamp && geometry.emulateEpoch === liveGeom.emulateEpoch && !geometriesEqual(photo, liveGeom)) {
         this.disposeEvidence()
         this.evidence = await this.obs.page.evaluateHandle(installScreenEvidence).catch(() => undefined)
         photo = await this.captureRaw(options.area, scale, omitBackground, signal)
@@ -537,7 +627,7 @@ export class Visual {
       w: Math.min(photo.width, x + 64) - Math.max(0, x - 64),
       h: Math.min(photo.height, y + 24) - Math.max(0, y - 24),
     }
-    assertRectWithin(photo.width, photo.height, r, 'validate')
+    assertRectWithin(photo.width, photo.height, r)
     if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) {
       fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'point lies outside the specified region' })
     }

@@ -22,6 +22,9 @@ import {
 } from './state.js'
 import {
   begin,
+  prepareAppend,
+  commitAppend,
+  discardAppend,
   taskFor,
   group,
   acquire,
@@ -268,7 +271,7 @@ async function report(task, a = {}) {
 async function execute(sid, op, a, respond) {
   switch (op) {
     case 'features':
-      return { online: true, incognito: await chrome.extension.isAllowedIncognitoAccess() }
+      return { online: true, orderedAppend: true, incognito: await chrome.extension.isAllowedIncognitoAccess() }
     case 'find':
       return inventory(sid)
     case 'read':
@@ -290,6 +293,7 @@ async function execute(sid, op, a, respond) {
         fail('STALE_REF')
       if (op === 'reset' && x.action.tool === 'emulate') {
         await chrome.debugger.sendCommand({ tabId: x.id }, 'Emulation.clearDeviceMetricsOverride')
+        x.channel.emulated = false
         return {}
       }
       if (!['go', 'navigate'].includes(op) || !['go', 'navigate'].includes(x.action.tool) || !ordinary(a.url))
@@ -331,6 +335,8 @@ async function execute(sid, op, a, respond) {
       if (x.task.id !== a.task || x.action || x.pending) fail('BUSY')
       if (!ordinary(t.url) && t.url !== 'about:blank') fail('RESTRICTED_TARGET')
       if (x.dialog && a.tool !== 'answer') fail('DIALOG_PENDING')
+      if (x.pendingPromptId && !a.readOnly && (a.tool !== 'answer' || x.pendingPromptId !== a.pendingPromptId))
+        fail('STALE_PROMPT')
       if (!a.readOnly && (x.task.sealed || x.uncertain)) fail(x.task.sealed ? 'SEALED' : 'OUTCOME_UNKNOWN')
       if (a.generation && a.generation !== generation(x)) fail('STALE_REF')
       if (a.cancelled()) fail('CANCELLED')
@@ -348,18 +354,37 @@ async function execute(sid, op, a, respond) {
     case 'complete': {
       const x = mine(sid, a.page)
       if (x.task.id !== a.task || x.action?.key !== a.key) fail('STALE_REF')
-      if (a.effect === 'unknown') x.uncertain = true
-      if (x.action.op) x.lastOp = x.action.op
-      const { tool, readOnly } = x.action
+      const { tool, readOnly, op: operation } = x.action
+      if (operation !== a.op) fail('STALE_REF')
       x.action = undefined
-      if (!x.dialog) await syncWitness(x, undefined, { afterAgentAction: !readOnly })
-      // Pure observations must not claim any intervening user scroll as our own.
-      if (!x.dialog && !READ_ONLY_OBSERVE_TOOLS.has(tool)) await observedScroll(x)
+      if (!readOnly && a.effect !== 'none') {
+        if (a.pendingPromptId) x.pendingPromptId = a.pendingPromptId
+        else if (tool === 'answer' && a.effect === 'done') x.pendingPromptId = undefined
+        if ((a.effect === 'unknown' || a.uncertain) && !a.pendingPromptId) x.uncertain = true
+        if (operation) x.lastOp = operation
+        if (!x.dialog) await syncWitness(x, undefined, { afterAgentAction: true })
+        if (!x.dialog && !READ_ONLY_OBSERVE_TOOLS.has(tool)) await observedScroll(x)
+      } else if (readOnly && !x.dialog) {
+        await syncWitness(x, undefined, { afterAgentAction: false })
+      }
       check(x)
       return { generation: generation(x), hasPopup: x.popups.size > 0 }
     }
   }
   const task = taskFor(sid, a.task)
+  if (task.orderedAppend) {
+    if (op === 'prepareAppend') return prepareAppend(task, a)
+    if (op === 'commitAppend') return commitAppend(task, a)
+    if (op === 'discardAppend') return discardAppend(task)
+    if (op === 'status') {
+      const live = new Map((await chrome.tabs.query({})).map(tab => [tab.id, tab]))
+      const members = [...task.members.values()].map(x => ({
+        member: x.member, tabId: x.id, windowId: live.get(x.id)?.windowId, groupId: live.get(x.id)?.groupId,
+      }))
+      return { members, sealed: !!task.sealed }
+    }
+    fail('BUSY')
+  }
   if (task.sealed && !['finish', 'release', 'abort', 'status'].includes(op)) fail('SEALED')
   switch (op) {
     case 'status':
@@ -497,8 +522,8 @@ async function dispatch(m, connection) {
     cancelled.set(sid + '/' + a.request, Date.now() + 30000)
     for (const x of leases.values())
       if (x.task.sid === sid && x.action?.request === a.request) {
+        if (!x.action.readOnly) x.uncertain = true
         x.action = undefined
-        x.uncertain = true
       }
     return
   }
@@ -536,7 +561,7 @@ async function dispatch(m, connection) {
             id,
             value: { state: 'settled', effect: 'unknown', cause: 'OUTCOME_UNKNOWN' },
           })
-        return respond({ sid, id, value: receipt })
+        return respond({ sid, id, value: { ...receipt, sameEpoch: prior === epoch } })
       }
       const completing = ['ready', 'abort', 'complete'].includes(op)
       if (running.has(key)) fail('BUSY')
@@ -566,6 +591,11 @@ async function dispatch(m, connection) {
         stage: a.stage,
         completed: a.completed,
       }
+      if (op === 'commitAppend') {
+        extra.effect = result.effect
+        extra.code = result.code
+        extra.batch = result.batch
+      }
       if (op === 'abort') extra.effect = a.effect ?? 'none'
       if (result.pages && ['stop', 'finish', 'deliver', 'keep'].includes(op))
         extra.report = {
@@ -584,10 +614,16 @@ async function dispatch(m, connection) {
     respond({ sid, id, value: result })
   } catch (error) {
     const code = cleanError(error)
+    if (op === 'commitAppend') {
+      // Receipt admission can fail before execute() consumes the prepared plan.
+      const task = tasks.get(a.task)
+      if (task?.sid === sid && task.orderedAppend && task.append?.token === a.plan && !task.append?.committing)
+        await discardAppend(task).catch(() => {})
+    }
     if (key && owns && !['OP_CONFLICT', 'STALE'].includes(code) && !pendingRevoke) {
       const failedExtra = {
         cause: code,
-        effect: code === 'OUTCOME_UNKNOWN' ? 'unknown' : 'none',
+        effect: code === 'OUTCOME_UNKNOWN' || op === 'commitAppend' || (op === 'complete' && a.effect !== 'none') ? 'unknown' : 'none',
         stage: op,
       }
       if (error.retained) {
@@ -605,7 +641,8 @@ async function dispatch(m, connection) {
       }
       await record(key, 'settled', failedExtra).catch(() => {})
     }
-    respond({ sid, id, error: code, retained: error.retained })
+    respond({ sid, id, error: code, retained: error.retained,
+      ...(op === 'claim' && !a.claimed ? { claimRejected: true } : {}) })
   } finally {
     if (owns) running.delete(key)
   }

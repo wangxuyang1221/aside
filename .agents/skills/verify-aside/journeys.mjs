@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { installProbe } from "./attached.mjs";
+export const journeyModes = ["ssh", "h5", "h5-samples", "direct-login"];
 export { journeyFixture } from "./journey-fixtures.mjs";
 
 function one(items, name) {
@@ -442,6 +443,33 @@ async function ssh(h, w, browser, sentinel) {
   console.log("  B3 denied exhausted, wrong frame and expired grants, two unclaimed candidates and a 302");
 }
 
+async function directLogin(h, w, { context, sw }, deskTabId) {
+  const url = h.fixture.baseUrl + "/direct-portal";
+  const target = await h.openTrackedTab(context, sw, url, { activateDeskId: deskTabId });
+  await target.page.waitForLoadState("load");
+  const listing = await w.call("tabs", { query: "direct-portal" });
+  const row = one(listing.tabs.filter(t => t.tabId === target.tabId), "login portal");
+  const lease = await w.call("attach", { tab: row.tab, key: randomUUID() });
+  const tree = await w.call("inspect", { page: lease.page, when: { conditions: [{ text: "Password" }] } });
+  const fields = ["Password", "Code", "Payment"].map((name, i) => {
+    const node = one(tree.nodes.filter(n => n.name === name), name);
+    const frame = tree.frames.find(f => f.id === node.frame);
+    assert.ok(frame?.accessible && tree.frames.find(f => f.id === frame.parent)?.parent);
+    return { target: { ref: node.ref }, value: randomUUID(), submit: i === 2 };
+  });
+  const result = await w.call("fill", { key: randomUUID(), page: lease.page, fields });
+  assert.equal(result.completed, 3);
+  const after = await w.call("inspect", { page: result.page, values: true,
+    when: { conditions: [{ text: "Accepted 1" }] }, find: { query: "Accepted 1" } });
+  assert.ok(after.nodes.some(n => n.match));
+  assert.ok(fields.every(f => !JSON.stringify(after).includes(f.value)));
+  const form = target.page.frame({ url: h.fixture.baseUrl + "/direct" });
+  assert.equal(await form.evaluate(() => submissions), 1);
+  for (const [i, id] of ["password", "otp", "card"].entries())
+    assert.ok(await form.locator("#" + id).inputValue() === fields[i].value);
+  await finish(w, lease.task, [lease]);
+}
+
 export async function runJourney(h, mode) {
   const { tracker, fixture, scratch, headed, McpClient, cliPath } = h;
   const userDataDir = join(scratch, "chrome");
@@ -470,6 +498,7 @@ export async function runJourney(h, mode) {
     await client.initialize();
     const browser = { context, sw, observer };
     if (mode === "ssh") await ssh(h, w, browser, sentinel);
+    else if (mode === "direct-login") await directLogin(h, w, browser, deskTabId);
     else await desktop(h, w, browser, mode === "h5-samples");
     assert.deepEqual(readdirSync(cwd), [], "Unexpected intermediate files in workspace");
   } finally {

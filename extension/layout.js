@@ -19,6 +19,7 @@ import {
   getLayoutRevision,
 } from './state.js'
 import { bind, detach, generation } from './session.js'
+import { inspectAppend, interruptedAppend, matchesAppend, mustMoveRight } from './orderedAppend.js'
 
 const queues = new Map()
 const groupLocks = new Map()
@@ -290,6 +291,7 @@ export async function begin(sid, a, send, onRelease) {
     onRelease,
     id: a.task,
     alias: uuid(),
+    orderedAppend: !!a.orderedAppend,
     revision: 0,
     stopEpoch: 0,
     name: a.name,
@@ -590,6 +592,7 @@ export async function acquire(task, a, kind) {
     x = reserve(task, c.id, c.window, 'borrowed')
     x.openedFrom = source
   }
+  if (kind === 'claim') a.claimed = true
   try {
     if (!existing && a.layoutToken) x.ticket = a.layoutToken
     const requireCurrent = !!(a.requireCurrent || a.current)
@@ -763,6 +766,167 @@ export function show(sid, a) {
   return run
 }
 
+const appendErrors = new Set([
+  'STALE_CANDIDATE', 'STALE_GROUP', 'WRONG_PROFILE', 'DUPLICATE_MEMBER', 'ALREADY_GROUPED',
+  'BUSY', 'PINNED', 'SPLIT', 'SHARED', 'COLLAPSED', 'LAST_MEMBER', 'LAST_WINDOW_TAB',
+  'WINDOW_MISMATCH', 'GROUP_REPLACED', 'GROUP_BUSY', 'LAYOUT_CHANGED', 'USER_STOPPED', 'CANCELLED',
+  'HUMAN_ACTIVE', 'TARGET_CLOSED', 'STALE', 'DELIVERY_MISMATCH',
+])
+const appendCode = error => appendErrors.has(error?.message) ? error.message : 'BRIDGE_ERROR'
+const appendSnapshot = () => Promise.all([tabs.query({}), groups.query({})])
+
+function checkAppend(task, a) {
+  if (task.stopReason === 'USER_STOPPED') fail('USER_STOPPED')
+  taskFor(task.sid, task.id)
+  if (a.cancelled()) fail('CANCELLED')
+  if (task.stopEpoch !== task.append.epoch || groupGeneration(task.target.id) !== task.target.generation)
+    fail('GROUP_REPLACED')
+  for (const x of task.append.items) {
+    check(x)
+    if (x.touched || x.humanActive) fail('HUMAN_ACTIVE')
+  }
+}
+
+export async function prepareAppend(task, a) {
+  if (!task.orderedAppend || task.append || !task.target || !Array.isArray(a.candidates) ||
+      !a.candidates.length || a.candidates.length > 16) fail('INVALID_ARGUMENT')
+  const items = []
+  const results = a.candidates.map(() => ({ state: 'failed', code: 'NOT_ATTEMPTED' }))
+  const options = { private: task.private, moveWindow: !!a.moveWindow, permanent: !!a.permanent }
+  const state = task.append = { epoch: task.stopEpoch, items, options, keys: a.candidates, results }
+  let index = 0
+  try {
+    for (const key of a.candidates) {
+      index = items.length
+      const c = candidate(task.sid, key)
+      if (items.some(x => x.id === c.id)) fail('DUPLICATE_MEMBER')
+      if ([...creating].some(pending => pending.has(c.id))) fail('BUSY')
+      const x = reserve(task, c.id, c.window, 'borrowed')
+      items.push(x)
+      x.candidate = c
+      const tab = await verifyCandidate(c)
+      results[index].tabId = c.id
+      x.originalGroup = tab.groupId
+      checkAppend(task, a)
+    }
+    const [all, allGroups] = await appendSnapshot()
+    const plan = inspectAppend(task.target, items.map(x => x.candidate), all, allGroups, options)
+    if (plan.code) {
+      index = plan.index
+      fail(plan.code)
+    }
+    checkAppend(task, a)
+    state.plan = plan
+    state.token = uuid()
+    return { plan: state.token }
+  } catch (error) {
+    const code = appendCode(error)
+    results[index].code = code
+    await end(task, true).catch(() => {})
+    return { effect: 'none', code, index, batch: { verified: false, results } }
+  }
+}
+
+export async function discardAppend(task) {
+  if (!task.orderedAppend || task.append?.committing) fail('STALE')
+  await end(task, true)
+  return { discarded: true }
+}
+
+export async function commitAppend(task, a) {
+  const state = task.append
+  if (!task.orderedAppend || !state?.token || state.token !== a.plan || !a.op) fail('STALE')
+  state.token = undefined
+  state.committing = true
+  const { plan, items, results } = state
+  const { target } = plan
+  const batch = { verified: false, results, window: target.window, groupId: target.id, unmanagedCount: plan.unmanaged.length }
+  let completed = 0
+  let moved = false
+  let inFlight = false
+  let report
+  const snapshot = async (count) => {
+    checkAppend(task, a)
+    const [all, allGroups] = await appendSnapshot()
+    checkAppend(task, a)
+    if (!matchesAppend(plan, all, allGroups, count, groupGeneration(target.id))) fail('LAYOUT_CHANGED')
+    return all
+  }
+  const issue = async (x, run) => {
+    checkAppend(task, a)
+    x.moving = true
+    inFlight = true
+    try {
+      await run()
+      inFlight = false
+    } catch (error) {
+      // Chrome explicitly refused the call. No retries while the user is dragging.
+      if (/dragging|dragged/i.test(error?.message)) {
+        inFlight = false
+        fail('LAYOUT_CHANGED')
+      }
+      throw error
+    } finally {
+      x.moving = false
+    }
+  }
+  try {
+    await layout({ task }, async () => {
+      checkAppend(task, a)
+      for (const [i, x] of items.entries()) {
+        if (candidate(task.sid, state.keys[i]) !== x.candidate) fail('STALE_CANDIDATE')
+        await verifyCandidate(x.candidate)
+      }
+      const [all, allGroups] = await appendSnapshot()
+      const checked = inspectAppend(target, items.map(x => x.candidate), all, allGroups, state.options)
+      if (checked.code || JSON.stringify(checked) !== JSON.stringify(plan)) fail(checked.code || 'LAYOUT_CHANGED')
+      checkAppend(task, a)
+      for (const key of state.keys) tickets.delete(key)
+      for (const x of items) {
+        moved = false
+        await verifyCandidate(x.candidate)
+        let live = await snapshot(completed)
+        let tab = live.find(t => t.id === x.id)
+        if (!tab || tab.windowId !== x.candidate.window || tab.groupId !== x.originalGroup ||
+            tab.url !== x.candidate.url || tab.pinned || split(tab)) fail('LAYOUT_CHANGED')
+        if (mustMoveRight(tab, target, live)) {
+          const move = tab.windowId !== target.window ? { windowId: target.window, index: -1 } : { index: -1 }
+          await issue(x, () => tabs.move(x.id, move))
+          moved = true
+          x.window = target.window
+          live = await snapshot(completed)
+          tab = live.find(t => t.id === x.id)
+          if (!tab || tab.pinned || split(tab) || tab.url !== x.candidate.url ||
+              tab.incognito !== task.private || mustMoveRight(tab, target, live)) fail('LAYOUT_CHANGED')
+        }
+        await issue(x, () => tabs.group({ tabIds: [x.id], groupId: target.id }))
+        x.group = target.id
+        x.groupGeneration = target.generation
+        x.placement = 'grouped'
+        await snapshot(completed + 1)
+        results[completed++] = { state: 'completed', tabId: x.id }
+        moved = false
+      }
+      checkAppend(task, a)
+      await deliver(task, { expected: items.map(x => x.member), includeBorrowed: true, cancelled: a.cancelled })
+      checkAppend(task, a)
+    }, plan.windows, target.id)
+    checkAppend(task, a)
+    report = await end(task, false)
+    if (!report.delivered || a.cancelled() || task.stopEpoch !== state.epoch || task.stopReason ||
+        report.pages.some(p => p.movedSinceSeal || !p.detached || p.reason)) fail('LAYOUT_CHANGED')
+    batch.verified = true
+    return { effect: 'done', batch, report }
+  } catch (error) {
+    const code = appendCode(error)
+    report = await end(task, true).catch(e => e.retained)
+    const interrupted = interruptedAppend(plan, report?.pages, { completed, moved, inFlight, code })
+    batch.results = interrupted.results
+    const effect = interrupted.effect
+    return { effect, code, batch, report }
+  }
+}
+
 export async function group(task, a) {
   if (a.action === 'update') {
     if (a.name) task.name = a.name
@@ -825,6 +989,11 @@ async function deliver(task, a) {
   if (!expected.size || expected.size !== a.expected.length) fail('INVALID_ARGUMENT')
   const [allTabs, allGroups] = await Promise.all([tabs.query({}), groups.query({})])
   taskFor(task.sid, task.id)
+  if (task.orderedAppend) {
+    checkAppend(task, a)
+    if (!matchesAppend(task.append.plan, allTabs, allGroups, a.expected.length, groupGeneration(task.target.id)))
+      fail('LAYOUT_CHANGED')
+  }
   const liveTabs = new Map(allTabs.map((t) => [t.id, t]))
   const liveGroups = new Map(allGroups.map((g) => [g.id, g]))
   const seenTabIds = new Set()
@@ -996,6 +1165,7 @@ export function release(x, preserve, options = {}) {
     let disposition
     if (x.quarantined) disposition = 'quarantined'
     else if (urgentStop) disposition = 'handed-back'
+    else if (x.task.orderedAppend) disposition = x.keptGroup && !x.touched ? 'kept-group' : 'handed-back'
     else
       disposition = await layout(
         x,
@@ -1165,6 +1335,10 @@ export function end(task, preserve, reason) {
     const unmanaged = tabsNow
       .filter((t) => t.groupId >= 0 && groupKeys.has(`${t.windowId}/${t.groupId}`) && !managed.has(t.id))
       .map(({ id: tabId, windowId, groupId }) => ({ tabId, windowId, groupId }))
+    if (!preserve && task.orderedAppend && task.delivery) {
+      delivered &&= matchesAppend(task.append.plan, tabsNow, groupsNow, task.delivery.length, groupGeneration(task.target.id)) &&
+        !task.append.items.some(x => x.touched || x.movedSinceSeal || x.humanActive || leases.get(x.id) === x)
+    }
     if (!preserve && task.sealed && task.delivery && !delivered) {
       throw Object.assign(new Error('LAYOUT_CHANGED'), {
         retained: { pages, delivered: false, unmanaged },
@@ -1262,7 +1436,10 @@ export function observeLayout() {
   tabs.onMoved.addListener((id) => {
     changed()
     const x = leases.get(id)
-    if (x && !x.moving) x.touched = true
+    if (x && !x.moving) {
+      x.touched = true
+      if (x.task.orderedAppend && x.keptGroup) x.movedSinceSeal = true
+    }
   })
   tabs.onUpdated.addListener((id, delta) => {
     changed()
@@ -1331,7 +1508,7 @@ export function observeLayout() {
         x.beforeunloadPending = false
         x.beforeunloadDismissed = false
       }
-      if (ordinary(url)) void installWitness(x)
+      if (ordinary(url) && !x.task.orderedAppend) void installWitness(x)
     })
   chrome.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => {
     const x = leases.get(sourceTabId)

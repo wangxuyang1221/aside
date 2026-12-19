@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import standalone from 'ajv/dist/standalone/index.js'
-import { instructions, settingsSchema, tools, wire } from '../dist/tools.js'
+import { failureSchema, instructions, settingsSchema, tools, wire } from '../dist/tools.js'
 
 // Discovery is independent of the browser, the native host and any paired profile.
 await writeFile(
@@ -16,5 +16,6 @@ for (const { name, inputSchema, outputSchema } of tools) {
   ajv.addSchema(inputSchema, 'input_' + name)
   ajv.addSchema(outputSchema, 'output_' + name)
 }
+ajv.addSchema(failureSchema, 'failure')
 ajv.addSchema(settingsSchema, 'settings')
 await writeFile(new URL('../dist/validators.cjs', import.meta.url), standalone(ajv))

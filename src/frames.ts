@@ -102,7 +102,17 @@ export type FrameChainLink = {
 
 export type FrameSignal = 'frame' | 'canvas' | 'video' | 'editor'
 
+export type FrameGap = {
+  code: 'FRAME_UNAVAILABLE' | 'CROSS_ORIGIN_FRAME'
+  reason: 'detached' | 'probe_failed' | 'owner_missing' | 'child_missing' | 'subframe_omitted'
+  frame?: string
+  parent?: string
+  ref?: string
+}
+
 export type FrameSnapshot = {
+  hasContent: Set<Frame>
+  frameGaps: FrameGap[]
   frames: FrameInfo[]
   gaps: string[]
   signals: FrameSignal[]
@@ -358,6 +368,8 @@ export class FrameTracker {
     if (allFrames.length > 1) signals.add('frame')
 
     const frames: FrameInfo[] = new Array(allFrames.length)
+    const hasContent = new Set<Frame>()
+    const frameGaps: FrameGap[] = []
 
     await Promise.all(
       allFrames.map(async (frame, index) => {
@@ -377,11 +389,14 @@ export class FrameTracker {
           row.accessible = false
           this.inaccessibleFrames.add(frame)
           gaps.push('FRAME_UNAVAILABLE')
+          frameGaps.push({ code: 'FRAME_UNAVAILABLE', reason: 'detached', frame: id, parent: row.parent })
           return
         }
 
         const probe = await frame
           .evaluate(() => ({
+            hasContent: !!document.body && (!!document.body.textContent?.trim() ||
+              !!document.body.querySelector('input,button,select,textarea,a[href],iframe,[role],img,canvas,video,[contenteditable]')),
             canvas: !!document.querySelector('canvas'),
             video: !!document.querySelector('video'),
             editor: !!document.querySelector('textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"]'),
@@ -392,11 +407,14 @@ export class FrameTracker {
           row.accessible = false
           this.inaccessibleFrames.add(frame)
           const crossOrigin = origin !== mainOrigin
-          gaps.push(crossOrigin ? 'CROSS_ORIGIN_FRAME' : 'FRAME_UNAVAILABLE')
+          const code = crossOrigin ? 'CROSS_ORIGIN_FRAME' : 'FRAME_UNAVAILABLE'
+          gaps.push(code)
+          frameGaps.push({ code, reason: 'probe_failed', frame: id, parent: row.parent })
           return
         }
 
         this.inaccessibleFrames.delete(frame)
+        if (probe.hasContent) hasContent.add(frame)
         if (probe.canvas) signals.add('canvas')
         if (probe.video) signals.add('video')
         if (probe.editor) signals.add('editor')
@@ -405,6 +423,8 @@ export class FrameTracker {
 
     return {
       frames,
+      hasContent,
+      frameGaps,
       gaps: [...new Set(gaps)],
       signals: [...signals],
     }

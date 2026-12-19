@@ -102,6 +102,8 @@ export function foregroundApp(pid, activate) {
 }
 
 import { session, key } from "./session.mjs";
+import { sameResponse } from "./oracle/lifecycle.mjs";
+import { screenshotPreflight, smallBudget, frameBoard, parallelReads, inspectSeries } from "./reliability.mjs";
 
 async function borrow(h, s, path = "/gates") {
   const target = await h.openTrackedTab(h.context, h.sw, h.fixture.baseUrl + path, { activateDeskId: h.deskTabId });
@@ -545,6 +547,266 @@ async function watch(h, s) {
   await s.finish(lease.task);
 }
 
+async function sensitiveDraft(h, s) {
+  const p = await borrow(h, s, "/direct-portal");
+  const field = p.page.frameLocator("iframe").first().frameLocator("iframe").locator("#password");
+  const human = key(), agent = key();
+  await field.fill(human);
+  await field.selectText();
+  for (const [name, args] of [
+    ["fill", { value: agent }], ["press", { text: agent }], ["press", { chord: "Backspace" }],
+    ["press", { chord: "Delete" }], ["press", { chord: "Enter" }],
+  ]) {
+    const tree = await p.read("inspect", { values: true });
+    const password = tree.nodes.find(n => n.name === "Password");
+    assert.ok(password?.ref && password.frame && !password.value);
+    if (name === "fill") args.target = { ref: password.ref };
+    const error = await s.error(name, { page: p.current.page, key: key(), ...args }, "USER_EDITED");
+    assert.equal(error.effect, "none");
+    for (const value of [human, agent]) assert.ok(!JSON.stringify([tree, error]).includes(value));
+    assert.ok(await field.inputValue() === human);
+  }
+  await s.ok("stop", { task: p.lease.task });
+  await p.page.close();
+}
+
+// A dedicated connection makes the zero-task check independent of other scenarios.
+function dedicated(test, settings) {
+  return async h => {
+    const client = new h.McpClient(h.asideHome, h.tracker, undefined, { env: settings?.(h) });
+    try {
+      await client.initialize();
+      await test(h, session(client));
+    } finally { await client.close(); }
+  };
+}
+
+async function screenshotRecovery(h, s) {
+  const capture = await borrow(h, s);
+  await screenshotPreflight(s, capture);
+  await s.finish(capture.lease.task);
+  await capture.page.close();
+  for (const end of ["stop", "navigate"]) {
+    const p = await borrow(h, s);
+    const { task, item } = p.lease;
+    await p.act("click", { target: "#other" });
+    const args = { page: p.current.page, key: key(),
+      fn: "() => { document.querySelector('output').textContent='Committed'; throw Error('Interrupted') }" };
+    const error = await s.error("evaluate", args, "SCRIPT_ERROR");
+    assert.equal(error.effect, "unknown");
+    assert.ok(!error.page && error.receipt);
+    assert.equal(await p.page.locator("output").innerText(), "Committed");
+    const result = await s.ok("outcome", { receipt: error.receipt, expect: { tool: "evaluate", args } });
+    const op = result.operation;
+    assert.deepEqual([result.match, op.state, op.effect, op.next], ["same", "settled", "unknown", "reconcile"]);
+    assert.ok(!op.page);
+    const status = await s.ok("status", { task });
+    assert.ok(Buffer.byteLength(JSON.stringify(status)) <= 1024);
+    const row = status.members.find(r => r.item === item);
+    assert.ok(row.inspectPage && row.inspectPage !== args.page && !row.page && !row.review && !row.proof);
+    const page = row.inspectPage;
+    assert.match((await s.ok("inspect", { page, kind: "text" })).text, /Committed/);
+    assert.ok((await s.ok("inspect", { page, kind: "exists", target: "#pay" })).exists);
+    const tree = await inspectSeries(s.member({ page }), {}, 1024);
+    assert.ok(tree.pages > 1 && tree.nodes.some(n => n.role === "link"));
+    assert.ok(tree.nodes.every(n => !n.link && !n.replaceRef));
+    for (const options of [{ kind: "links" }, { kind: "diff", base: tree.version }, { cache: true }])
+      await s.error("inspect", { page, ...options }, "STALE_PAGE");
+    await s.error("click", { key: key(), page, target: "#pay" }, "STALE_PAGE");
+    await s.error("logs", { page, kind: "console" }, "STALE_PAGE");
+    await s.error("review", { task, item, key: key(), review: page }, "UNRESOLVED");
+    assert.equal(await p.page.evaluate(() => saved), 0);
+    if (end === "navigate") {
+      await p.page.goto(h.fixture.baseUrl + "/same");
+      await s.error("inspect", { page }, "STALE_PAGE");
+    }
+    await s.ok("stop", { task });
+    await s.error("inspect", { page }, ["STALE_PAGE", "STOPPED"]);
+    await p.page.close();
+  }
+}
+
+async function frameInspection(h, s) {
+  const board = await borrow(h, s, "/frame-board");
+  await board.page.waitForLoadState("load");
+  await frameBoard(board, h, 16384);
+  await parallelReads(board);
+  await s.finish(board.lease.task);
+  await board.page.close();
+
+  const late = await borrow(h, s, "/late-frames");
+  await late.page.waitForLoadState("load");
+  const tree = await inspectSeries(late, { when: { conditions: [{ text: "Late action 3" }], timeoutMs: 1 },
+    find: { query: "Late action" } }, 16384);
+  const matches = tree.nodes.filter(n => n.match);
+  assert.deepEqual(matches.map(n => n.name), Array.from({ length: 8 }, (_, i) => "Late action " + i));
+  assert.equal(tree.frameGaps.length, 2);
+  for (const gap of tree.frameGaps) {
+    assert.equal(gap.reason, "subframe_omitted");
+    assert.ok(gap.frame && gap.parent && gap.ref);
+  }
+  const target = { ref: matches[3].ref };
+  assert.ok((await late.read("inspect", { kind: "exists", target })).exists);
+  await late.act("click", { target });
+  assert.equal(await late.page.frame({ url: h.fixture.baseUrl + "/late-child#3" })
+    .evaluate(() => document.activeElement.textContent), "Late action 3");
+  await s.finish(late.lease.task);
+  await late.page.close();
+}
+
+// Create the layout outside MCP. Every label has a unique loopback URL and a live tab ID.
+async function withLayout(h, s, layout, verify) {
+  const query = key();
+  const setup = await h.sw.evaluate(async ({ layout, base, query }) => {
+    const windows = [], ids = {};
+    for (const order of layout.split("/")) {
+      const win = await chrome.windows.create({ focused: false,
+        url: [...order].map(label => base + "/append?" + query + "#" + label) });
+      windows.push(win.id);
+      for (const [i, tab] of win.tabs.entries()) ids[order[i]] = tab.id;
+    }
+    const groupId = await chrome.tabs.group({ tabIds: [ids.U], createProperties: { windowId: windows[0] } });
+    await chrome.tabGroups.update(groupId, { title: "Original", color: "cyan" });
+    return { windows, ids, groupId };
+  }, { layout, base: h.fixture.baseUrl, query });
+  const { ids, groupId, windows } = setup;
+  const live = () => h.sw.evaluate(async ({ windows, groupId }) => {
+    const group = await chrome.tabGroups.get(groupId);
+    const tabs = (await chrome.tabs.query({})).filter(t => windows.includes(t.windowId))
+      .sort((a, b) => a.windowId - b.windowId || a.index - b.index)
+      .map(({ id, groupId, windowId, url, pinned, status }) => ({ id, groupId, windowId, url, pinned, status }));
+    return { group, tabs, members: tabs.filter(t => t.groupId === groupId).map(t => t.id) };
+  }, setup);
+  try {
+    await h.waitUntil(async () => {
+      const { tabs } = await live();
+      assert.equal(tabs.length, Object.keys(ids).length);
+      assert.ok(tabs.every(t => t.status === "complete" && t.url.includes(query)), JSON.stringify(tabs));
+      return true;
+    }, 8000, 40, "Append fixture incomplete");
+    const tickets = async () => {
+      const scan = await s.ok("tabs", { query });
+      assert.ok(!scan.more);
+      const existing = scan.groups.find(g => g.id === groupId && g.profile === h.profileId)?.ref;
+      const append = [..."ABCD"].map(label => scan.tabs.find(t => t.tabId === ids[label])?.tab);
+      assert.ok(existing, "Missing native group reference");
+      assert.equal(scan.tabs.length, Object.keys(ids).length);
+      assert.ok(append.every(Boolean), "Missing candidate ticket");
+      return { key: key(), existing, append };
+    };
+    const before = await live();
+    assert.deepEqual(before.members, [ids.U]);
+    assert.deepEqual(before.tabs.map(t => t.id), [...layout.replace("/", "")].map(label => ids[label]));
+    await verify({ ids, groupId, tickets, live, before });
+    const after = await live();
+    assert.deepEqual(after.group, before.group);
+    assert.deepEqual(after.tabs.find(t => t.id === ids.U), before.tabs.find(t => t.id === ids.U));
+    assert.deepEqual((await s.ok("status")).tasks, []);
+  } finally {
+    await h.sw.evaluate(async ids => {
+      for (const id of ids) await chrome.windows.remove(id).catch(() => {});
+    }, windows);
+  }
+}
+
+async function receiptBatch(s, args, reply) {
+  const expect = { tool: "group", args };
+  const lookup = await s.ok("outcome", { receipt: reply.receipt, expect });
+  assert.equal(lookup.match, "same");
+  assert.equal(lookup.operation.state, "settled");
+  assert.equal(lookup.operation.effect, reply.effect);
+  assert.deepEqual(lookup.operation.batch, reply.batch);
+  const history = await s.ok("status", { key: args.key });
+  assert.deepEqual(history.history.find(r => r.receipt === reply.receipt)?.batch, reply.batch);
+  const changed = { ...args, append: args.append.toReversed() };
+  const conflict = await s.ok("outcome", { receipt: reply.receipt, expect: { tool: "group", args: changed } });
+  assert.equal(conflict.match, "different");
+  assert.ok(!conflict.operation.batch);
+  sameResponse(reply, await s.raw("group", args));
+  await s.error("group", changed, "KEY_CONFLICT");
+}
+
+async function orderedAppend(h, s) {
+  for (const layout of ["UDCBA", "DCBAU", "DAUCB", "CU/DBAX"]) {
+    await withLayout(h, s, layout, async ({ ids, groupId, tickets, live, before }) => {
+      const args = await tickets();
+      if (layout.includes("/")) args.moveWindow = true;
+      const result = await s.ok("group", args);
+      const expected = [ids.A, ids.B, ids.C, ids.D];
+      assert.deepEqual(result.batch, { verified: true, window: before.group.windowId, groupId, unmanagedCount: 1,
+        results: expected.map(tabId => ({ state: "completed", tabId })) });
+      assert.deepEqual((await live()).members, [ids.U, ...expected]);
+      await receiptBatch(s, args, result);
+      assert.deepEqual((await live()).members, [ids.U, ...expected]);
+    });
+  }
+
+  for (const [layout, code, index] of [
+    ["AUC/DBX", "WINDOW_MISMATCH", 1], ["UBADC", "LAST_MEMBER", 1], ["UCD/BA", "LAST_WINDOW_TAB", 1],
+  ]) {
+    await withLayout(h, s, layout, async ({ ids, tickets, live }) => {
+      if (code === "LAST_MEMBER")
+        await h.sw.evaluate(async tabIds => chrome.tabs.group({ tabIds,
+          createProperties: { windowId: (await chrome.tabs.get(tabIds[0])).windowId } }), [ids.A, ids.B]);
+      const original = await live();
+      const args = await tickets();
+      if (code === "LAST_WINDOW_TAB") args.moveWindow = true;
+      const error = await s.error("group", args, code);
+      assert.deepEqual([error.stage, error.effect, error.next], ["validate", "none", "fix"]);
+      assert.ok(error.reason.includes("append[" + index + "]") && error.reason.includes("No tabs moved"));
+      assert.match(error.reason, code === "WINDOW_MISMATCH" ? /moveWindow: true/ : /permanent: true/);
+      assert.equal(error.batch.verified, false);
+      assert.deepEqual(error.batch.results.map(r => r.code), args.append.map((_, i) => i === index ? code : "NOT_ATTEMPTED"));
+      await receiptBatch(s, args, error);
+      assert.deepEqual(await live(), original);
+      if (code === "WINDOW_MISMATCH") {
+        const fixed = await s.ok("group", { ...args, key: key(), moveWindow: true });
+        assert.ok(fixed.batch.verified);
+        assert.deepEqual((await live()).members, [ids.U, ids.A, ids.B, ids.C, ids.D]);
+      }
+    });
+  }
+}
+
+async function appendInterruption(h, s) {
+  for (const index of [1, 0]) {
+    await withLayout(h, s, "DCBAU", async ({ ids, groupId, tickets, live }) => {
+      const args = await tickets();
+      const selected = [ids.A, ids.B, ids.C, ids.D];
+      // Lose exactly one acknowledgment after Chrome has committed the real group change.
+      await h.sw.evaluate(({ groupId, interrupt }) => {
+        const original = chrome.tabs.group;
+        const calls = [];
+        globalThis.appendProbe = { calls, restore: () => { chrome.tabs.group = original; delete globalThis.appendProbe; } };
+        chrome.tabs.group = async options => {
+          const result = await original.call(chrome.tabs, options);
+          if (options.groupId === groupId) {
+            calls.push(...options.tabIds);
+            if (options.tabIds.includes(interrupt)) throw Error("Synthetic lost acknowledgment");
+          }
+          return result;
+        };
+      }, { groupId, interrupt: selected[index] });
+      try {
+        const error = await s.error("group", args);
+        assert.equal(error.effect, index ? "partial" : "unknown");
+        assert.equal(error.next, "reconcile");
+        assert.equal(error.batch.verified, false);
+        assert.deepEqual(error.batch.results, selected.map((tabId, i) => i < index ? { tabId, state: "completed" } :
+          i === index ? { tabId, state: "unknown", code: "OUTCOME_UNKNOWN" } :
+            { tabId, state: "failed", code: "NOT_ATTEMPTED" }));
+        const committed = selected.slice(0, index + 1);
+        const actual = await live();
+        assert.deepEqual(actual.members, [ids.U, ...committed]);
+        assert.deepEqual(actual.tabs.map(t => t.id), [...selected.slice(index + 1).reverse(), ids.U, ...committed]);
+        await receiptBatch(s, args, error);
+        assert.deepEqual(await live(), actual);
+        assert.deepEqual(await h.sw.evaluate(() => appendProbe.calls), committed);
+      } finally { await h.sw.evaluate(() => appendProbe.restore()); }
+    });
+  }
+}
+
 export const attachedCases = {
   "attached-complete-discovery": discovery,
   "attached-dynamic-occlusion": occlusion,
@@ -556,6 +818,11 @@ export const attachedCases = {
   "attached-popup-origin": popup,
   "attached-stop-in-flight": stopInFlight,
   "attached-cross-connection-and-review": crossConnection,
+  "attached-sensitive-draft": sensitiveDraft,
+  "attached-screenshot-recovery": dedicated(screenshotRecovery, smallBudget),
+  "attached-frame-inspection": frameInspection,
+  "attached-ordered-append": dedicated(orderedAppend),
+  "attached-append-interruption": dedicated(appendInterruption),
   "attached-two-profiles-and-revoke": profiles,
 };
 export async function runScenarios(h) {

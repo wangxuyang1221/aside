@@ -54,6 +54,21 @@ codex mcp add aside -- "$(node -p 'process.execPath')" "$PWD/dist/cli.js" mcp
 - **读与写分离** 读工具（`inspect`、`wait`、`logs`、`request`、`verify`、`storage`、`cookies`、`routes`）**不消耗** `page` 令牌。所有页内写工具必须携带调用方生成的唯一意图键 `key` 与最新 `page`，成功时返回下一代 `page` 与 `receipt`。
 - **核对结果与防重放** 每次写前先保存 `key`。同作用域同 `key` 同参重放返回一致的 `replayed: true` 结果；同 `key` 异参返回 `KEY_CONFLICT`；复用旧 `page` 返回 `STALE_PAGE`。中断或返回 `effect: "unknown"` 时**切勿盲目重试**，先调用 `outcome({key, expect: {tool, args}})` 核对实际状态与归属（归属不匹配时仅返回 5 字段脱敏摘要）。
 
+## Form input and recovery
+
+- **已知值直接输入** 可用 `fill` 的字符串、`{type, delayMs?}`、`submit: true` 或 `press` 的文本和按键输入密码、一次性验证码及 `autocomplete="cc-*"` 字段。网站要求本人确认时仍应交还用户。用户草稿保护也适用于子框架和会修改内容的按键。
+- **记录边界** 直接输入的参数会经过 MCP stdio，客户端可能将它们写入会话记录。`inspect({values: true})` 隐去敏感值，截图遮盖敏感字段，`verify` 的值检查使用 `<redacted>`。登录后仍可使用 `evaluate`、网络和日志、PDF、状态导出、追踪和录像。这些工具能观察页面、网络或录制内容，使用时请注意敏感信息。
+- **宿主持有的值** 需要让原值避开模型和客户端记录时，可由启动器通过 FD-3 提供字段或 URL 授权，工具调用只传 `{grant: alias}`。显式使用授权会启用页面的 `CONFIDENTIAL` 限制，受授权字段的值检查也会被拒绝。
+- **截图坐标** `area.clip` 使用当前视口的 CSS 像素，`after.region` 使用基线图像的像素。越界时按 `reason` 中的尺寸修正参数。若返回 `effect: "none"`，可以保留原 `page` 并换一个新 `key`。已完成但输出过大的操作可能返回 `effect: "done"` 和后继 `page`，应改用后继令牌。
+- **结果未明** `outcome` 的终态若指向 `reconcile`，可通过 `status({task})` 查看成员。若返回 `more`，用 `status({task, cursor: more})` 查看后续成员。可用的 `inspectPage` 仅接受 `inspect` 的 `tree`、`text`、`exists` 及相同令牌的后续游标。它不颁发链接或替换凭证，也不能缓存、写入或恢复控制权。
+
+## Observation and tab groups
+
+- **分页** 用 `inspect({page, cursor: more})` 读取同一快照，直到不再返回 `more`。元数据也可能分布在不同页。单项过大时，按 `fragments` 的 `part` 和 `index` 归并，按 UTF-16 `offset` 拼接 `data`，遇到 `last: true` 后用 JSON 解析结果替换对应的精简项。`diff` 的变更按收到的顺序执行，分拆的插入项从尾部开始，删除只执行一次。
+- **框架** 树中 iframe 的 `childFrame` 可用于 `{frame, css}` 定位。通过 `frameGaps` 查看具体框架和缺失原因。主文档的 `text`、`links` 返回 `SUBFRAMES_NOT_INCLUDED` 时，可按子框架分别读取。同一成员的读写按顺序执行，每个成员最多容纳 32 项，其他标签可并行操作。
+- **按顺序永久追加** 先用 `tabs` 获取原生组的 `ref` 和标签页的 `tab`，再调用 `group({key, existing: ref, append: [a, b, c, d]})`。每批 1–16 个不同的标签令牌，按指定顺序接在原成员之后。返回前已封存、释放并复核，检查 `batch.verified` 和逐项对应的 `batch.results`。跨窗口需 `moveWindow: true`，移走来源组或窗口的全部标签另需 `permanent: true`。预检失败不会消耗有效候选令牌。中断后保留已发生的移动，先核对实际布局。
+- **分步管理** 需要调整组属性、暂存布局或自行选择交付时机时，继续使用 `begin`、`group({key, task, change})`、`deliver` 和 `finish`。
+
 ## Ownership, safety & permissions
 
 - **单次派发与人工优先** `click`、`pointer`、`fill` 等操作在派发前执行命中检测，派发后不会静默补点，也不会把已派发失败降级为 `effect: "none"`。`fill` 默认保护用户已编辑字段并返回 `USER_EDITED`；仅在经 FD-3 `replace` 策略授权且携带 `inspect` 颁发的单次 `replaceRef` 时才允许替换。

@@ -30,6 +30,10 @@
         "isolated-prompt-identity",
         "isolated-context-boundaries",
         "isolated-stop-fence",
+        "isolated-sensitive-input",
+        "isolated-screenshot-preflight",
+        "isolated-inspect-budget",
+        "isolated-read-order",
         "optional-config-verify-pdf",
         "optional-storage-restore",
         "optional-network-scopes",
@@ -45,6 +49,11 @@
         "attached-popup-origin",
         "attached-stop-in-flight",
         "attached-cross-connection-and-review",
+        "attached-sensitive-draft",
+        "attached-screenshot-recovery",
+        "attached-frame-inspection",
+        "attached-ordered-append",
+        "attached-append-interruption",
         "attached-two-profiles-and-revoke"
       ]
     },
@@ -72,7 +81,8 @@
       "cases": [
         "journey-ssh",
         "journey-h5",
-        "journey-h5-samples"
+        "journey-h5-samples",
+        "journey-direct-login"
       ]
     },
     {
@@ -537,7 +547,10 @@
       "cases": [
         "attached-edit-guards",
         "isolated-fill-prefix",
-        "isolated-race-replay"
+        "isolated-race-replay",
+        "isolated-sensitive-input",
+        "attached-sensitive-draft",
+        "journey-direct-login"
       ]
     },
     {
@@ -611,7 +624,9 @@
         "attached-replace-and-focus",
         "attached-popup-origin",
         "journey-ssh",
-        "attached-cross-connection-and-review"
+        "attached-cross-connection-and-review",
+        "attached-sensitive-draft",
+        "journey-direct-login"
       ]
     },
     {
@@ -624,13 +639,15 @@
         "parity-files",
         "journey-h5",
         "parity-isolated",
-        "journey-h5-samples"
+        "journey-h5-samples",
+        "isolated-screenshot-preflight",
+        "attached-screenshot-recovery"
       ]
     },
     {
       "id": "R5",
       "promise": "Races and recovery",
-      "verdict": "100 个可重放调度组合并发点击、过期填写、同键重放和异参冲突，其中移动后和按下后各停止 10 次。两连接抢页仅一个成功，独立停止及扩展停止阻断后续按下。核对未决回执、复核限制和 Profile 访问变化",
+      "verdict": "100 个可重放调度组合并发点击、过期填写、同键重放和异参冲突，其中移动后和按下后各停止 10 次。两连接抢页仅一个成功，独立停止及扩展停止阻断后续按下。核对未决回执、复核限制和 Profile 访问变化。未决操作只开放只读核查，复核不得恢复写入。",
       "observe": "操作回执、回环手势请求、Chrome 输入命令、原文档事件与点击计数",
       "cases": [
         "isolated-race-replay",
@@ -638,25 +655,30 @@
         "isolated-stop-fence",
         "attached-stop-in-flight",
         "attached-cross-connection-and-review",
+        "isolated-read-order",
+        "attached-screenshot-recovery",
+        "attached-append-interruption",
         "attached-two-profiles-and-revoke"
       ]
     },
     {
       "id": "R6",
       "promise": "Delivery and cleanup",
-      "verdict": "905 秒无 MCP 心跳仍可继续，空任务回收。借入、临时、结果、接手、单成员组、跨窗、续加、外部成员、自定义组颜色和名称、封存后手动调整、滚动恢复。命名隔离共享与跨任务隔离，阻塞、EOF、父进程 SIGKILL 与进程树强停。无遗留租约、进程、文件和监听",
+      "verdict": "905 秒无 MCP 心跳仍可继续，空任务回收。借入、临时、结果、接手、单成员组、跨窗、续加、外部成员、自定义组颜色和名称、封存后手动调整、滚动恢复。命名隔离共享与跨任务隔离，阻塞、EOF、父进程 SIGKILL 与进程树强停。无遗留租约、进程、文件和监听。按调用顺序永久追加，窗口与源组风险按整批判定，中断保留已移动项。",
       "observe": "进程树、监听端口、原生组和实际播放进度",
       "cases": [
         "attached-native-delivery",
         "attached-same-document-close",
         "isolated-context-boundaries",
-        "attached-beforeunload-late-close"
+        "attached-beforeunload-late-close",
+        "attached-ordered-append",
+        "attached-append-interruption"
       ]
     },
     {
       "id": "R7",
       "promise": "Privacy and policy",
-      "verdict": "通过独立管道注入合成授权。错误字段拒写且无输入，指定字段仅确认一次。核对人工编辑保护、保密页拒绝追踪及录像、默认追踪不含截图、快照和源码，验证单个 Profile 暂停和全部撤销",
+      "verdict": "通过独立管道注入合成授权。错误字段拒写且无输入，指定字段仅确认一次。核对人工编辑保护、保密页拒绝追踪及录像、默认追踪不含截图、快照和源码，验证单个 Profile 暂停和全部撤销。直填合成敏感值后允许诊断，检查隐藏字段值与截图遮罩。",
       "observe": "字段输入和回环确认计数、标准输出与错误流中的哨兵检查、工作目录差分、追踪 ZIP 条目与事件、扩展覆盖状态和 MCP 回执",
       "cases": [
         "isolated-policy-and-files",
@@ -664,6 +686,9 @@
         "attached-edit-guards",
         "optional-trace",
         "optional-video",
+        "isolated-sensitive-input",
+        "attached-sensitive-draft",
+        "journey-direct-login",
         "attached-two-profiles-and-revoke"
       ]
     },
@@ -701,7 +726,9 @@
         "isolated-fill-prefix",
         "attached-replace-and-focus",
         "journey-ssh",
-        "isolated-prompt-identity"
+        "isolated-prompt-identity",
+        "isolated-sensitive-input",
+        "attached-sensitive-draft"
       ]
     },
     {
@@ -711,7 +738,9 @@
       "observe": "stdio 回包及合成夹具",
       "cases": [
         "isolated-intent-ownership",
-        "isolated-race-replay"
+        "isolated-race-replay",
+        "attached-ordered-append",
+        "attached-append-interruption"
       ]
     },
     {
@@ -723,7 +752,8 @@
         "isolated-stop-fence",
         "attached-edit-guards",
         "attached-stop-in-flight",
-        "attached-cross-connection-and-review"
+        "attached-cross-connection-and-review",
+        "attached-screenshot-recovery"
       ]
     },
     {
@@ -750,6 +780,8 @@
         "attached-same-document-close",
         "attached-stop-in-flight",
         "attached-cross-connection-and-review",
+        "attached-ordered-append",
+        "attached-append-interruption",
         "attached-two-profiles-and-revoke"
       ]
     },
@@ -765,12 +797,15 @@
     {
       "id": "S3",
       "promise": "Observation and interaction",
-      "verdict": "查询、分页、水位、等待、导航、指针和模拟",
+      "verdict": "查询、分页、水位、等待、导航、指针和模拟。两档预算逐页重组多框架树，校验缺口归属、补采上限及同页并发读取。",
       "observe": "stdio 回包及合成夹具",
       "cases": [
         "parity-inspect",
         "parity-isolated",
-        "parity-attached"
+        "parity-attached",
+        "isolated-inspect-budget",
+        "isolated-read-order",
+        "attached-frame-inspection"
       ]
     },
     {
@@ -780,7 +815,8 @@
       "observe": "stdio 回包及合成夹具",
       "cases": [
         "parity-files",
-        "journey-h5"
+        "journey-h5",
+        "isolated-screenshot-preflight"
       ]
     },
     {
@@ -789,7 +825,8 @@
       "verdict": "日志与网络水位、请求详情与关联正文",
       "observe": "stdio 回包及合成夹具",
       "cases": [
-        "parity-logs"
+        "parity-logs",
+        "isolated-sensitive-input"
       ]
     },
     {
@@ -812,7 +849,8 @@
         "stdio-tools-and-legacy-reject",
         "parity-catalog",
         "parity-upstream",
-        "journey-ssh"
+        "journey-ssh",
+        "journey-direct-login"
       ]
     },
     {

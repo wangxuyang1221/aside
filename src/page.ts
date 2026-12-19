@@ -86,6 +86,8 @@ export type PageCall = {
 export type PageMode = 'daily' | 'isolated'
 
 export type PageSettings = {
+  inspectDocument?: string
+  inspectArtifact?: { artifact: string; expiresAt: number }
   roots: string[]
   rules: Rules[]
   replace?: ReplaceRule[]
@@ -163,6 +165,8 @@ export type ArtifactData = {
 }
 
 export type ActionReply = {
+  inspectStage?: string
+  inspectLinks?: { link: string; href: string }[]
   data: Record<string, unknown>
   artifactData?: ArtifactData
   image?: Image
@@ -609,12 +613,14 @@ class ActionGuard {
     }
   }
 
-  async dispatch(): Promise<void> {
+  async dispatch(index?: number): Promise<void> {
     if (this.issued) {
       this.checkPostDispatch()
+      this.inFlightIndex = index
       return
     }
     this.checkPreDispatch()
+    this.inFlightIndex = index
     this.issued = true
     await this.onDispatchHook?.()
     this.checkPostDispatch()
@@ -689,6 +695,7 @@ export class PageEngine {
       frames: this.frames,
       policy: { settings: policySettings },
       pageId: item,
+      onNavigation: this.onEvent,
     })
     if (options.confidential) this.markConfidential()
     this.visual = new Visual(this.obs)
@@ -882,7 +889,7 @@ export class PageEngine {
   }
 
   async initial(): Promise<{ view: string; document: string; title: string; url: string }> {
-    await this.installImeTracker()
+    await Promise.all([this.installImeTracker(), this.obs.ensureEditObserver()])
     const [basic] = await Promise.all([this.obs.basic(), this.obs.focus().catch(() => undefined)])
     return (this.saved = basic)
   }
@@ -901,7 +908,7 @@ export class PageEngine {
       this.imeTrackerInstalled = true
       await this.page.addInitScript(script).catch(() => {})
     }
-    await this.page.evaluate(script).catch(() => {})
+    await Promise.all(this.page.frames().map(frame => frame.evaluate(script).catch(() => {})))
   }
 
   status() {
@@ -988,7 +995,7 @@ export class PageEngine {
     if (!handle) fail('DENIED', 'authorize', 'none', 'allow', { reason: 'authorized field detached' })
     try {
       const frame = await handle.ownerFrame()
-      if (!frame || !permitted(rule, frame, await handle.evaluate(fieldInfo, [rule.selector]))) {
+      if (!frame || !permitted(rule, frame, await handle.evaluate(fieldInfo, this.obs.fieldOptions([rule.selector])))) {
         fail('DENIED', 'authorize', 'none', 'allow', { reason: 'authorized field guard failed' })
       }
     } finally {
@@ -1426,10 +1433,7 @@ export class PageEngine {
         const val = field.value
         const isGrant = typeof val === 'object' && val !== null && 'grant' in val
         const rule = isGrant ? s.rules.find((r) => r.alias === val.grant) : undefined
-        const info = await handle.evaluate(
-          fieldInfo,
-          s.rules.map((r) => r.selector),
-        )
+        const info = await handle.evaluate(fieldInfo, this.obs.fieldOptions())
 
         if (isGrant && !rule) {
           fail('GRANT_REQUIRED', 'authorize', i > 0 ? 'partial' : 'none', i > 0 ? 'inspect' : 'allow')
@@ -1437,12 +1441,10 @@ export class PageEngine {
         if (rule && !permitted(rule, resolved.frame, info)) {
           fail('DENIED', 'authorize', i > 0 ? 'partial' : 'none', i > 0 ? 'inspect' : 'allow')
         }
-        if ((info.sensitive || resolved.witness.sensitive) && !rule) {
-          fail('GRANT_REQUIRED', 'authorize', i > 0 ? 'partial' : 'none', i > 0 ? 'inspect' : 'allow')
-        }
+        const sensitive = info.sensitive || resolved.witness.sensitive || isGrant
 
         // Unified edit-safety guard across ALL target types (`string`, `{ref}`, `{css}`, `{role}`, `{text}`, `{label}`, `{testId}`)
-        await this.obs.assertEditableSafe(resolved.locator, {
+        await this.obs.assertEditableSafe(handle, {
           replaceRef: field.replaceRef,
           frame: resolved.frame,
           witness: resolved.witness,
@@ -1553,7 +1555,7 @@ export class PageEngine {
         }
 
         // Re-check live witness + editEpoch + stopEpoch right before dispatching field i
-        await this.obs.verifyElementWitness(resolved.locator, resolved.witness, {
+        let witness = await this.obs.verifyElementWitness(handle, resolved.witness, {
           frame: resolved.frame,
           checkEditEpoch: true,
           checkValue: true,
@@ -1564,8 +1566,8 @@ export class PageEngine {
         guard(action.signal)
 
         // Cross dispatch boundary BEFORE focus() or any visible DOM input for field i!
-        await action.dispatch()
-        action.inFlightIndex = i
+        if (field.submit) await this.verifyAuthorizedSubmitGuard()
+        await action.dispatch(i)
 
         // Fetch secret right before writing if grant field (focus occurs post-dispatch on locked ElementHandle)
         let secretValue: string | undefined
@@ -1573,7 +1575,7 @@ export class PageEngine {
           action.checkPostDispatch()
           await handle.focus()
           action.checkPostDispatch()
-          const focusedCheck = await handle.evaluate(fieldInfo, [rule.selector])
+          const focusedCheck = await handle.evaluate(fieldInfo, this.obs.fieldOptions([rule.selector]))
           if (!focusedCheck.connected || !focusedCheck.focus || !permitted(rule, resolved.frame, focusedCheck)) {
             fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
           }
@@ -1583,97 +1585,71 @@ export class PageEngine {
           }
           secretValue = grantRep.value
           this.markConfidential()
-          this.obs.grantedFields.add(rule.selector)
+          await this.obs.markGrant(handle, rule.selector)
           this.authorized = { rule, locator: resolved.locator }
         }
 
-        await this.obs.markAgentWriteStart(resolved.frame)
+        const checkReceiver = async () => {
+          action.checkPostDispatch()
+          await this.obs.checkParentFocus(resolved.frame)
+          const live = await handle.evaluate(fieldInfo, this.obs.fieldOptions()).catch(() => null)
+          if (!live?.connected || !live.focus || (rule && !permitted(rule, resolved.frame, live))) {
+            fail('FOCUS_CHANGED', 'dispatch', 'unknown', 'outcome')
+          }
+          action.checkPostDispatch()
+        }
+        const write = async (run: () => Promise<unknown>, focused = false) => {
+          if (focused) await checkReceiver()
+          await this.obs.writePrimitive(handle, witness, async () => {
+            action.checkPostDispatch()
+            await run()
+          }, focused, typeof val === 'object' && 'checked' in val ? { checked: val.checked, timeoutMs } : undefined)
+        }
+        const refresh = async () => {
+          witness = await this.obs.verifyElementWitness(handle, witness, { frame: resolved.frame, checkEditEpoch: true })
+          if (!witness.agentValueMatches) fail('USER_EDITED', 'dispatch', 'unknown', 'outcome')
+        }
         try {
           if (typeof val === 'string') {
-            await handle.fill(val, { timeout: timeoutMs })
-          } else if ('grant' in val) {
-            const text = secretValue ?? ''
-            // Re-verify authorized field focus, identity, and stop state AFTER markAgentWriteStart()
-            const assertGrantReady = async () => {
-              action.checkPostDispatch()
-              const liveInfo = await handle.evaluate(fieldInfo, [rule!.selector]).catch(() => null)
-              if (!liveInfo || !liveInfo.connected || !liveInfo.focus || !permitted(rule!, resolved.frame, liveInfo)) {
-                fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
-              }
-              action.checkPostDispatch()
-            }
-            try {
-              if (val.typing) {
-                if (val.clearFirst) {
-                  await assertGrantReady()
-                  await handle.fill('', { timeout: timeoutMs })
-                }
-                for (const ch of text) {
-                  await assertGrantReady()
-                  await this.page.keyboard.type(ch)
-                }
-              } else {
-                await assertGrantReady()
-                await handle.fill(text, { timeout: timeoutMs })
-              }
-            } catch (e) {
-              if (e instanceof AsideError) throw e
-              // Never allow Playwright error messages to echo a granted secret
-              fail('OUTCOME_UNKNOWN', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome', {
-                reason: 'failed while filling granted field',
-              })
-            }
+            await write(() => handle.fill(val, { timeout: timeoutMs }))
           } else if ('checked' in val) {
-            await handle.setChecked(val.checked, { timeout: timeoutMs })
+            await write(() => handle.setChecked(val.checked, { timeout: timeoutMs }))
           } else if ('slider' in val) {
-            await handle.fill(String(val.slider), { timeout: timeoutMs })
+            await write(() => handle.fill(String(val.slider), { timeout: timeoutMs }))
             const readback = await handle.evaluate((el) => Number((el as HTMLInputElement).value))
             const tol = sliderSpec?.step && sliderSpec.step > 0 ? sliderSpec.step / 2 + 1e-9 : 1e-6
             if (!Number.isFinite(readback) || Math.abs(readback - val.slider) > tol) {
-              fail('OUTCOME_UNKNOWN', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome', {
-                reason: 'slider readback did not match target value',
-              })
+              fail('OUTCOME_UNKNOWN', 'dispatch', 'unknown', 'outcome', { reason: 'slider readback did not match target value' })
             }
           } else if ('select' in val) {
-            const opts = (selectIndexes ?? []).map((index) => ({ index }))
-            await handle.selectOption(opts, { timeout: timeoutMs })
-          } else if ('type' in val) {
-            await handle.focus()
+            await write(() => handle.selectOption((selectIndexes ?? []).map(index => ({ index })), { timeout: timeoutMs }))
+          } else if ('grant' in val && !val.typing) {
+            await write(() => handle.fill(secretValue!, { timeout: timeoutMs }), true)
+          } else {
+            if (!isGrant) await handle.focus()
             if (val.clearFirst) {
-              await handle.fill('', { timeout: timeoutMs })
+              await write(() => handle.fill('', { timeout: timeoutMs }), true)
+              await refresh()
             }
-            for (const ch of val.type) {
-              action.checkPostDispatch()
-              const stillFocused = await handle
-                .evaluate((el) => el.isConnected && document.activeElement === el)
-                .catch(() => false)
-              if (!stillFocused) {
-                fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
-              }
-              await this.page.keyboard.type(ch, { delay: val.delayMs ?? 0 })
+            const text = 'type' in val ? val.type : secretValue!
+            let first = true
+            for (const ch of text) {
+              if (!first && 'type' in val && val.delayMs) await delay(val.delayMs, undefined, { signal: action.signal })
+              first = false
+              await this.obs.verifyElementWitness(handle, witness, { frame: resolved.frame, checkEditEpoch: true, checkValue: true })
+              await write(() => this.page.keyboard.type(ch), true)
+              await checkReceiver()
+              await refresh()
             }
           }
-
           if (field.submit) {
-            action.checkPostDispatch()
-            if (isGrant && rule) {
-              const submitInfo = await handle.evaluate(fieldInfo, [rule.selector]).catch(() => null)
-              if (!submitInfo || !submitInfo.connected || !submitInfo.focus || !permitted(rule, resolved.frame, submitInfo)) {
-                fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
-              }
-            } else {
-              const stillFocused = await handle
-                .evaluate((el) => el.isConnected && document.activeElement === el)
-                .catch(() => false)
-              if (!stillFocused) {
-                fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
-              }
-            }
-            action.checkPostDispatch()
-            await this.page.keyboard.press('Enter')
+            await refresh()
+            await this.verifyAuthorizedSubmitGuard()
+            await write(() => this.page.keyboard.press('Enter'), true)
           }
-        } finally {
-          await this.obs.markAgentWriteEnd(resolved.locator, resolved.frame)
+        } catch (error) {
+          if (!sensitive || error instanceof AsideError) throw error
+          fail('OUTCOME_UNKNOWN', 'dispatch', 'unknown', 'outcome', { reason: 'sensitive field input failed' })
         }
 
         action.inFlightIndex = undefined
@@ -1687,50 +1663,40 @@ export class PageEngine {
   }
 
   private async runPress(args: Record<string, unknown>, _s: PageSettings, action: ActionGuard): Promise<void> {
-    await this.obs.checkFocus()
-
-    // Reject active IME composition and verify focus is editable when inserting text
-    const focusState = await this.page
-      .evaluate(() => {
-        const doc = document
-        const el = doc.activeElement
-        if (!el) return { present: false, editable: false, composing: false }
-        const tag = el.tagName.toLowerCase()
-        const editable =
-          tag === 'textarea' ||
-          tag === 'select' ||
-          (tag === 'input' && !['button', 'submit', 'reset', 'image', 'hidden'].includes((el as HTMLInputElement).type)) ||
-          (el as HTMLElement).isContentEditable
-        const composing = Boolean((window as unknown as { __aside_ime_composing?: boolean }).__aside_ime_composing)
-        return { present: true, editable, composing }
+    const focused = await this.obs.checkFocus()
+    const chord = typeof args.chord === 'string' ? normalizeChord(args.chord) : undefined
+    const text = typeof args.text === 'string' ? args.text : undefined
+    if (text === undefined && !chord) fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+    if (text !== undefined && !focused.editable) fail('FOCUS_CHANGED', 'locate', 'none', 'inspect')
+    const mutating = !chord || !['Tab', 'Shift+Tab', 'Escape'].includes(chord)
+    if (mutating && focused.editable) {
+      await this.obs.assertEditableSafe(focused.handle, {
+        frame: focused.frame, witness: focused.witness, allowReplaceRef: false,
       })
-      .catch(() => ({ present: true, editable: true, composing: false }))
-
-    if (!focusState.present || focusState.composing) {
-      fail('FOCUS_CHANGED', 'locate', 'none', 'inspect', { reason: 'focus missing or IME composition active' })
     }
-    if ('text' in args && typeof args.text === 'string' && !focusState.editable) {
-      fail('FOCUS_CHANGED', 'locate', 'none', 'inspect', { reason: 'focused element is not editable for text input' })
-    }
-
+    if (args.enter || chord?.endsWith('Enter')) await this.verifyAuthorizedSubmitGuard()
     await action.dispatch()
-    if (typeof args.chord === 'string') {
-      await this.page.keyboard.press(normalizeChord(args.chord))
-    } else if (typeof args.text === 'string') {
-      await this.obs.markAgentWriteStart()
-      try {
-        await this.page.keyboard.insertText(args.text)
-        if (args.enter) {
-          action.checkPostDispatch()
-          await this.obs.checkFocus(false)
-          action.checkPostDispatch()
-          await this.page.keyboard.press('Enter')
-        }
-      } finally {
-        await this.obs.markAgentWriteEnd()
+    try {
+      await this.obs.checkFocus()
+      const run = async () => {
+        action.checkPostDispatch()
+        if (chord) await this.page.keyboard.press(chord)
+        else await this.page.keyboard.insertText(text!)
       }
-    } else {
-      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+      if (mutating && focused.editable) await this.obs.writePrimitive(focused.handle, focused.witness, run, true)
+      else await run()
+      if (args.enter) {
+        await this.verifyAuthorizedSubmitGuard()
+        const live = await this.obs.checkFocus(false)
+        await this.obs.assertEditableSafe(live.handle, { frame: live.frame, witness: live.witness, allowReplaceRef: false })
+        await this.obs.writePrimitive(live.handle, live.witness, () => {
+          action.checkPostDispatch()
+          return this.page.keyboard.press('Enter')
+        }, true)
+      }
+    } catch (error) {
+      if (!focused.sensitive || error instanceof AsideError) throw error
+      fail('OUTCOME_UNKNOWN', 'dispatch', 'unknown', 'outcome', { reason: 'sensitive keyboard input failed' })
     }
   }
 
@@ -1829,17 +1795,14 @@ export class PageEngine {
 
   private async runInspect(args: Record<string, unknown>, s: PageSettings, signal: AbortSignal): Promise<ActionReply> {
     const pageId = s.page ?? this.item
-    const result = await this.obs.inspect(args as InspectInput, {
-      pageId,
-      rules: s.rules,
-      signal,
+    const { wire, after, ariaYaml, inspectStage, inspectLinks } = await this.obs.stageInspect(args as InspectInput, {
+      pageId, rules: s.rules, signal, after: () => this.trace.currentActionWatermark(),
+      artifact: s.inspectArtifact, restricted: !!s.inspectDocument,
     })
-    const { ariaYaml, ...wire } = result
-    const after = this.trace.currentActionWatermark()
     const data: Record<string, unknown> = { ...wire, after }
     let artifactData: ArtifactData | undefined
     if (args.cache === true) {
-      const jsonBuf = Buffer.from(JSON.stringify(wire), 'utf8')
+      const jsonBuf = Buffer.from(JSON.stringify(data), 'utf8')
       artifactData = {
         data: jsonBuf,
         mime: 'application/json',
@@ -1848,7 +1811,7 @@ export class PageEngine {
         ...(ariaYaml ? { ariaYaml } : {}),
       }
     }
-    return { data, artifactData }
+    return { data, artifactData, inspectStage, inspectLinks }
   }
 
   private async evaluateWaitCondition(
@@ -2367,8 +2330,15 @@ export class PageEngine {
       after: args.after as ScreenshotOptions['after'],
       inline: args.inline as boolean | undefined,
     }
-    await action.dispatch()
-    const shot = await this.visual.screenshot(opts, action.signal)
+    const prepared = await this.visual.prepareScreenshot(opts, action.signal)
+    let shot
+    try {
+      action.checkPreDispatch()
+      await action.dispatch()
+      shot = await this.visual.capturePrepared(prepared, action.signal)
+    } finally {
+      await prepared.handle?.dispose().catch(() => {})
+    }
     const ext = opts.format ?? 'png'
     return {
       data: {
@@ -2391,7 +2361,7 @@ export class PageEngine {
 
   private async runLogs(args: Record<string, unknown>, s: PageSettings, signal: AbortSignal): Promise<ActionReply> {
     const pageId = s.page ?? this.item
-    const result = await this.trace.logs(args as LogsInput, { pageId, signal })
+    const result = await this.trace.logs(args as LogsInput, { pageId, signal, artifact: s.inspectArtifact })
     let artifactData: ArtifactData | undefined
     if (args.cache === true) {
       const buf = Buffer.from(JSON.stringify(result), 'utf8')
@@ -2403,7 +2373,7 @@ export class PageEngine {
   private async runRequest(args: Record<string, unknown>, s: PageSettings, signal: AbortSignal): Promise<ActionReply> {
     guard(signal)
     const pageId = s.page ?? this.item
-    const result = await this.trace.request(args as RequestInput, { pageId })
+    const result = await this.trace.request(args as RequestInput, { pageId, artifact: s.inspectArtifact })
     guard(signal)
     let artifactData: ArtifactData | undefined
     if (args.cache === true) {
@@ -3193,6 +3163,14 @@ export class PageEngine {
       const expected = check.value as string | boolean
       const locatorExpr = formatVerifyLocator(target, lang, testIdAttr)
       const resolved = await this.obs.resolveTarget(target, { timeoutMs, signal })
+      const value = await this.obs.compareFieldValue(resolved, expected)
+      if (value.sensitive) {
+        return { data: {
+          kind: 'check', matched: value.matched, actual: ['<redacted>'],
+          ...(!value.matched ? { diff: '<redacted>' } : {}),
+          codeSample: '<redacted>',
+        } }
+      }
       if (typeof expected === 'boolean') {
         const checked = await resolved.locator.isChecked().catch(() => false)
         const matched = checked === expected
@@ -3206,9 +3184,7 @@ export class PageEngine {
           },
         }
       }
-      const actualVal = await resolved.locator.inputValue().catch(async () =>
-        (await resolved.locator.textContent().catch(() => '')) ?? '',
-      )
+      const actualVal = value.actual
       const matched = actualVal === expected
       return {
         data: {
@@ -3416,7 +3392,11 @@ export class PageEngine {
     signal: AbortSignal,
     hooks?: RunHooks,
   ): Promise<ActionReply> {
+    if (s.inspectDocument && (this.obs.document() !== s.inspectDocument || this.prompt)) {
+      fail('STALE_PAGE', 'locate', 'none', 'status')
+    }
     if (s.document) this.obs.syncDocument(s.document)
+    this.obs.ruleSelectors = s.rules.map(r => r.selector)
     guard(signal)
 
     // Read-only tools (NEVER consume page token, NEVER trigger write dispatch)
@@ -3453,26 +3433,24 @@ export class PageEngine {
 
     // Write tools: refuse pre-dispatch if a prompt is already pending (except `answer`)
     if (this.prompt && c.name !== 'answer') {
-      fail('PENDING', 'observe', 'none', 'wait', {
+      fail('PENDING', 'observe', 'none', 'status', {
         reason: `a ${this.prompt.info.kind} prompt is already pending; answer it first`,
       })
     }
 
     const startWatermark = this.trace.currentActionWatermark()
     const receipt = s.receipt ?? (typeof c.args.key === 'string' ? c.args.key : token('op'))
-    this.lastOp = receipt
-    this.lastKey = s.key ?? (typeof c.args.key === 'string' ? c.args.key : undefined)
-
-    if (c.name !== 'screenshot') {
-      this.visual.startWrite(receipt, c.name === 'click' || c.name === 'pointer' || c.name === 'press' || c.name === 'fill')
-    }
-
     const stopController = new AbortController()
     this.activeAbort = stopController
     const combinedSignal = AbortSignal.any([signal, stopController.signal])
     const startStopEpoch = this.stopEpoch
 
     const onDispatch = async () => {
+      this.lastOp = receipt
+      this.lastKey = s.key ?? (typeof c.args.key === 'string' ? c.args.key : undefined)
+      if (c.name !== 'screenshot') {
+        this.visual.startWrite(receipt, ['click', 'pointer', 'press', 'fill'].includes(c.name))
+      }
       if (hooks?.onDispatch) {
         await hooks.onDispatch()
       } else {
@@ -3544,6 +3522,10 @@ export class PageEngine {
       const pendingPrompt = new Promise<ActionReply>((_resolve, reject) => {
         this.interrupt = (info) => {
           action.interrupt()
+          if (!action.issued) {
+            reject(new AsideError({ ok: false, code: 'PENDING', stage: 'observe', effect: 'none', next: 'status' }))
+            return
+          }
           // Prompt interrupted an active dispatched write: throw bound PROMPT with effect 'unknown', next 'answer'
           const fillExtras =
             c.name === 'fill' && fillTotal !== undefined
@@ -3573,6 +3555,7 @@ export class PageEngine {
       })
 
       const reply = await Promise.race([execute(), pendingPrompt])
+      if (!this.prompt && ['fill', 'press', 'click'].includes(c.name)) await this.obs.focus().catch(() => undefined)
       const ev = this.trace.actionEventsSince(startWatermark)
       const title = clean(await this.page.title().catch(() => ''))
       const url = safeURL(this.page.url())
@@ -3616,9 +3599,7 @@ export class PageEngine {
           delete err.fault.uncertainIndex
           err.fault.failedIndex = completed
           err.fault.effect = completed > 0 ? 'partial' : 'none'
-          if (completed > 0 && !['outcome', 'status', 'wait', 'stop', 'reconcile', 'handoff', 'inspect', 'review'].includes(err.fault.next)) {
-            err.fault.next = 'inspect'
-          }
+          if (completed > 0) err.fault.next = 'inspect'
         }
       }
       // Attach latest action events and document metadata if safe

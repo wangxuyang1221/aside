@@ -50,7 +50,7 @@ export function classify(request,reply){
     (request.args.task&&r.task!==request.args.task)||(request.args.item&&r.item!==request.args.item)||
     (r.page&&r.page===request.args.page)||
     (request.task&&r.task!==request.task)||(request.item&&r.item!==request.item))return 'reconcile'
- if(r.state==='expired'||r.effect==='unknown'||r.pending||r.needs)return 'reconcile'
+ if(r.state==='expired'||r.effect==='unknown'||r.uncertainIndex!==undefined||r.pending||r.needs)return 'reconcile'
  if(r.state!=='settled')return 'wait'
  if(r.code&&['STOPPED','HUMAN_ACTIVE','USER_EDITED','REVOKED'].includes(r.code))return 'handoff'
  if(r.effect==='done')return 'verify'

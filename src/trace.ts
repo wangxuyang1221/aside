@@ -1,7 +1,8 @@
 // Aside 0.6.0-alpha diagnostics (S5 logs & request) and per-page EventInfo stream.
 
 import type { ConsoleMessage, Download, Frame, Page, Request, Response, Worker } from 'playwright-core'
-import { clean, fail, guard, jsonBytes, safeURL, token } from './errors.js'
+import { envelopeBytes, fitText, type Reservation } from './inspectBudget.js'
+import { clean, fail, guard, safeURL, token } from './errors.js'
 import type { FrameTracker } from './frames.js'
 import { filterMatches, parseBoundedRegex } from './observe.js'
 import { defaultSettings, type EffectiveSettings, type Policy } from './policy.js'
@@ -108,6 +109,7 @@ export type RequestResult = {
 }
 
 export type TraceOptions = {
+  onNavigation?: (event: EventInfo) => void
   frames?: FrameTracker
   policy?: Pick<Policy, 'settings'>
   pageId?: string
@@ -174,13 +176,6 @@ type RequestCursor = {
   request?: PayloadPart
   response?: PayloadPart
   gaps?: string[]
-  // Text/base64 body continuation state
-  targetPart: 'request' | 'response'
-  fullBody: string
-  encoding: 'text' | 'base64'
-  totalSize: number
-  redacted?: boolean
-  offset: number
 }
 
 // --- Constants & Helpers ---
@@ -292,7 +287,7 @@ export class Trace {
     this.pageId = options?.pageId ?? 'page'
     this.currentDocId = this.frames?.mainDocument ?? token('doc')
 
-    this.attachListeners()
+    this.attachListeners(options?.onNavigation)
   }
 
   private get docId(): string {
@@ -304,7 +299,7 @@ export class Trace {
     return this.frames ? this.frames.idOf(frame) : undefined
   }
 
-  private attachListeners(): void {
+  private attachListeners(onNavigation?: TraceOptions['onNavigation']): void {
     const page = this.page
 
     page.on('framenavigated', (frame) => {
@@ -336,7 +331,8 @@ export class Trace {
       })
 
       if (isMain) {
-        this.recordActionEvent({ kind: 'navigation', url })
+        const event = this.recordActionEvent({ kind: 'navigation', url })
+        onNavigation?.(event)
       }
     })
 
@@ -526,13 +522,13 @@ export class Trace {
 
     page.on('download', (dl: Download) => {
       if (this.hidden) return
+      // PageEngine publishes the action event once it has allocated the download ID.
       const url = safeURL(dl.url())
       this.pushRing({
         kind: 'download',
         url,
         text: clean(dl.suggestedFilename(), 256),
       })
-      this.recordActionEvent({ kind: 'download', url })
     })
 
     page.on('crash', () => {
@@ -723,7 +719,7 @@ export class Trace {
     for (const [k, c] of this.logsCursors) {
       if (c.expiresAt <= now) this.logsCursors.delete(k)
     }
-    while (this.logsCursors.size >= MAX_CURSORS) {
+    while (this.logsCursors.size > MAX_CURSORS) {
       const oldest = this.logsCursors.keys().next().value
       if (!oldest) break
       this.logsCursors.delete(oldest)
@@ -731,7 +727,7 @@ export class Trace {
     for (const [k, c] of this.requestCursors) {
       if (c.expiresAt <= now) this.requestCursors.delete(k)
     }
-    while (this.requestCursors.size >= MAX_CURSORS) {
+    while (this.requestCursors.size > MAX_CURSORS) {
       const oldest = this.requestCursors.keys().next().value
       if (!oldest) break
       this.requestCursors.delete(oldest)
@@ -740,7 +736,7 @@ export class Trace {
 
   // --- S5 `logs` ---
 
-  async logs(input: LogsInput, options: { pageId?: string; signal?: AbortSignal } = {}): Promise<LogsResult> {
+  async logs(input: LogsInput, options: { pageId?: string; signal?: AbortSignal; artifact?: Reservation } = {}): Promise<LogsResult> {
     if (this.hidden) fail('CONFIDENTIAL', 'authorize', 'none', 'allow', { reason: 'page is confidential' })
     const pageId = options.pageId ?? input.page ?? this.pageId
 
@@ -782,7 +778,7 @@ export class Trace {
               }
             : undefined
         const watermark = this.issueWatermark(latestSeq, networkList)
-        return this.paginateLogs(pageId, collected.entries, watermark, collected.lost, collected.gaps, 0)
+        return this.paginateLogs(pageId, collected.entries, watermark, collected.lost, collected.gaps, 0, options.artifact)
       }
       const remaining = deadline - Date.now()
       await this.waitSignal(this.logWaiters, Math.min(remaining, 250), options.signal)
@@ -877,25 +873,34 @@ export class Trace {
     lost: number,
     gaps: string[],
     offset: number,
+    artifact?: Reservation,
   ): LogsResult {
-    const budget = Math.max(1024, this.settings.outputBytes - 1024)
+    const budget = this.settings.outputBytes
     const slice: LogRow[] = []
-    let used = 0
+    const cursor = token('cur')
+    gaps = [...gaps]
     let idx = offset
-
+    const fits = (row: LogRow) => envelopeBytes({
+      entries: [...slice, row], watermark, lost: lost || undefined, gaps: gaps.length ? gaps : undefined,
+      more: idx + 1 < allEntries.length ? cursor : undefined,
+    }, artifact) <= budget
     while (idx < allEntries.length) {
-      const row = allEntries[idx]
-      const sz = jsonBytes(row) + 2
-      if (slice.length > 0 && used + sz > budget) break
+      let row = allEntries[idx]
+      if (!fits(row)) {
+        if (slice.length) break
+        const { id, seq, kind, request, index } = row
+        const minimal = { id, seq, kind, request, index }
+        if (!gaps.includes('ENTRY_TRUNCATED')) gaps.push('ENTRY_TRUNCATED')
+        const text = fitText(row.text ?? row.url ?? '', 0, budget, text => fits({ ...minimal, text }))
+        row = { ...minimal, text }
+      }
       slice.push(row)
-      used += sz
       idx++
     }
 
     let more: string | undefined
     if (idx < allEntries.length) {
-      this.pruneCursors()
-      more = token('cur')
+      more = cursor
       this.logsCursors.set(more, {
         cursor: more,
         page: pageId,
@@ -906,6 +911,7 @@ export class Trace {
         entries: allEntries,
         offset: idx,
       })
+      this.pruneCursors()
     }
 
     return {
@@ -926,15 +932,16 @@ export class Trace {
     if (cur.page !== pageId) {
       fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'cursor belongs to a different page' })
     }
+    const result = this.paginateLogs(pageId, cur.entries, cur.watermark, cur.lost ?? 0, cur.gaps ?? [], cur.offset)
     this.logsCursors.delete(cursorId)
-    return this.paginateLogs(pageId, cur.entries, cur.watermark, cur.lost ?? 0, cur.gaps ?? [], cur.offset)
+    return result
   }
 
   // --- S5 `request` (Never re-fetches!) ---
 
   async request(
     input: RequestInput,
-    options: { pageId?: string; allowSensitiveHeaders?: boolean } = {},
+    options: { pageId?: string; allowSensitiveHeaders?: boolean; artifact?: Reservation } = {},
   ): Promise<RequestResult> {
     if (this.hidden) fail('CONFIDENTIAL', 'authorize', 'none', 'allow', { reason: 'page is confidential' })
     const pageId = options.pageId ?? input.page ?? this.pageId
@@ -1049,7 +1056,7 @@ export class Trace {
       }
     }
 
-    return this.paginateRequestDetail(pageId, entryRow, reqPart, resPart, gaps)
+    return this.paginateRequestDetail(pageId, entryRow, reqPart, resPart, gaps, options.artifact, part)
   }
 
   private paginateRequestDetail(
@@ -1058,68 +1065,72 @@ export class Trace {
     reqPart: PayloadPart | undefined,
     resPart: PayloadPart | undefined,
     gaps: string[],
+    artifact?: Reservation,
+    part?: RequestPart,
   ): RequestResult {
-    const budget = Math.max(1024, this.settings.outputBytes - 1024)
-    const baseSize =
-      jsonBytes(entry) +
-      (reqPart?.headers ? jsonBytes(reqPart.headers) : 0) +
-      (resPart?.headers ? jsonBytes(resPart.headers) : 0)
-    const bodyBudget = Math.max(512, budget - baseSize)
-
-    // Prioritize paginating response body if oversized, else request body
-    const outReq = reqPart ? { ...reqPart } : undefined
-    const outRes = resPart ? { ...resPart } : undefined
-    let more: string | undefined
-
-    const sliceBody = (
-      target: 'request' | 'response',
-      partObj: PayloadPart,
-      allowBudget: number,
-    ): string | undefined => {
-      if (!partObj.body || Buffer.byteLength(partObj.body, 'utf8') <= allowBudget) return undefined
-      const full = partObj.body
-      let end = Math.min(full.length, allowBudget)
-      while (end > 1 && Buffer.byteLength(full.slice(0, end), 'utf8') > allowBudget) {
-        end = Math.max(1, Math.floor(end / 2))
+    const limit = this.settings.outputBytes
+    const cursor = token('cur')
+    const fits = (data: RequestResult) => envelopeBytes(data, artifact, undefined,
+      part === 'request-body' ? data.request?.body : part === 'response-body' ? data.response?.body : undefined) <= limit
+    const wire: RequestResult = { entry, request: reqPart, response: resPart, gaps: gaps.length ? gaps : undefined }
+    if (fits(wire)) return wire
+    // Reserve room for one unit and the continuation before consuming headers.
+    const { id, seq, kind, request, index } = entry
+    const minimal = { id, seq, kind, request, index }
+    const compact = () => {
+      if (gaps.includes('ENTRY_TRUNCATED')) fail('OVER_BUDGET', 'encode', 'none', 'fix')
+      return this.paginateRequestDetail(pageId, minimal, reqPart, resPart, [...gaps, 'ENTRY_TRUNCATED'], artifact, part)
+    }
+    if (!fits({ entry, more: cursor, gaps: wire.gaps })) return compact()
+    const rest: RequestResult = { ...wire }
+    const out: RequestResult = { entry, more: cursor, gaps: wire.gaps }
+    for (const key of ['request', 'response'] as const) {
+      const current = rest[key]
+      if (!current) continue
+      if (fits({ ...out, [key]: current })) {
+        out[key] = current
+        delete rest[key]
+        continue
       }
-      partObj.body = full.slice(0, end)
+      if (out.request) break
+      const { headers, body, ...info } = current
+      const piece: PayloadPart = { ...info }
+      if (!fits({ ...out, [key]: piece })) return compact()
+      if (headers?.length) {
+        piece.headers = []
+        for (const header of headers) {
+          piece.headers.push(header)
+          if (!fits({ ...out, [key]: piece })) { piece.headers.pop(); break }
+        }
+        if (piece.headers.length < headers.length) {
+          const used = piece.headers.length
+          if (!used) {
+            if (!gaps.includes('ENTRY_TRUNCATED') && fits({ ...out, entry: minimal,
+              [key]: { ...piece, headers: [headers[0]] }, gaps: [...gaps, 'ENTRY_TRUNCATED'] })) return compact()
+            delete piece.headers
+            out.gaps = [...new Set([...gaps, 'HEADER_TRUNCATED'])]
+            if (!fits({ ...out, [key]: piece })) return compact()
+          }
+          rest[key] = { ...current, headers: headers.slice(used || 1) }
+          out[key] = piece
+          break
+        }
+      }
+      if (body) {
+        const data = fitText(body, 0, limit, data => fits({ ...out, [key]: { ...piece, body: data } }))
+        if (!data && !piece.headers?.length) return compact()
+        if (data) piece.body = data
+        rest[key] = { ...info, body: body.slice(data.length) }
+      } else delete rest[key]
+      out[key] = piece
+      break
+    }
+    if (!rest.request && !rest.response) delete out.more
+    else {
+      this.requestCursors.set(cursor, { ...rest, cursor, page: pageId, expiresAt: Date.now() + CURSOR_TTL_MS })
       this.pruneCursors()
-      const cursorId = token('cur')
-      this.requestCursors.set(cursorId, {
-        cursor: cursorId,
-        page: pageId,
-        expiresAt: Date.now() + CURSOR_TTL_MS,
-        entry,
-        ...(target === 'response' ? {} : {}),
-        gaps: gaps.length ? [...gaps] : undefined,
-        targetPart: target,
-        fullBody: full,
-        encoding: partObj.encoding ?? 'text',
-        totalSize: partObj.size ?? Buffer.byteLength(full, 'utf8'),
-        redacted: partObj.redacted,
-        offset: end,
-      })
-      return cursorId
     }
-
-    if (outRes?.body && Buffer.byteLength(outRes.body, 'utf8') > bodyBudget) {
-      // Truncate request body inline if both are huge to keep single cursor coherent
-      if (outReq?.body && Buffer.byteLength(outReq.body, 'utf8') > 512) {
-        outReq.body = outReq.body.slice(0, 512)
-        gaps.push('REQUEST_BODY_TRUNCATED')
-      }
-      more = sliceBody('response', outRes, bodyBudget)
-    } else if (outReq?.body && Buffer.byteLength(outReq.body, 'utf8') > bodyBudget) {
-      more = sliceBody('request', outReq, bodyBudget)
-    }
-
-    return {
-      entry,
-      ...(outReq ? { request: outReq } : {}),
-      ...(outRes ? { response: outRes } : {}),
-      ...(more ? { more } : {}),
-      ...(gaps.length ? { gaps: [...new Set(gaps)] } : {}),
-    }
+    return out
   }
 
   private continueRequestCursor(pageId: string, cursorId: string): RequestResult {
@@ -1131,40 +1142,8 @@ export class Trace {
     if (cur.page !== pageId) {
       fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'cursor belongs to a different page' })
     }
+    const result = this.paginateRequestDetail(pageId, cur.entry, cur.request, cur.response, cur.gaps ?? [])
     this.requestCursors.delete(cursorId)
-
-    const budget = Math.max(1024, this.settings.outputBytes - 1024)
-    const start = cur.offset
-    let end = Math.min(cur.fullBody.length, start + budget)
-    while (end > start + 1 && Buffer.byteLength(cur.fullBody.slice(start, end), 'utf8') > budget) {
-      end = Math.max(start + 1, Math.floor((start + end) / 2))
-    }
-
-    const chunk = cur.fullBody.slice(start, end)
-    let more: string | undefined
-    if (end < cur.fullBody.length) {
-      this.pruneCursors()
-      more = token('cur')
-      this.requestCursors.set(more, {
-        ...cur,
-        cursor: more,
-        expiresAt: Date.now() + CURSOR_TTL_MS,
-        offset: end,
-      })
-    }
-
-    const partObj: PayloadPart = {
-      body: chunk,
-      encoding: cur.encoding,
-      size: cur.totalSize,
-      ...(cur.redacted ? { redacted: true } : {}),
-    }
-
-    return {
-      entry: cur.entry,
-      ...(cur.targetPart === 'request' ? { request: partObj } : { response: partObj }),
-      ...(more ? { more } : {}),
-      ...(cur.gaps?.length ? { gaps: cur.gaps } : {}),
-    }
+    return result
   }
 }

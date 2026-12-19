@@ -4,8 +4,8 @@
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runInNewContext } from 'node:vm'
-import type { Frame, JSHandle, Locator, Page } from 'playwright-core'
-import { clean, fail, guard, jsonBytes, safeURL, token } from './errors.js'
+import type { Frame, ElementHandle, Locator, Page } from 'playwright-core'
+import { clean, destination, fail, guard, jsonBytes, safeURL, token } from './errors.js'
 import {
   FrameTracker,
   frameOrigin,
@@ -22,6 +22,8 @@ import {
   type Policy,
   type Rules,
 } from './policy.js'
+import { packInspect, type Fragment, type Position, type Reservation } from './inspectBudget.js'
+import type { FrameGap } from './frames.js'
 import type { FocusInfo, NodeInfo } from './tools.js'
 
 // --- Public 0.6 Target & Inspect Types ---
@@ -114,6 +116,8 @@ export type DiffChange = {
 }
 
 export type InspectBase = {
+  fragments?: Fragment[]
+  frameGaps?: FrameGap[]
   page: string
   version: string
   document: string
@@ -217,6 +221,7 @@ type RawAriaTree = {
 }
 
 type StoredRef = {
+  frameScoped?: boolean
   ref: string
   native: string
   frame: Frame
@@ -259,27 +264,23 @@ type StoredSnapshot = {
   nodes: NodeInfo[]
 }
 
-type CursorEntry = {
-  cursor: string
-  page: string
-  document: string
-  version: string
-  kind: 'tree' | 'text' | 'links' | 'diff'
-  expiresAt: number
-  title?: string
-  url?: string
-  signals?: string[]
-  focus?: FocusInfo
-  frames?: FrameInfo[]
-  gaps?: string[]
-  total?: number
-  base?: string
-  // Frozen payload items
-  nodes?: NodeInfo[]
-  links?: LinkEntry[]
-  changes?: DiffChange[]
-  text?: string
-  offset: number
+type Capture = {
+  refs: Map<string, StoredRef>
+  links: Map<string, LinkTicketRecord>
+  replacements: Map<string, ReplaceTokenRecord>
+  snapshot?: StoredSnapshot
+  restricted: boolean
+}
+
+type Frozen = { source: InspectResult; capture: Capture; bytes: number }
+type CursorEntry = Frozen & { position: Position; expiresAt: number }
+type Stage = Frozen & { previous?: string; wire: InspectResult; next?: Position }
+
+const MAX_FROZEN = 16 * 1024 * 1024
+
+function publish<T>(map: Map<string, T>, key: string, value: T, limit: number) {
+  map.set(key, value)
+  while (map.size > limit) map.delete(map.keys().next().value!)
 }
 
 // --- Constants & Helpers ---
@@ -288,6 +289,7 @@ export const SECRET_FIELDS =
   'input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete^=cc-]'
 
 const MAX_REFS = 4096
+const WITNESS_CONCURRENCY = 16
 const MAX_REPLACE_REFS = 1024
 const MAX_SNAPSHOTS = 16
 const SNAPSHOT_TTL_MS = 120_000
@@ -323,7 +325,9 @@ const EDIT_OBSERVER_SCRIPT = `(() => {
   if (window[SYM]) return;
   let editEpoch = 0;
   let nextNodeId = 1;
-  let agentWriteDepth = 0;
+  const writes = new WeakMap();
+  const protectedFields = new WeakSet();
+  const granted = new WeakSet();
   const nodeIds = new WeakMap();
   const records = new WeakMap();
 
@@ -343,7 +347,8 @@ const EDIT_OBSERVER_SCRIPT = `(() => {
   const isSensitiveEl = (el) => {
     if (!el || el.nodeType !== 1) return false;
     try {
-      return el.matches(${JSON.stringify(SECRET_FIELDS)});
+      if (el.matches(${JSON.stringify(SECRET_FIELDS)})) protectedFields.add(el);
+      return protectedFields.has(el);
     } catch {
       return false;
     }
@@ -455,11 +460,19 @@ const EDIT_OBSERVER_SCRIPT = `(() => {
     const rec = ensureRecord(el);
     const val = readVal(el);
     const digest = hashText(val);
-    if (agentWriteDepth > 0) {
-      rec.agentWritten = true;
-      rec.agentLastHash = digest;
-      return;
+    const marker = writes.get(el);
+    if (marker && marker.epoch === rec.lastEditEpoch && performance.now() < marker.expires) {
+      if (marker.toggle) {
+        // A background tab can take seconds to become stable before setChecked clicks.
+        // Only the expected native input/change pair belongs to this toggle.
+        if (ev.isTrusted && ev.type === marker.next && el.checked === marker.toggle.checked) {
+          marker.next = ev.type === 'input' ? 'change' : undefined;
+          return;
+        }
+      } else if (!['compositionstart','paste','cut','drop'].includes(ev.type)) return;
     }
+    // A browser can defer the change event until a subsequent blur.
+    if (ev.type === 'change' && rec.agentWritten && digest === rec.agentLastHash) return;
     if (ev.type === 'keydown') {
       const key = ev.key || '';
       if (['Tab', 'Shift', 'Control', 'Alt', 'Meta', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'CapsLock'].includes(key)) {
@@ -491,21 +504,31 @@ const EDIT_OBSERVER_SCRIPT = `(() => {
     getEpoch() {
       return editEpoch;
     },
-    startAgentWrite() {
-      agentWriteDepth++;
+    protect(el) { protectedFields.add(el); },
+    markGrant(el) { protectedFields.add(el); granted.add(el); },
+    isGranted(el) { return granted.has(el); },
+    startAgentWrite(el, epoch, digest, focused, toggle) {
+      if (focused && (document.activeElement !== el || window.__aside_ime_composing)) return false;
+      const rec = ensureRecord(el);
+      if (!el.isConnected || rec.lastEditEpoch !== epoch || (digest && digest !== hashText(readVal(el)))) return false;
+      if (toggle && !el.matches('input[type=checkbox],input[type=radio]')) toggle = undefined;
+      writes.set(el, { epoch, toggle, next: 'input', expires: performance.now() + (toggle?.timeoutMs ?? 1000) });
+      return true;
     },
-    endAgentWrite(el) {
-      if (agentWriteDepth > 0) agentWriteDepth--;
-      if (el && el.nodeType === 1 && isEditableEl(el)) {
-        const rec = ensureRecord(el);
-        const val = readVal(el);
+    endAgentWrite(el, success) {
+      const marker = writes.get(el);
+      writes.delete(el);
+      const rec = ensureRecord(el);
+      if (!success || !marker || rec.lastEditEpoch !== marker.epoch) return false;
+      if (isEditableEl(el)) {
         rec.agentWritten = true;
-        rec.agentLastHash = hashText(val);
+        rec.agentLastHash = hashText(readVal(el));
         rec.userEdited = false;
         rec.editedAfterAttach = false;
         rec.clearedAfterEdit = false;
         rec.hadPreAttachValue = false;
       }
+      return true;
     },
     inspect(el, extraDataKeys) {
       const nodeId = getNodeId(el);
@@ -628,7 +651,21 @@ export function origins(frame: Frame): string[] {
   return frameOriginChain(frame)
 }
 
-export function fieldInfo(element: Element, selectors: string[]) {
+type ToggleWrite = { checked: boolean; timeoutMs: number }
+type EditApi = {
+  inspect(el: Element, keys: string[]): ElementWitness
+  protect(el: Element): void
+  markGrant(el: Element): void
+  isGranted(el: Element): boolean
+  startAgentWrite(el: Element, epoch: number, digest: string, focused: boolean, toggle?: ToggleWrite): boolean
+  endAgentWrite(el: Element, success: boolean): boolean
+}
+
+type EditWindow = Window & Record<symbol, EditApi> & { __aside_ime_composing?: boolean }
+type Receiver = ElementHandle<Element>
+type FieldOptions = { secret: string; selectors: string[]; replace?: string[] }
+
+export function fieldInfo(element: Element, { secret, selectors, replace }: FieldOptions) {
   const el = element as HTMLInputElement
   // Redaction applies to every match. Only grant delivery requires a unique target.
   const matches = selectors.filter((s) => {
@@ -638,15 +675,17 @@ export function fieldInfo(element: Element, selectors: string[]) {
       return false
     }
   })
+  const observer = (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')]
+  if (matches.length || el.matches(secret)) observer?.protect(el)
   return {
     type: el.type,
     connected: el.isConnected,
     focus: el === el.ownerDocument.activeElement,
     action: el.form?.action || el.ownerDocument.URL,
-    sensitive: el.matches(
-      'input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete^=cc-]',
-    ),
-    value: el.value,
+    sensitive: observer?.inspect(el, []).sensitive || el.matches(secret) || !!matches.length,
+    matchedReplace: (replace ?? []).filter(s => {
+      try { return el.matches(s) } catch { return false }
+    }),
     matches,
     uniqueSelectors: matches.filter((s) => el.ownerDocument.querySelectorAll(s).length === 1),
   }
@@ -707,9 +746,12 @@ export function filterMatches(values: string[], pattern: string): boolean[] {
   }
 }
 
-function focusProbe({ el }: { el: Element | null }, secret: string) {
-  if (!el) return null
-  const sensitive = el.matches(secret)
+function focusProbe(el: Element, { secret, selectors, keys }: FieldOptions & { keys: string[] }) {
+  const win = window as unknown as EditWindow
+  const observer = win[Symbol.for('__aside_edit_observer_v6__')]
+  if (selectors.some(s => { try { return el.matches(s) } catch { return false } })) observer.protect(el)
+  const witness = observer.inspect(el, keys)
+  const sensitive = witness.sensitive || el.matches(secret)
   const tag = el.tagName.toLowerCase()
   const editable =
     tag === 'textarea' ||
@@ -720,10 +762,12 @@ function focusProbe({ el }: { el: Element | null }, secret: string) {
   return {
     connected: el.isConnected,
     focus: el === el.ownerDocument.activeElement,
+    witness,
+    composing: !!win.__aside_ime_composing,
     nested: el.matches('iframe,frame'),
     role: el.getAttribute('role') || tag,
     editable,
-    name: name.slice(0, 256),
+    name: sensitive ? '' : name.slice(0, 256),
     value: sensitive ? undefined : (el as HTMLInputElement).value,
     sensitive,
   }
@@ -910,16 +954,20 @@ export class Observations {
   private readonly replaceRefs = new Map<string, ReplaceTokenRecord>()
   private readonly snapshots = new Map<string, StoredSnapshot>()
   private readonly cursors = new Map<string, CursorEntry>()
+  private readonly stages = new Map<string, Stage>()
+  private collecting?: Capture
   private readonly links = new Map<string, LinkTicketRecord>()
   private initScriptInstalled = false
 
+  ruleSelectors: string[] = []
   private focused?: {
     frame: Frame
-    handle: JSHandle<{ el: Element | null }>
+    frameChain: FrameChainLink[]
+    handle: Receiver
     doc: string
     value?: string
     sensitive: boolean
-    witness?: ElementWitness
+    witness: ElementWitness
   }
   private view?: string
   private rootStamp = ''
@@ -932,6 +980,9 @@ export class Observations {
   ) {
     this.policy = options?.policy ?? { replace: [], settings: defaultSettings }
     this.profile = options?.profile
+    page.on('framenavigated', frame => {
+      if (frame === page.mainFrame()) this.invalidateDocumentScopedState()
+    })
     this.frames =
       options?.frameTracker ??
       new FrameTracker(page, document, {
@@ -958,6 +1009,9 @@ export class Observations {
 
   private invalidateDocumentScopedState(): void {
     this.refs.clear()
+    this.stages.clear()
+    this.cursors.clear()
+    this.snapshots.clear()
     this.replaceRefs.clear()
     this.links.clear()
     void this.focused?.handle.dispose().catch(() => {})
@@ -1005,66 +1059,63 @@ export class Observations {
     }
   }
 
-  async markAgentWriteStart(frame: Frame = this.page.mainFrame()): Promise<void> {
-    await this.ensureEditObserver(frame)
-    await frame
-      .evaluate(() => {
-        const api = (window as unknown as Record<symbol, { startAgentWrite: () => void }>)[
-          Symbol.for('__aside_edit_observer_v6__')
-        ]
-        api?.startAgentWrite()
-      })
-      .catch(() => {})
+  fieldOptions(selectors = this.ruleSelectors): FieldOptions {
+    return { secret: SECRET_FIELDS, selectors: [...new Set([...selectors, ...this.grantedFields])] }
   }
 
-  async markAgentWriteEnd(locator?: Locator, frame: Frame = this.page.mainFrame()): Promise<void> {
-    if (locator) {
-      await locator
-        .evaluate((el) => {
-          const api = (window as unknown as Record<symbol, { endAgentWrite: (node?: Element) => void }>)[
-            Symbol.for('__aside_edit_observer_v6__')
-          ]
-          api?.endAgentWrite(el)
-        })
-        .catch(async () => {
-          await frame
-            .evaluate(() => {
-              const api = (window as unknown as Record<symbol, { endAgentWrite: (node?: Element) => void }>)[
-                Symbol.for('__aside_edit_observer_v6__')
-              ]
-              api?.endAgentWrite()
-            })
-            .catch(() => {})
-        })
-      return
+  async compareFieldValue(target: ResolvedTarget, expected: string | boolean) {
+    // Classify and compare in the same DOM turn so a swapped receiver cannot
+    // expose its value between the sensitivity check and a separate inputValue.
+    const value = await target.locator.evaluate((el, options) => {
+      const observer = (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')]
+      const matches = (sel: string) => { try { return el.matches(sel) } catch { return false } }
+      if (observer.isGranted(el) || options.granted.some(matches)) return null
+      const sensitive = options.sensitive || observer.inspect(el, []).sensitive ||
+        el.matches(options.secret) || options.selectors.some(matches)
+      const actual = el.matches('input,select,textarea') ? (el as HTMLInputElement).value : el.textContent ?? ''
+      const matched = typeof options.expected === 'boolean'
+        ? (el as HTMLInputElement).checked === options.expected : actual === options.expected
+      return { sensitive, matched, actual: sensitive ? '<redacted>' : actual }
+    }, { ...this.fieldOptions(), granted: [...this.grantedFields], sensitive: target.witness.sensitive, expected })
+    if (!value) fail('CONFIDENTIAL', 'authorize', 'none', 'allow')
+    return value
+  }
+
+  async markGrant(handle: Receiver, selector: string): Promise<void> {
+    this.grantedFields.add(selector)
+    await handle.evaluate(el => (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')].markGrant(el))
+  }
+
+  async writePrimitive(handle: Receiver, witness: ElementWitness, run: () => Promise<unknown>,
+    focused = false, toggle?: ToggleWrite): Promise<void> {
+    const ready = await handle.evaluate((el, { epoch, digest, focused, toggle }) =>
+      (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')].startAgentWrite(el, epoch, digest, focused, toggle),
+      { epoch: witness.elementEditEpoch, digest: witness.valueDigest, focused, toggle })
+    if (!ready) fail('USER_EDITED', 'locate', 'none', 'review')
+    let success = false
+    try {
+      await run()
+      success = true
+    } finally {
+      const clean = await handle.evaluate((el, done) =>
+        (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')].endAgentWrite(el, done),
+        success).catch(() => undefined)
+      if (success && clean === false) fail('USER_EDITED', 'dispatch', 'unknown', 'outcome')
     }
-    await frame
-      .evaluate(() => {
-        const api = (window as unknown as Record<symbol, { endAgentWrite: (node?: Element) => void }>)[
-          Symbol.for('__aside_edit_observer_v6__')
-        ]
-        api?.endAgentWrite()
-      })
-      .catch(() => {})
   }
 
-  async captureElementWitness(locator: Locator, frame?: Frame): Promise<ElementWitness> {
-    await this.ensureEditObserver(frame ?? this.page)
-    const keys = this.dataKeys
-    const witness = await locator
-      .evaluate(
-        (el, extraKeys) => {
-          const sym = Symbol.for('__aside_edit_observer_v6__')
-          const api = (window as unknown as Record<symbol, { inspect: (node: Element, k: string[]) => ElementWitness }>)[
-            sym
-          ]
-          if (!api) return null
-          return api.inspect(el, extraKeys)
-        },
-        keys,
-        { timeout: 2000 },
-      )
-      .catch(() => null)
+  async captureElementWitness(locator: Locator | Receiver, frame?: Frame): Promise<ElementWitness> {
+    if (!this.collecting) await this.ensureEditObserver(frame ?? this.page)
+    const probe = (el: Element, { keys, selectors }: { keys: string[]; selectors: string[] }) => {
+      const observer = (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')]
+      if (!observer || !el.isConnected) return null
+      if (selectors.some(s => { try { return el.matches(s) } catch { return false } })) observer.protect(el)
+      return observer.inspect(el, keys)
+    }
+    const payload = { keys: this.dataKeys, selectors: this.fieldOptions().selectors }
+    const witness = await ('elementHandle' in locator
+      ? locator.evaluate(probe, payload, { timeout: 2000 })
+      : locator.evaluate(probe, payload)).catch(() => null)
 
     if (!witness) {
       fail('STALE_TARGET', 'locate', 'none', 'inspect', { reason: 'failed to capture live element witness' })
@@ -1073,7 +1124,7 @@ export class Observations {
   }
 
   async verifyElementWitness(
-    locator: Locator,
+    locator: Locator | Receiver,
     expected: ElementWitness,
     opts?: { checkValue?: boolean; checkEditEpoch?: boolean; frame?: Frame },
   ): Promise<ElementWitness> {
@@ -1096,7 +1147,7 @@ export class Observations {
     return live
   }
 
-  async assertEditableSafe(locator: Locator, opts: AssertEditableSafeOptions = {}): Promise<ElementWitness> {
+  async assertEditableSafe(locator: Locator | Receiver, opts: AssertEditableSafeOptions = {}): Promise<ElementWitness> {
     const frame = opts.frame ?? this.page.mainFrame()
     const live = opts.witness ?? (await this.captureElementWitness(locator, frame))
 
@@ -1128,7 +1179,7 @@ export class Observations {
 
   async consumeReplaceRef(
     replaceRefToken: string,
-    locator: Locator,
+    locator: Locator | Receiver,
     frame: Frame = this.page.mainFrame(),
     liveWitness?: ElementWitness,
   ): Promise<void> {
@@ -1161,15 +1212,10 @@ export class Observations {
       fail('USER_EDITED', 'locate', 'none', 'review', { reason: 'field was edited after replaceRef was issued' })
     }
 
-    const stillMatchesRule = await locator
-      .evaluate((el, sel) => {
-        try {
-          return el.matches(sel)
-        } catch {
-          return false
-        }
-      }, record.selector)
-      .catch(() => false)
+    const matches = (el: Element, sel: string) => el.matches(sel)
+    const stillMatchesRule = await ('elementHandle' in locator
+      ? locator.evaluate(matches, record.selector)
+      : locator.evaluate(matches, record.selector)).catch(() => false)
 
     if (!stillMatchesRule || !replaceAuthorized(this.policy, this.profile, frame.url(), record.selector)) {
       fail('USER_EDITED', 'locate', 'none', 'review', { reason: 'replace policy no longer matches live element' })
@@ -1183,12 +1229,9 @@ export class Observations {
     ref?: string,
   ): string | undefined {
     if (!replaceAuthorized(this.policy, this.profile, frame.url(), selector)) return undefined
-    if (this.replaceRefs.size >= MAX_REPLACE_REFS) {
-      const oldest = this.replaceRefs.keys().next().value
-      if (oldest) this.replaceRefs.delete(oldest)
-    }
+    if (!this.collecting || this.collecting.restricted) return undefined
     const id = token('rep')
-    this.replaceRefs.set(id, {
+    this.collecting.replacements.set(id, {
       token: id,
       ref,
       selector,
@@ -1213,11 +1256,9 @@ export class Observations {
   // --- Link Tickets ---
 
   private registerLinkTicket(frame: Frame, href: string, text: string, ref?: string): string | undefined {
+    if (!this.collecting || this.collecting.restricted || !/^https?:\/\//i.test(href)) return undefined
+    try { href = destination(href) } catch { return undefined }
     if (!originAllowed(this.policy.settings, href)) return undefined
-    if (this.links.size >= MAX_LINKS) {
-      const oldest = this.links.keys().next().value
-      if (oldest) this.links.delete(oldest)
-    }
     let origin = ''
     try {
       origin = new URL(href).origin
@@ -1225,7 +1266,7 @@ export class Observations {
       return undefined
     }
     const ticket = token('lnk')
-    this.links.set(ticket, {
+    this.collecting.links.set(ticket, {
       ticket,
       url: href,
       origin,
@@ -1375,7 +1416,7 @@ export class Observations {
         fail('DOCUMENT_CHANGED', 'locate', 'none', 'inspect', { reason: 'frame navigated since ref was observed' })
       }
 
-      const locator = this.page.locator('aria-ref=' + stored.native)
+      const locator = (stored.frameScoped ? stored.frame : this.page).locator('aria-ref=' + stored.native)
       const count = await locator.count().catch(() => 0)
       if (count !== 1) {
         fail('STALE_TARGET', 'locate', 'none', 'inspect', { reason: 'observed node is no longer uniquely attached' })
@@ -1469,17 +1510,19 @@ export class Observations {
   async focus(): Promise<FocusInfo | undefined> {
     let frame = this.page.mainFrame()
     for (;;) {
-      const handle = await frame.evaluateHandle(() => ({ el: document.activeElement })).catch(() => null)
-      if (!handle) return undefined
-      const meta = await handle.evaluate(focusProbe, this.maskedFields).catch(() => null)
+      const active = await frame.evaluateHandle(() => document.activeElement).catch(() => null)
+      const handle = active?.asElement() as Receiver | null
+      if (!handle) {
+        await active?.dispose().catch(() => {})
+        return undefined
+      }
+      const meta = await handle.evaluate(focusProbe, { ...this.fieldOptions(), keys: this.dataKeys }).catch(() => null)
       if (!meta) {
         await handle.dispose().catch(() => {})
         return undefined
       }
       if (meta.nested) {
-        const owner = await handle.getProperty('el').catch(() => null)
-        const nested = await owner?.asElement()?.contentFrame().catch(() => null)
-        await owner?.dispose().catch(() => {})
+        const nested = await handle.contentFrame().catch(() => null)
         if (nested) {
           await handle.dispose().catch(() => {})
           frame = nested
@@ -1491,6 +1534,8 @@ export class Observations {
         frame,
         handle,
         doc: this.frames.document(frame),
+        frameChain: this.frames.chainOf(frame),
+        witness: meta.witness,
         value: meta.value,
         sensitive: meta.sensitive,
       }
@@ -1505,22 +1550,26 @@ export class Observations {
     }
   }
 
-  async checkFocus(checkValue = true): Promise<void> {
+  async checkFocus(checkValue = true) {
     const f = this.focused
-    if (!f || f.frame.isDetached() || this.frames.document(f.frame) !== f.doc) {
+    if (!f || f.frame.isDetached() || this.frames.document(f.frame) !== f.doc || !this.frames.verifyChain(f.frameChain).ok) {
       fail('FOCUS_CHANGED', 'locate', 'none', 'inspect')
     }
-    const current = await f.handle.evaluate(focusProbe, this.maskedFields).catch(() => null)
-    if (!current?.connected || !current.focus) {
+    const current = await f.handle.evaluate(focusProbe, { ...this.fieldOptions(), keys: this.dataKeys }).catch(() => null)
+    if (!current?.connected || !current.focus || current.composing ||
+        !witnessMatchesBusinessIdentity(f.witness, current.witness)) {
       fail('FOCUS_CHANGED', 'locate', 'none', 'inspect')
     }
-    if (current.sensitive || f.sensitive) {
-      fail('GRANT_REQUIRED', 'authorize', 'none', 'allow')
-    }
-    if (checkValue && f.value !== current.value) {
+    if (checkValue && (f.witness.elementEditEpoch !== current.witness.elementEditEpoch ||
+        (f.sensitive || current.sensitive ? f.witness.valueDigest !== current.witness.valueDigest : f.value !== current.value))) {
       fail('USER_EDITED', 'locate', 'none', 'review')
     }
-    let child: Frame | null = f.frame
+    await this.checkParentFocus(f.frame)
+    return { frame: f.frame, handle: f.handle, ...current }
+  }
+
+  async checkParentFocus(frame: Frame): Promise<void> {
+    let child: Frame | null = frame
     while (child.parentFrame()) {
       const owner = await child.frameElement().catch(() => null)
       if (!owner) fail('FOCUS_CHANGED', 'locate', 'none', 'inspect')
@@ -1538,124 +1587,100 @@ export class Observations {
     for (const [k, c] of this.cursors) {
       if (c.expiresAt <= now) this.cursors.delete(k)
     }
-    while (this.cursors.size >= MAX_CURSORS) {
-      const oldest = this.cursors.keys().next().value
-      if (!oldest) break
-      this.cursors.delete(oldest)
-    }
   }
 
-  private storeCursor(entry: Omit<CursorEntry, 'cursor' | 'expiresAt'>): string {
+  async stageInspect(input: InspectInput, options: {
+    pageId: string; rules: Rules[]; signal: AbortSignal; after: () => string; artifact?: Reservation; restricted: boolean
+  }) {
     this.pruneCursors()
-    const id = token('cur')
-    this.cursors.set(id, {
-      ...entry,
-      cursor: id,
-      expiresAt: Date.now() + CURSOR_TTL_MS,
-    })
-    return id
+    // Member serialization makes an uncommitted prior stage an abandoned IPC reply.
+    this.stages.clear()
+    const previous = 'cursor' in input ? input.cursor : undefined
+    let frozen: Frozen
+    let position: Position | undefined
+    let ariaYaml: string | undefined
+    if (previous) {
+      const entry = this.cursors.get(previous)
+      if (!entry) fail('EXPIRED', 'observe', 'none', 'reconcile')
+      if (entry.source.page !== options.pageId || entry.capture.restricted !== options.restricted) {
+        fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+      }
+      if (entry.source.document !== this.document()) fail('DOCUMENT_CHANGED', 'locate', 'none', 'inspect')
+      frozen = entry
+      position = entry.position
+    } else {
+      const capture: Capture = {
+        refs: new Map(), replacements: new Map(), links: new Map(), restricted: options.restricted,
+      }
+      this.collecting = capture
+      try {
+        const { ariaYaml: yaml, ...source } = await this.inspect(input, options)
+        ariaYaml = yaml
+        let bytes = jsonBytes(source)
+        for (const ref of capture.refs.values()) bytes += jsonBytes(ref.witness) + jsonBytes(ref.frameChain) + 256
+        for (const record of capture.links.values()) bytes += jsonBytes(record)
+        if (bytes > MAX_FROZEN) fail('OVER_BUDGET', 'observe', 'none', 'fix', { reason: 'Narrow the inspect target.' })
+        frozen = { source, capture, bytes }
+      } finally {
+        this.collecting = undefined
+      }
+    }
+    guard(options.signal)
+    const after = options.after()
+    const budget = { limit: this.settings.outputBytes, after, more: token('cur'), artifact: options.artifact }
+    let packed = packInspect(frozen.source, budget, position)
+    if (ariaYaml && Buffer.byteLength(ariaYaml) + jsonBytes({ ...packed.wire, after }) > this.settings.cacheBytes) {
+      ariaYaml = undefined
+      frozen.source.gaps = [...(frozen.source.gaps ?? []), 'ARIA_YAML_UNAVAILABLE']
+      packed = packInspect(frozen.source, budget, position)
+    }
+    const { wire, next } = packed
+    const inspectStage = token('stage')
+    const inspectLinks: { link: string; href: string }[] = []
+    for (const row of this.publishedRows(wire)) {
+      const record = row.link && frozen.capture.links.get(row.link)
+      if (record) inspectLinks.push({ link: record.ticket, href: record.url })
+    }
+    this.stages.set(inspectStage, { ...frozen, wire, next, previous })
+    return { wire, ariaYaml, after, inspectStage, inspectLinks }
   }
 
-  private continueCursor(pageId: string, cursorId: string): InspectResult {
-    this.pruneCursors()
-    const entry = this.cursors.get(cursorId)
-    if (!entry) {
-      fail('EXPIRED', 'observe', 'none', 'reconcile', { reason: 'inspect cursor expired or evicted' })
-    }
-    if (entry.page !== pageId) {
-      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'cursor belongs to a different page' })
-    }
-    if (entry.document !== this.document()) {
-      this.cursors.delete(cursorId)
-      fail('DOCUMENT_CHANGED', 'locate', 'none', 'inspect', { reason: 'document navigated since cursor was created' })
-    }
-    // Consume current cursor token and issue a fresh one if more remains
-    this.cursors.delete(cursorId)
-    return this.sliceFromCursor(entry)
+  private publishedRows(wire: InspectResult): NodeInfo[] {
+    if (wire.kind === 'tree') return wire.nodes
+    if (wire.kind === 'diff') return wire.changes.flatMap(change => change.insert)
+    if (wire.kind === 'links') return wire.links.map(link => ({ role: 'link', ...link }))
+    return []
   }
 
-  private sliceFromCursor(entry: CursorEntry): InspectResult {
-    const budget = Math.max(1024, this.policy.settings.outputBytes - 1024)
-    const base: InspectBase = {
-      page: entry.page,
-      version: entry.version,
-      document: entry.document,
-      ...(entry.title !== undefined ? { title: entry.title } : {}),
-      ...(entry.url !== undefined ? { url: entry.url } : {}),
-      ...(entry.signals?.length ? { signals: entry.signals } : {}),
-      ...(entry.focus ? { focus: entry.focus } : {}),
-      ...(entry.frames?.length ? { frames: entry.frames } : {}),
-      ...(entry.gaps?.length ? { gaps: entry.gaps } : {}),
-    }
-
-    if (entry.kind === 'text') {
-      const full = entry.text ?? ''
-      const start = entry.offset
-      // Slice UTF-8 safely within byte budget
-      let end = Math.min(full.length, start + budget)
-      while (end > start && Buffer.byteLength(full.slice(start, end), 'utf8') > budget) {
-        end = Math.max(start + 1, Math.floor((start + end) / 2))
-      }
-      const chunk = full.slice(start, end)
-      const more = end < full.length ? this.storeCursor({ ...entry, offset: end }) : undefined
-      return { ...base, kind: 'text', text: chunk, ...(more ? { more } : {}) }
-    }
-
-    if (entry.kind === 'links') {
-      const all = entry.links ?? []
-      const slice: LinkEntry[] = []
+  commitInspect(stage: string): void {
+    const entry = this.stages.get(stage)
+    if (!entry || entry.source.document !== this.document()) fail('DOCUMENT_CHANGED', 'observe', 'none', 'inspect')
+    this.stages.delete(stage)
+    const { wire, next, previous, source, capture, bytes } = entry
+    if (previous) this.cursors.delete(previous)
+    if (!previous && capture.snapshot && !capture.restricted) this.saveSnapshot(capture.snapshot)
+    if (wire.more && next) {
+      publish(this.cursors, wire.more, { source, capture, bytes, position: next, expiresAt: Date.now() + CURSOR_TTL_MS }, MAX_CURSORS)
       let used = 0
-      let idx = entry.offset
-      while (idx < all.length) {
-        const item = all[idx]
-        const sz = jsonBytes(item) + 2
-        if (slice.length > 0 && used + sz > budget) break
-        slice.push(item)
-        used += sz
-        idx++
+      for (const [id, chain] of [...this.cursors].reverse()) {
+        used += chain.bytes
+        if (used > 2 * MAX_FROZEN) this.cursors.delete(id)
       }
-      const more = idx < all.length ? this.storeCursor({ ...entry, offset: idx }) : undefined
-      return { ...base, kind: 'links', links: slice, ...(more ? { more } : {}) }
     }
-
-    if (entry.kind === 'diff') {
-      const all = entry.changes ?? []
-      const slice: DiffChange[] = []
-      let used = 0
-      let idx = entry.offset
-      while (idx < all.length) {
-        const item = all[idx]
-        const sz = jsonBytes(item) + 2
-        if (slice.length > 0 && used + sz > budget) break
-        slice.push(item)
-        used += sz
-        idx++
+    for (const row of this.publishedRows(wire)) {
+      if (row.ref && capture.refs.has(row.ref)) publish(this.refs, row.ref, capture.refs.get(row.ref)!, MAX_REFS)
+      if (row.link && capture.links.has(row.link)) publish(this.links, row.link, capture.links.get(row.link)!, MAX_LINKS)
+      if (row.replaceRef && capture.replacements.has(row.replaceRef)) {
+        publish(this.replaceRefs, row.replaceRef, capture.replacements.get(row.replaceRef)!, MAX_REPLACE_REFS)
       }
-      const more = idx < all.length ? this.storeCursor({ ...entry, offset: idx }) : undefined
-      return { ...base, kind: 'diff', base: entry.base ?? '', changes: slice, ...(more ? { more } : {}) }
     }
+  }
 
-    // kind === 'tree'
-    const all = entry.nodes ?? []
-    const slice: NodeInfo[] = []
-    let used = 0
-    let idx = entry.offset
-    while (idx < all.length) {
-      const item = all[idx]
-      const sz = jsonBytes(item) + 2
-      if (slice.length > 0 && used + sz > budget) break
-      slice.push(item)
-      used += sz
-      idx++
-    }
-    const more = idx < all.length ? this.storeCursor({ ...entry, offset: idx }) : undefined
-    return {
-      ...base,
-      kind: 'tree',
-      nodes: slice,
-      total: entry.total ?? all.length,
-      ...(more ? { more } : {}),
-    }
+  discardInspect(stage?: string, page?: string) {
+    if (stage) this.stages.delete(stage)
+    if (!page) return
+    for (const [id, entry] of this.stages) if (entry.source.page === page) this.stages.delete(id)
+    for (const [id, entry] of this.cursors) if (entry.source.page === page) this.cursors.delete(id)
   }
 
   // --- Snapshot Storage for `diff` ---
@@ -1665,16 +1690,11 @@ export class Observations {
     for (const [ver, snap] of this.snapshots) {
       if (now - snap.createdAt > SNAPSHOT_TTL_MS) this.snapshots.delete(ver)
     }
-    while (this.snapshots.size >= MAX_SNAPSHOTS) {
-      const oldest = this.snapshots.keys().next().value
-      if (!oldest) break
-      this.snapshots.delete(oldest)
-    }
   }
 
   private saveSnapshot(snap: StoredSnapshot): void {
     this.pruneSnapshots()
-    this.snapshots.set(snap.version, snap)
+    publish(this.snapshots, snap.version, snap, MAX_SNAPSHOTS)
   }
 
   // --- 0.6 `inspect` Entry Point (Does NOT consume `page` ticket!) ---
@@ -1687,9 +1707,7 @@ export class Observations {
     const rules = options.rules ?? []
     const signal = options.signal
 
-    if ('cursor' in input && input.cursor) {
-      return this.continueCursor(pageId, input.cursor)
-    }
+    if ('cursor' in input) fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
 
     await this.ensureEditObserver(this.page)
 
@@ -1738,7 +1756,7 @@ export class Observations {
       if (!chainRes.ok) {
         return { page: pageId, version, document, title, url, kind: 'exists', exists: false }
       }
-      const loc = this.page.locator('aria-ref=' + stored.native)
+      const loc = (stored.frameScoped ? stored.frame : this.page).locator('aria-ref=' + stored.native)
       const count = await loc.count().catch(() => 0)
       if (count !== 1) {
         return { page: pageId, version, document, title, url, kind: 'exists', exists: false }
@@ -1794,23 +1812,12 @@ export class Observations {
     if (stamp !== this.stamp) fail('DOCUMENT_CHANGED', 'observe', 'none', 'inspect')
 
     const sanitized = clean(rawText, rawText.length)
-    const entry: CursorEntry = {
-      cursor: '',
-      page: pageId,
-      document: this.document(),
-      version: token('ver'),
-      kind: 'text',
-      expiresAt: Date.now() + CURSOR_TTL_MS,
-      title: clean(title),
-      url: safeURL(this.page.url()),
-      signals: frameSnap.signals,
-      focus,
-      frames: frameSnap.frames,
-      gaps: frameSnap.gaps.length ? frameSnap.gaps : undefined,
-      text: sanitized,
-      offset: 0,
+    if (!target && [...frameSnap.hasContent].some(f => f !== this.page.mainFrame())) frameSnap.gaps.push('SUBFRAMES_NOT_INCLUDED')
+    return {
+      page: pageId, document: this.document(), version: token('ver'), kind: 'text',
+      title: clean(title), url: safeURL(this.page.url()), signals: frameSnap.signals, focus,
+      frames: frameSnap.frames, frameGaps: frameSnap.frameGaps, gaps: frameSnap.gaps, text: sanitized,
     }
-    return this.sliceFromCursor(entry) as Extract<InspectResult, { kind: 'text' }>
   }
 
   private async inspectLinks(
@@ -1835,7 +1842,7 @@ export class Observations {
             const anchors: HTMLAnchorElement[] = root.matches('a[href]')
               ? [root as HTMLAnchorElement]
               : Array.from(root.querySelectorAll<HTMLAnchorElement>('a[href]'))
-            return anchors.slice(0, 1024).map((a) => ({
+            return anchors.map((a) => ({
               text: (a.getAttribute('aria-label') || a.innerText || a.textContent || '').replace(/\s+/g, ' ').trim(),
               href: a.href,
             }))
@@ -1844,7 +1851,6 @@ export class Observations {
       : await targetFrame
           .evaluate(() =>
             Array.from(document.querySelectorAll('a[href]'))
-              .slice(0, 1024)
               .map((a) => ({
                 text: (a.getAttribute('aria-label') || (a as HTMLElement).innerText || a.textContent || '')
                   .replace(/\s+/g, ' ')
@@ -1868,23 +1874,12 @@ export class Observations {
       })
     }
 
-    const entry: CursorEntry = {
-      cursor: '',
-      page: pageId,
-      document: this.document(),
-      version: token('ver'),
-      kind: 'links',
-      expiresAt: Date.now() + CURSOR_TTL_MS,
-      title: clean(title),
-      url: safeURL(this.page.url()),
-      signals: frameSnap.signals,
-      focus,
-      frames: frameSnap.frames,
-      gaps: frameSnap.gaps.length ? frameSnap.gaps : undefined,
-      links: items,
-      offset: 0,
+    if (!target && [...frameSnap.hasContent].some(f => f !== this.page.mainFrame())) frameSnap.gaps.push('SUBFRAMES_NOT_INCLUDED')
+    return {
+      page: pageId, document: this.document(), version: token('ver'), kind: 'links',
+      title: clean(title), url: safeURL(this.page.url()), signals: frameSnap.signals, focus,
+      frames: frameSnap.frames, frameGaps: frameSnap.frameGaps, gaps: frameSnap.gaps, links: items,
     }
-    return this.sliceFromCursor(entry) as Extract<InspectResult, { kind: 'links' }>
   }
 
   private async inspectDiff(
@@ -1918,26 +1913,9 @@ export class Observations {
     )
 
     const changes = computeReverseSpliceDiff(baseSnap.nodes, current.nodes)
-    const entry: CursorEntry = {
-      cursor: '',
-      page: pageId,
-      document: current.document,
-      version: current.version,
-      kind: 'diff',
-      expiresAt: Date.now() + CURSOR_TTL_MS,
-      title: current.title,
-      url: current.url,
-      signals: current.signals,
-      focus: current.focus,
-      frames: current.frames,
-      gaps: current.gaps.length ? current.gaps : undefined,
-      base: baseVersion,
-      changes,
-      offset: 0,
-    }
-    const result = this.sliceFromCursor(entry) as Extract<InspectResult, { kind: 'diff' }>
-    if (cache) result.ariaYaml = renderAriaYaml(current.nodes)
-    return result
+    const { nodes, ...meta } = current
+    return { ...meta, page: pageId, kind: 'diff', base: baseVersion, changes,
+      ...(cache ? { ariaYaml: renderAriaYaml(nodes) } : {}) }
   }
 
   private async inspectTree(
@@ -1948,29 +1926,8 @@ export class Observations {
   ): Promise<Extract<InspectResult, { kind: 'tree' }>> {
     const captured = await this.captureTreeNodes(pageId, input, rules, signal)
 
-    const entry: CursorEntry = {
-      cursor: '',
-      page: pageId,
-      document: captured.document,
-      version: captured.version,
-      kind: 'tree',
-      expiresAt: Date.now() + CURSOR_TTL_MS,
-      title: captured.title,
-      url: captured.url,
-      signals: captured.signals,
-      focus: captured.focus,
-      frames: captured.frames,
-      gaps: captured.gaps.length ? captured.gaps : undefined,
-      nodes: captured.nodes,
-      total: captured.nodes.length,
-      offset: 0,
-    }
-
-    const result = this.sliceFromCursor(entry) as Extract<InspectResult, { kind: 'tree' }>
-    if (input.cache) {
-      result.ariaYaml = renderAriaYaml(captured.nodes)
-    }
-    return result
+    return { ...captured, page: pageId, kind: 'tree', total: captured.nodes.length,
+      ...(input.cache ? { ariaYaml: renderAriaYaml(captured.nodes) } : {}) }
   }
 
   private async captureTreeNodes(
@@ -1986,6 +1943,7 @@ export class Observations {
     signals: string[]
     focus?: FocusInfo
     frames: FrameInfo[]
+    frameGaps: FrameGap[]
     gaps: string[]
     nodes: NodeInfo[]
   }> {
@@ -2027,6 +1985,59 @@ export class Observations {
         fail('INCOMPLETE', 'observe', 'none', 'reconcile', { reason: 'failed to capture accessibility tree' })
       }
 
+      const frameSnap = await this.frames.snapshot()
+      const childFrames = new Map<RawAriaTree, Frame>()
+      const scoped = new Set<RawAriaTree>()
+      const gapOwners = new Map<RawAriaTree, FrameGap>()
+      let fallbacks = 0
+      const enrich = async (list: (RawAriaTree | string)[], parent: Frame, depth: number, local: boolean) => {
+        for (const entry of list) {
+          if (typeof entry === 'string') continue
+          if (local) scoped.add(entry)
+          if (entry.role !== 'iframe') {
+            if (entry.children) await enrich(entry.children, parent, depth + 1, local)
+            continue
+          }
+          if (signal) guard(signal)
+          const owner = entry.ref ? await (local ? parent : this.page).locator('aria-ref=' + entry.ref)
+            .elementHandle({ timeout: 500 }).catch(() => null) : null
+          const child = await owner?.contentFrame().catch(() => null)
+          await owner?.dispose().catch(() => {})
+          const parentId = this.frames.recordObserved(parent)
+          const childId = child ? this.frames.recordObserved(child) : undefined
+          const missing = (reason: FrameGap['reason']) => {
+            const gap: FrameGap = { code: 'FRAME_UNAVAILABLE', reason, frame: childId, parent: parentId }
+            gapOwners.set(entry, gap)
+            frameSnap.frameGaps.push(gap)
+            frameSnap.gaps.push(gap.code)
+          }
+          if (!child || child.isDetached()) {
+            missing(!owner ? 'owner_missing' : child ? 'detached' : 'child_missing')
+            continue
+          }
+          childFrames.set(entry, child)
+          const existing = frameSnap.frameGaps.find(gap => gap.frame === childId)
+          if (existing) { gapOwners.set(entry, existing); continue }
+          let frameScoped = local
+          if (!entry.children?.length && frameSnap.hasContent.has(child) &&
+              (input.depth === undefined || depth < input.depth)) {
+            if (++fallbacks > 8) { missing('subframe_omitted'); continue }
+            try {
+              entry.children = await child.locator(':root').ariaSnapshotJSON({
+                mode: 'ai', boxes: Boolean(input.boxes), timeout: 1500,
+              }) as (RawAriaTree | string)[]
+              frameScoped = true
+            } catch {
+              missing('probe_failed')
+              continue
+            }
+          }
+          if (entry.children) await enrich(entry.children, child, depth + 1, frameScoped)
+        }
+      }
+      await enrich(rawTree, resolvedUnder?.frame ?? this.page.mainFrame(), 0,
+        !!resolvedUnder && resolvedUnder.frame !== this.page.mainFrame())
+
       // Evaluate `when` against the EXACT same uncropped accessible tree + document URL
       if (input.when) {
         const { textLower, roles } = collectUncroppedTreeSignals(rawTree)
@@ -2058,8 +2069,7 @@ export class Observations {
       }
 
       const version = token('ver')
-      const [frameSnap, focus, title] = await Promise.all([
-        this.frames.snapshot(),
+      const [focus, title] = await Promise.all([
         this.focus().catch(() => undefined),
         this.page.title().catch(() => ''),
       ])
@@ -2067,7 +2077,7 @@ export class Observations {
       const signals = new Set<string>(frameSnap.signals)
       const gaps: string[] = [...frameSnap.gaps]
       const nodes: NodeInfo[] = []
-      const fieldTasks: Promise<void>[] = []
+      const fieldTasks: Array<() => Promise<void>> = []
       const redactPatterns = redactPatternList(this.policy.settings)
 
       const render = async (list: (RawAriaTree | string)[], depth: number, frame: Frame) => {
@@ -2111,38 +2121,28 @@ export class Observations {
           if (box) row.box = { x: box.x, y: box.y, w: box.width, h: box.height }
           nodes.push(row)
 
-          let nextFrame = frame
+          const nextFrame = childFrames.get(entry) ?? frame
           if (nativeRef && /^(f\d+)?e\d+$/.test(nativeRef)) {
-            const locator = this.page.locator('aria-ref=' + nativeRef)
+            const frameScoped = scoped.has(entry)
+            const locator = (frameScoped ? frame : this.page).locator('aria-ref=' + nativeRef)
             const refId = token('ref')
             row.ref = refId
 
-            if (role === 'iframe') {
-              const handle = await locator.elementHandle({ timeout: 500 }).catch(() => null)
-              const child = await handle?.contentFrame().catch(() => null)
-              await handle?.dispose().catch(() => {})
-              if (!child || !entry.children?.length) {
-                gaps.push('FRAME_UNAVAILABLE')
-                continue
-              }
-              nextFrame = child
-            }
-
-            if (role === 'link' && entry.url) {
-              const linkTicket = this.registerLinkTicket(frame, entry.url, entry.name ?? entry.text ?? '', refId)
-              if (linkTicket) row.link = linkTicket
-            }
+            if (role === 'iframe' && childFrames.has(entry)) row.childFrame = this.frames.recordObserved(nextFrame)
 
             const replaceSelectors = editable ? this.matchingReplaceSelectors(frame) : []
             const ruleSelectors = editable ? rules.map((r) => r.selector) : []
 
             fieldTasks.push(
-              (async () => {
+              async () => {
                 const witness = await this.captureElementWitness(locator, frame).catch(() => null)
                 if (!witness) {
                   delete row.ref
                   return
                 }
+
+                const gap = gapOwners.get(entry)
+                if (gap) gap.ref = refId
 
                 if (['row', 'treeitem', 'button', 'combobox', 'listitem'].includes(role)) {
                   const [expanded, label] = await Promise.all([
@@ -2181,57 +2181,23 @@ export class Observations {
                     linkHref = linkInfo.href
                     linkIndex = linkInfo.index
                     linkName = linkInfo.name
+                    const ticket = this.registerLinkTicket(frame, linkHref, linkName, refId)
+                    if (ticket) row.link = ticket
                   }
                 }
 
                 if (editable) {
                   if (ruleSelectors.length || input.values || replaceSelectors.length) {
-                    const info = await locator
-                      .evaluate(
-                        (el, payload) => {
-                          const inputEl = el as HTMLInputElement
-                          const matchedRules = payload.ruleSelectors.filter((s) => {
-                            try {
-                              return inputEl.matches(s)
-                            } catch {
-                              return false
-                            }
-                          })
-                          const matchedReplace = payload.replaceSelectors.filter((s) => {
-                            try {
-                              return inputEl.matches(s)
-                            } catch {
-                              return false
-                            }
-                          })
-                          return {
-                            type: inputEl.type,
-                            connected: inputEl.isConnected,
-                            focus: inputEl === inputEl.ownerDocument.activeElement,
-                            action: inputEl.form?.action || inputEl.ownerDocument.URL,
-                            sensitive: inputEl.matches(payload.secretFields),
-                            value: inputEl.value,
-                            matches: matchedRules,
-                            uniqueSelectors: matchedRules.filter((s) => inputEl.ownerDocument.querySelectorAll(s).length === 1),
-                            matchedReplace,
-                          }
-                        },
-                        { ruleSelectors, replaceSelectors, secretFields: SECRET_FIELDS },
-                        { timeout: 500 },
-                      )
-                      .catch(() => null)
-
+                    const info = await locator.evaluate(fieldInfo,
+                      { ...this.fieldOptions(ruleSelectors), replace: replaceSelectors }, { timeout: 500 }).catch(() => null)
                     if (info) {
                       if (rules.some((rule) => permitted(rule, frame, info))) row.grantMatch = true
-                      const isGranted = row.grantMatch || info.matches.some((s) => this.grantedFields.has(s))
-                      if (
-                        input.values &&
-                        !info.sensitive &&
-                        !isGranted &&
-                        typeof info.value === 'string' &&
-                        !valueIsRedacted(info.value, redactPatterns)
-                      ) {
-                        row.value = clean(info.value, 512)
+                      if (input.values && !info.sensitive && !witness.sensitive) {
+                        const value = await locator.evaluate((el, secret) => {
+                          const observer = (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')]
+                          if (!el.matches(secret) && !observer.inspect(el, []).sensitive) return (el as HTMLInputElement).value
+                        }, this.maskedFields, { timeout: 500 }).catch(() => undefined)
+                        if (typeof value === 'string' && !valueIsRedacted(value, redactPatterns)) row.value = clean(value, 512)
                       }
                       if (info.matchedReplace.length > 0) {
                         const rep = this.issueReplaceRef(frame, info.matchedReplace[0], witness, refId)
@@ -2241,11 +2207,8 @@ export class Observations {
                   }
                 }
 
-                if (this.refs.size >= MAX_REFS) {
-                  const oldest = this.refs.keys().next().value
-                  if (oldest) this.refs.delete(oldest)
-                }
-                this.refs.set(refId, {
+                this.collecting?.refs.set(refId, {
+                  frameScoped,
                   ref: refId,
                   native: nativeRef,
                   frame,
@@ -2260,10 +2223,11 @@ export class Observations {
                   linkIndex,
                   name: linkName,
                 })
-              })(),
+              },
             )
           }
 
+          if (role === 'iframe' && !childFrames.has(entry)) continue
           if (entry.children && (!editable || role === 'combobox')) {
             await render(entry.children, depth + 1, nextFrame)
           }
@@ -2271,7 +2235,16 @@ export class Observations {
       }
 
       await render(rawTree, 0, resolvedUnder?.frame ?? this.page.mainFrame())
-      await Promise.all(fieldTasks)
+      // Start locator timeouts only when a worker is ready. Hundreds of simultaneous
+      // lookups can exhaust their deadlines waiting for the native bridge.
+      const pending = fieldTasks.values()
+      const collect = async () => {
+        for (const task of pending) {
+          if (signal?.aborted) return
+          await task()
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(fieldTasks.length, WITNESS_CONCURRENCY) }, collect))
 
       if (signal) guard(signal)
       if (stamp !== this.stamp) {
@@ -2285,7 +2258,7 @@ export class Observations {
       }
 
       const document = this.document()
-      this.saveSnapshot({
+      if (this.collecting) this.collecting.snapshot = {
         version,
         document,
         createdAt: Date.now(),
@@ -2297,7 +2270,7 @@ export class Observations {
           find: input.find,
         },
         nodes: visible,
-      })
+      }
 
       return {
         version,
@@ -2307,6 +2280,7 @@ export class Observations {
         signals: [...signals],
         focus,
         frames: frameSnap.frames,
+        frameGaps: frameSnap.frameGaps,
         gaps: [...new Set(gaps)],
         nodes: visible,
       }

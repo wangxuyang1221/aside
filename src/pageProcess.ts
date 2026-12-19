@@ -87,6 +87,8 @@ export type Request =
       profile?: string
     }
   | { kind: 'status' }
+  | { kind: 'commitInspect'; tab: string; stage: string }
+  | { kind: 'discardInspect'; tab: string; stage?: string; page?: string }
   | { kind: 'close'; tab: string; keepPage?: boolean }
   | { kind: 'run'; tab: string; call: PageCall; settings: PageSettings }
   | { kind: 'download'; downloadId: string; timeoutMs?: number }
@@ -393,6 +395,14 @@ export class PageProcess {
       if (options.tabId === undefined) this.isolatedTabs.delete(options.tab)
       throw e
     })
+  }
+
+  commitInspect(tab: string, stage: string): Promise<void> {
+    return this.call({ kind: 'commitInspect', tab, stage })
+  }
+
+  discardInspect(tab: string, stage?: string, page?: string): Promise<void> {
+    return this.call({ kind: 'discardInspect', tab, stage, page })
   }
 
   status(): Promise<PageState[]> {

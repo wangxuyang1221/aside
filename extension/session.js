@@ -43,6 +43,7 @@ const FILE_TOOLS = new Set(['drop', 'fill', 'run_local'])
 // Native Messaging carries one official CDP channel per immutable page handle.
 class NativeClientChannel {
   closed = false
+  emulated = false
   constructor(member) {
     this.member = member
   }
@@ -178,12 +179,11 @@ export function bind(x, tab, onLost) {
     },
     authorize,
   )
-  let emulated = false
   let transparent = false
   session.onRootCommand = (command, owned) => {
     const { method, params, action } = command
-    if (method === 'Emulation.setDeviceMetricsOverride') emulated = true
-    if (method === 'Emulation.clearDeviceMetricsOverride') emulated = false
+    if (method === 'Emulation.setDeviceMetricsOverride') channel.emulated = true
+    if (method === 'Emulation.clearDeviceMetricsOverride') channel.emulated = false
     if (method === 'Emulation.setDefaultBackgroundColorOverride') transparent = !!params?.color
     const scope = x.action
     if (
@@ -194,7 +194,7 @@ export function bind(x, tab, onLost) {
       navigator.platform === 'Win32'
     )
       return dragMove(owned, command, authorize)
-    if (!action || emulated || transparent || !['screenshot', 'pointer', 'run_local'].includes(scope?.tool))
+    if (!action || channel.emulated || transparent || !['screenshot', 'pointer', 'run_local'].includes(scope?.tool))
       return
     // Pair the clip with the exact layout Playwright used to construct it.
     // A second read can already have a different scroll origin.
@@ -249,5 +249,10 @@ export function route({ sid, page, body }, respond) {
 export async function detach(x) {
   if (!x.channel) return
   x.channel.close()
+  // Stop has already fenced the client. The owning debugger can still clear
+  // its override before it releases the tab, even with another observer attached.
+  if (x.channel.emulated) {
+    await registry.ownedTab(x.id)?.sendCommand(undefined, 'Emulation.clearDeviceMetricsOverride').catch(() => {})
+  }
   await registry.release(x.id)
 }

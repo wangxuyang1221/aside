@@ -106,7 +106,16 @@ export class ArtifactStore {
     }
   }
 
-  put(spec: PutArtifactSpec): ArtifactInfo {
+  reserve() {
+    return { artifact: token('art'), expiresAt: Date.now() + this.defaultTtlMs }
+  }
+
+  discard(id: string): void {
+    const entry = this.entries.get(id)
+    if (entry && this.entries.delete(id)) this.totalBytes -= entry.bytes
+  }
+
+  put(spec: PutArtifactSpec, reserved?: { artifact: string; expiresAt: number }): ArtifactInfo {
     const now = Date.now()
     this.prune(now)
     const data = Buffer.isBuffer(spec.data) ? spec.data : Buffer.from(spec.data)
@@ -116,9 +125,9 @@ export class ArtifactStore {
       fail('PAYLOAD_TOO_LARGE', 'encode', 'done', 'export')
     }
     this.evictIfNeeded(trackedBytes)
-    const artifact = token('art')
+    const artifact = reserved?.artifact ?? token('art')
     const sha256 = createHash('sha256').update(data).digest('hex')
-    const expiresAt = now + (spec.ttlMs ?? this.defaultTtlMs)
+    const expiresAt = reserved?.expiresAt ?? now + (spec.ttlMs ?? this.defaultTtlMs)
     const info: ArtifactInfo = {
       artifact,
       bytes: data.byteLength,
@@ -268,6 +277,7 @@ type InternalRecord = {
   scope: string
   tool: Name
   digest: string
+  append?: boolean
   entry: OperationEntry
   lifecycle: LifecycleLog
   inputPage?: string
@@ -379,6 +389,7 @@ function buildSettledEntry(
   if (item !== undefined) next.item = item
   if (profile !== undefined) next.profile = profile
   if (scope !== undefined) next.scope = scope
+  if (rec.append && data.batch) next.batch = structuredClone(data.batch as OperationEntry['batch'])
 
   const page = patch.page ?? (typeof data.page === 'string' ? data.page : undefined)
   if (page !== undefined) next.page = page
@@ -454,8 +465,8 @@ function buildSettledEntry(
   }
 
   // Enforce safe recovery hints for settled/unknown and settled/partial
-  if (effect === 'unknown' && next.next !== undefined && !VALID_NEXT_FOR_SENT.has(next.next)) {
-    next.next = 'outcome'
+  if ((effect === 'unknown' || next.uncertainIndex !== undefined) && next.next !== 'stop' && next.next !== 'handoff') {
+    next.next = 'reconcile'
   }
   if (effect === 'unknown' && next.needs !== undefined && !VALID_NEEDS_FOR_SENT.has(next.needs)) {
     delete next.needs
@@ -600,7 +611,7 @@ export class Ledger {
         if (holder.entry.state === 'queued' || holder.entry.state === 'sent') {
           fail('BUSY', 'reserve', 'none', 'wait')
         }
-        fail('STALE_PAGE', 'locate', 'none', 'inspect')
+        fail('STALE_PAGE', 'locate', 'none', 'status', { reason: `Predecessor consumed by receipt ${holder.receipt}.` })
       }
     }
 
@@ -629,6 +640,7 @@ export class Ledger {
       scope: spec.scope,
       tool: spec.tool,
       digest,
+      append: spec.tool === 'group' && Array.isArray((spec.args as { append?: unknown })?.append),
       entry: lifecycle.last,
       lifecycle,
       ...(spec.page ? { inputPage: spec.page } : {}),
@@ -954,7 +966,7 @@ export class Ledger {
 
   history(
     query: HistoryQuery,
-    options: { pageSize?: number; outputBytes?: number } = {},
+    options: { pageSize?: number; outputBytes?: number; envelope?: object } = {},
   ): HistoryPage {
     const now = Date.now()
     this.prune(now)
@@ -999,24 +1011,38 @@ export class Ledger {
     }
 
     const maxEntries = Math.max(1, Math.min(options.pageSize ?? MAX_HISTORY_PAGE_ENTRIES, MAX_HISTORY_PAGE_ENTRIES))
-    const budgetBytes = Math.max(2048, (options.outputBytes ?? this.outputBytes) - 2048)
-
+    const limit = options.outputBytes ?? this.outputBytes
     const pages: HistoryPage[] = []
     let current: OperationEntry[] = []
-    let currentBytes = 64
-
+    const more = token('hcur')
+    const fits = (history: OperationEntry[]) => jsonBytes({ ...options.envelope, history, more }) <= limit
     for (const entry of matchedEntries) {
-      const entryBytes = jsonBytes(entry) + 1
-      if (
-        current.length > 0 &&
-        (current.length >= maxEntries || currentBytes + entryBytes > budgetBytes)
-      ) {
+      if (current.length && (current.length >= maxEntries || !fits([...current, entry]))) {
         pages.push({ history: current })
         current = []
-        currentBytes = 64
       }
+      if (!fits([entry])) {
+        // Keep identity, lifecycle and recovery even when optional evidence cannot fit.
+        delete entry.events
+        delete entry.report
+        delete entry.artifact
+        delete entry.title
+        delete entry.url
+        delete entry.document
+      }
+      if (!fits([entry])) {
+        delete entry.profile
+        delete entry.after
+        if (entry.pending) {
+          const { id, kind, type, multiple } = entry.pending
+          entry.pending = { id, kind, type, multiple }
+        }
+      }
+      // Batch details remain available by receipt via outcome.
+      if (!fits([entry])) delete entry.batch
+      if (!fits([entry])) delete entry.scope
+      if (!fits([entry])) fail('OVER_BUDGET', 'encode', 'none', 'fix')
       current.push(entry)
-      currentBytes += entryBytes
     }
     if (current.length > 0 || pages.length === 0) {
       pages.push({ history: current })

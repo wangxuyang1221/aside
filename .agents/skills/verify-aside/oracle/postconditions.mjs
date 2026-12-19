@@ -2,6 +2,12 @@
 // This module has no browser, no allocation authority and no retry path.
 import {byName} from './source.mjs'
 import {isDeepStrictEqual as equal} from 'node:util'
+const appendCodes=new Set([
+ 'NOT_ATTEMPTED','OUTCOME_UNKNOWN','MOVED_ONLY','STALE_CANDIDATE','STALE_TAB','STALE_GROUP',
+ 'WRONG_PROFILE','DUPLICATE_MEMBER','ALREADY_GROUPED','PINNED','SPLIT','BUSY','SHARED','COLLAPSED',
+ 'LAST_MEMBER','LAST_WINDOW_TAB','WINDOW_MISMATCH','GROUP_REPLACED','GROUP_BUSY','LAYOUT_CHANGED',
+ 'USER_STOPPED','CANCELLED','HUMAN_ACTIVE','TARGET_CLOSED','STALE','BRIDGE_ERROR','DELIVERY_MISMATCH'
+])
 export function postconditions(name,input,result,prior){
  const check=(value,what)=>{if(!value)throw Error(what)}
  const rule=byName.get(name)
@@ -9,6 +15,25 @@ export function postconditions(name,input,result,prior){
  const body=result
  const op=rule.action==='root'||rule.action==='page'
  const list=input.fields??[input]
+ const batch=(value,verified,count)=>{
+   check(value.verified===verified&&(count===undefined||value.results.length===count),'APPEND_BATCH')
+   const completed=new Set()
+   for(const row of value.results){
+     if(row.state==='completed'){
+       check(row.tabId!==undefined&&!completed.has(row.tabId)&&!row.code,'APPEND_COMPLETED')
+       completed.add(row.tabId)
+     }else{
+       check(!verified&&appendCodes.has(row.code),'APPEND_FAILED')
+       check((row.state==='unknown')===(row.code==='OUTCOME_UNKNOWN'),'APPEND_UNKNOWN')
+     }
+   }
+ }
+ const append=name==='group'&&input.append
+ if(body.batch){
+   check(append,'FOREIGN_BATCH')
+   batch(body.batch,body.ok,append.length)
+ }
+ if(body.ok&&name==='group')check(!!append===!!body.batch,'APPEND_VARIANT')
  const prefix=(r,n)=>{
    if(n!==undefined){
      check(Number.isSafeInteger(r.completed)&&r.completed>=0&&r.completed<=n,'INVALID_PREFIX')
@@ -24,6 +49,10 @@ export function postconditions(name,input,result,prior){
  // Queries, paged history and same-intent lookup share the lifecycle invariant.
  const entry=(r,redacted=false)=>{
     const {state,effect}=r
+    if(r.batch){
+      check(!redacted&&r.tool==='group'&&state==='settled'&&r.scope==='root','FOREIGN_BATCH')
+      batch(r.batch,effect==='done'&&!r.code)
+    }
     if(['queued','sent','pending'].includes(state))check(effect!=='done','NONTERMINAL_DONE')
     if(state==='queued')check(effect==='none','QUEUED_EFFECT')
     if(['sent','pending','expired'].includes(state))check(effect==='unknown','DISPATCH_EFFECT')
@@ -32,6 +61,8 @@ export function postconditions(name,input,result,prior){
       if(r.pending&&state!=='pending')check(state==='settled'&&effect==='done'&&r.needs==='answer'&&r.page,'MISPLACED_PROMPT')
       if(r.needs==='answer'||r.next==='answer')check(r.pending?.id&&r.page,'MISSING_PROMPT')
       if(state==='expired')check(!r.page&&!r.pending&&!r.artifact&&!r.report,'EXPIRED_DETAIL')
+      if(state==='settled'&&(effect==='unknown'||r.uncertainIndex!==undefined))
+         check(['reconcile','stop','handoff'].includes(r.next),'UNSAFE_NEXT')
       if(effect==='unknown'&&r.next)check(['outcome','reconcile','handoff','stop','answer','wait'].includes(r.next),'UNSAFE_NEXT')
       if(['evaluate','run_local'].includes(r.tool)&&['SCRIPT_ERROR','ENCODE_FAILED'].includes(r.code))
         check(effect!=='none','SCRIPT_HAS_RUN')
@@ -82,6 +113,8 @@ export function postconditions(name,input,result,prior){
    for(const r of body.history??[])entry(r)
    const m=body.members??[]
    check(new Set(m.map(t=>t.item)).size===m.length,'DUPLICATE_MEMBER')
+   for(const row of m)if(row.inspectPage)
+      check(row.access==='control'&&row.reason==='UNRESOLVED'&&!row.page&&!row.proof&&!row.review&&!row.pending,'UNSAFE_INSPECT_PAGE')
    for(const candidate of m.filter(t=>t.access==='popup')){
       check(!candidate.page&&!candidate.review,'UNBOUND_CONTROL')
       if(candidate.reason==='ORIGIN_UNCONFIRMED')check(!candidate.originKey&&body.gaps?.includes('ORIGIN_UNCONFIRMED'),'ORIGIN_CLAIM')
@@ -109,6 +142,10 @@ export function postconditions(name,input,result,prior){
    if(body.match==='same'){
      const {tool,args}=input.expect
      check(r.tool===tool&&r.key===args.key,'WRONG_OPERATION')
+     if(r.batch){
+       check(tool==='group'&&args.append,'FOREIGN_BATCH')
+       batch(r.batch,r.effect==='done'&&!r.code,args.append.length)
+     }
      if(args.page&&r.page)check(args.page!==r.page,'RECYCLED_PAGE')
      if(tool==='answer'&&r.pending)check(r.pending.id!==args.prompt,'SAME_PROMPT')
      if(args.task)check(r.task===args.task,'WRONG_TASK')

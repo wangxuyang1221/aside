@@ -22,6 +22,7 @@ export const token = (kind: string) => kind + '_' + randomBytes(18).toString('ba
 export type FailureExtra = Omit<FailureShape, 'ok' | 'code' | 'stage' | 'effect' | 'next'>
 export type Fault = FailureShape
 export type ProjectContext = {
+  append?: boolean
   key?: string
   receipt?: string
   task?: string
@@ -206,7 +207,7 @@ export function failure(
   })
 }
 
-function sanitizeOptionalFields(raw: FailureShape, toolName?: Name | string): FailureShape {
+function sanitizeOptionalFields(raw: FailureShape, toolName?: Name | string, append = false): FailureShape {
   const entry = toolName ? byName.get(toolName) : undefined
   const isRead = entry?.action === 'read'
   const isOp = entry?.action === 'root' || entry?.action === 'page'
@@ -285,6 +286,7 @@ function sanitizeOptionalFields(raw: FailureShape, toolName?: Name | string): Fa
   if (raw.document) out.document = raw.document
   if (raw.review) out.review = raw.review
   if (raw.candidates?.length) out.candidates = raw.candidates.slice(0, 5)
+  if (append && toolName === 'group' && raw.batch) out.batch = raw.batch
   if (raw.report) out.report = raw.report
   if (raw.artifact) out.artifact = raw.artifact
   if (raw.reason !== undefined) out.reason = raw.reason
@@ -307,7 +309,7 @@ export function project(error: unknown, toolName?: Name | string, context?: Proj
     ...(context?.item && !err.fault.item ? { item: context.item } : {}),
     ...(context?.page && !err.fault.page ? { page: context.page } : {}),
   }
-  return sanitizeOptionalFields(merged, toolName)
+  return sanitizeOptionalFields(merged, toolName, context?.append)
 }
 
 export function guard(signal: AbortSignal): void {

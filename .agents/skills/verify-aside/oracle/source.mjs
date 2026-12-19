@@ -37,7 +37,7 @@ const meta={'title?':s,'url?':s,'document?':id}
 const prompt=o({id,kind:e('dialog','chooser'),'type?':e('alert','confirm','prompt','beforeunload'),'message?':s,'defaultValue?':s,'multiple?':b})
 const event=o({seq:uint,kind:e('navigation','dialog','chooser','download','popup','blocked','closed','detached','crash','human','request','redirect'),'prompt?':prompt,'tab?':id,'download?':id,'url?':s,'receipt?':id,'state?':s})
 const actionEvents={'pending?':prompt,'events?':arr(event,64),'after?':id,'needs?':e('inspect','answer','status','reconcile','handoff'),...meta}
-const node=o({role:id,'depth?':uint,'frame?':id,'name?':s,'text?':s,'ref?':id,'href?':s,'link?':id,'replaceRef?':id,'box?':o({x:n,y:n,w:nonnegative,h:nonnegative}),'value?':s,'match?':b,'states?':arr(s),'grantMatch?':b,'selector?':s})
+const node=o({'childFrame?':id,role:id,'depth?':uint,'frame?':id,'name?':s,'text?':s,'ref?':id,'href?':s,'link?':id,'replaceRef?':id,'box?':o({x:n,y:n,w:nonnegative,h:nonnegative}),'value?':s,'match?':b,'states?':arr(s),'grantMatch?':b,'selector?':s})
 const focus=o({frame:id,role:s,receiver:s,'ref?':id,'editable?':b,'name?':s})
 const artifact=o({artifact:id,bytes:uint,mime:id,'sha256?':{...s,pattern:'^[a-f0-9]{64}$'},'file?':s,'uri?':s,'expiresAt?':uint})
 const resultPages=arr(o({item:id,retained:b,'tabId?':uint,'window?':uint,'group?':i(-1),'reason?':s,'disposition?':s,'detached?':b}))
@@ -50,8 +50,12 @@ const held={'task?':id,'item?':id,'page?':id}
 const prefix={'completed?':uint,'failedIndex?':uint,'uncertainIndex?':uint,'total?':uint}
 const effect=e('none','partial','unknown','done')
 const recovery=e('fix','inspect','status','outcome','allow','choose','wait','reconcile','stop','review','handoff','answer','export')
-const failure=o({ok:c(false),code:id,stage:id,effect,next:recovery,'key?':key,'receipt?':id,...held,...prefix,...actionEvents,'review?':id,'candidates?':arr(node,5),'report?':report,'artifact?':artifact,'reason?':s,'required?':id,'retryAfterMs?':uint,'gaps?':arr(s)})
-const entry=o({key,receipt:id,tool:id,state:e('queued','sent','pending','settled','expired'),effect,...held,...prefix,...actionEvents,'profile?':id,'stage?':id,'code?':id,'next?':recovery,'report?':report,'artifact?':artifact,'scope?':id,'expiresAt?':uint})
+const appendBatch=o({
+ verified:b,results:arr(o({state:e('completed','failed','unknown'),'tabId?':uint,'code?':{...id,maxLength:32}}),16,1),
+ 'window?':uint,'groupId?':uint,'unmanagedCount?':uint
+})
+const failure=o({'batch?':appendBatch,ok:c(false),code:id,stage:id,effect,next:recovery,'key?':key,'receipt?':id,...held,...prefix,...actionEvents,'review?':id,'candidates?':arr(node,5),'report?':report,'artifact?':artifact,'reason?':s,'required?':id,'retryAfterMs?':uint,'gaps?':arr(s)})
+const entry=o({'batch?':appendBatch,key,receipt:id,tool:id,state:e('queued','sent','pending','settled','expired'),effect,...held,...prefix,...actionEvents,'profile?':id,'stage?':id,'code?':id,'next?':recovery,'report?':report,'artifact?':artifact,'scope?':id,'expiresAt?':uint})
 const start={...applied,...lease,recovery:e('connection','durable'),'expiresAt?':uint}
 const filter=o({query:file,'regex?':b,...limit,'neighbors?':i(0,10)})
 const groupName={...s,maxLength:100}
@@ -86,14 +90,18 @@ define(W,'open','Open a new page, daily by default. Use mode isolated for a sepa
  start,{...k,mode:'isolated',url:'https://example.org/'},'B [+G]','root','空白起步或直达。日用后台，保留结果。传 task 时继承，隔离显式可在日用任务内创建。隔离运行时拒绝 keep 与 window','NO_PROFILE 不换模式，部分创建查 outcome 再处置','inspect / fill / click / finish')
 define(W,'attach','Control an existing tab or adopt a popup in its task. It is never reloaded on purpose.',
  {key,tab:id,'task?':id,'requireCurrent?':b},start,{...k,tab:'C'},'B','root','候选 tab 的身份和代次必验。requireCurrent 另验活动窗口与当前标签。popup 还需原 task，借页默认归还','STALE_TAB 重扫，BUSY 等原任务释放','tabs / status → attach → inspect')
-const snap={page:id,version:id,...meta,...payload,'signals?':arr(s),'focus?':focus,'frames?':arr(o({id,'parent?':id,'document?':id,'origin?':s,accessible:b})),'events?':arr(event,64),'after?':id}
+const snap={
+ 'fragments?':arr(o({part:e('node','link','insert','frame','focus','title','url'),index:uint,offset:uint,data:{...s,minLength:1},last:b}),1,1),
+ 'frameGaps?':arr(o({code:e('FRAME_UNAVAILABLE','CROSS_ORIGIN_FRAME'),reason:e('detached','probe_failed','owner_missing','child_missing','subframe_omitted'),
+   'frame?':id,'parent?':id,'ref?':id},{anyOf:[{required:['frame']},{required:['parent']}]}),4096,1),
+ page:id,version:id,...meta,...payload,'signals?':arr(s),'focus?':focus,'frames?':arr(o({id,'parent?':id,'document?':id,'origin?':s,accessible:b})),'events?':arr(event,64),'after?':id}
 const content={page:id,'cache?':b}
 // Conditions on the very same accessible tree preserve an important 0.5 guarantee.
 // A DOM visibility waiter and a second observation can miss a transient match.
 const treeTest=union({text:file},{gone:file},{role:id},{host:id},{path:file},{url:file})
 const sampled=o({conditions:arr(treeTest,64,1),'match?':e('all','any'),...timeout})
 const tree={'kind?':c('tree'),'when?':sampled,'target?':ref,'depth?':i(0,512),'boxes?':b,'values?':b,'find?':filter}
-define(W,'inspect','Observe a page. Default tree returns nodes with refs. Choose text, links, exists or diff. Cursor alone continues the same query.',
+define(W,'inspect','Inspect tree, text, links, exists or diff. Follow more with the same page. Join fragments by offset. Check childFrame and frameGaps.',
  defs(union({...content,...tree},{...content,kind:e('text','links'),'target?':ref},{page:id,kind:c('exists'),target:ref},{...content,kind:c('diff'),base:id},{page:id,cursor:id}),{target:nodeTarget}),
  [{...snap,kind:c('tree'),nodes:arr(node),'total?':uint},{...snap,kind:c('text'),text:s},{...snap,kind:c('links'),links:arr(o({text:s,link:id,'href?':s,'ref?':id}))},{...snap,kind:c('exists'),exists:b},{...snap,kind:c('diff'),base:id,changes:arr(o({index:uint,remove:uint,insert:arr(node)}))}],
  {...p,find:{query:'Invoice',limit:3}},'B [+V]','read','当前可访问树，值默认不返回。when 在本次未裁剪可访问树或文档 URL 上检查 conditions，默认 match=all，可见 DOM 等待单用 wait。find 为渲染行字面匹配，regex 另开。exists 指唯一连接节点。diff 绑定同投影、版本与页面，continuation 仅传原 page 和 cursor','AMBIGUOUS 缩小作用域。BASE_EXPIRED 重新取全量，不能拼新旧页','click / fill / open / export_file')
@@ -113,27 +121,27 @@ const selection=arr(one(s,o({value:s}),o({label:s}),o({index:uint})),256)
 const value=one(piece,o({grant:id,'typing?':b,'clearFirst?':b},{if:{required:['clearFirst']},then:{required:['typing'],properties:{typing:c(true)}}}),o({checked:b}),o({slider:n}),o({select:selection}),o({type:piece,'clearFirst?':b,'delayMs?':i(0,1000)}))
 const controlDefs={target:nodeTarget,value}
 const field={target:ref,value:{$ref:'#/$defs/value'},'replaceRef?':id,'submit?':b}
-define(W,'fill','Fill one target/value or an ordered fields array. String targets are CSS. Preserve edited values. Check completed.',
+define(W,'fill','Fill known values directly, including passwords and codes. Use grant for host-held values. Preserve drafts. Check completed.',
  defs(union({...write,...field,...timeout},{...write,fields:arr(o(field),32,1),...timeout}),controlDefs),
  {...applied,completed:uint},{...w,target:'#q',value:'pear'},'B [+G]','page','字符串填空，显式 type 或授权字段 typing=true 在光标逐字输入，clearFirst 表示先清空。覆盖事先存在的值需授权后由 inspect 返回的 replaceRef。select 字符串逐个 value 后 label，也可精确指定，[] 清空。仅最后文本项可 submit','USER_EDITED 停。PARTIAL 查看前缀与不确定项，核对后只做后缀','inspect → fill → press / click')
-define(W,'press','Send one key chord or insert text into the verified focus.',
+define(W,'press','Send a chord or known text to verified focus, including sensitive fields. Protect user drafts.',
  union({...write,chord:id},{...write,text:file,'enter?':b}),applied,{...w,chord:'Enter'},'B','page','不主动转移焦点。text 为插入，enter 另发按键，组合键按平台解析','FOCUS_CHANGED 重新确认，不改投其他输入框','fill → press → wait')
 const to=one(...destination.oneOf,e('back','forward','reload'),o({link:nodeTarget,'where?':c('current')}),o({link:nodeTarget,where:c('new'),...life}))
 define(W,'go','Navigate a page to an HTTP(S) URL, history direction, reload or a checked link.',
  {...write,to,'waitUntil?':e('commit','domcontentloaded','load'),...timeout},
  {...applied,'moved?':b,'httpStatus?':uint,'opened?':o({...lease,page:id})},{...w,to:'reload'},'B [+G]','page','默认 DOMContentLoaded，link 默认当前页，where=new 不改变原所有者。禁止非授权地址和打开者逃逸','NAVIGATION_FAILED 检查 document 与回执，beforeunload 用 answer','open / inspect → go → inspect')
 const picture={...write,'area?':one(e('viewport','full'),o({clip:rect}),o({target:nodeTarget})),'scale?':e('css','device'),'omitBackground?':b,'grid?':i(20,400),'after?':o({receipt:id,'region?':rect,'ms?':duration}),'inline?':b}
-define(W,'screenshot','Capture a masked viewport, full page, element or clip. Returns an image ID and whether it is pointable.',
+define(W,'screenshot','Capture a masked screenshot. Clip uses viewport CSS pixels. after.region uses baseline image pixels. Fix invalid bounds with the same page and a new key.',
  o({...picture,'format?':e('png','jpeg','webp'),'quality?':i(1,100)},{if:{required:['quality']},then:{required:['format'],properties:{format:e('jpeg','webp')}}}),
  {...applied,image:id,width:uint,height:uint,pointable:b,'focus?':focus,'change?':e('none','changing','settled'),artifact},
  {...w,area:{target:'#card'}},'B','page','视口、CSS、PNG。JPEG/WebP 默认 90。触发滚动或改变几何，消耗票。内联图块按客户端策略，始终保留有限产物','GEOMETRY_CHANGED 重拍，pointable=false 禁止转坐标，导出失败仅重试导出','click / pointer / export_file')
 const answer=union({accept:c(true),'text?':s},{accept:c(false)},{files:arr(file,32,1)},{cancel:c(true)},{clear:c(true)})
 define(W,'answer','Answer one pending dialog or file chooser by its actual prompt ID. Cancel keeps the prior files.',
  {...write,prompt:id,answer},applied,{...w,prompt:'Q',answer:{accept:true,text:'blue'}},'B [+F]','page','必须是当前页上该提示。仅 prompt 接受文本，chooser 的取消与清空分离','STALE_PROMPT 查 status。遇下一提示取新 ID','click → answer → answer / wait')
-const mem=o({item:id,access:e('control','layout','popup','lost'),'source?':s,'page?':id,'tab?':id,'tabId?':uint,'window?':uint,'group?':i(-1),'active?':b,'reason?':s,'placement?':s,'originKey?':key,'opener?':id,'context?':id,'mode?':modes,'pending?':prompt,'proof?':id,'review?':id,...meta})
+const mem=o({item:id,access:e('control','layout','popup','lost'),'source?':s,'page?':id,'inspectPage?':id,'tab?':id,'tabId?':uint,'window?':uint,'group?':i(-1),'active?':b,'reason?':s,'placement?':s,'originKey?':key,'opener?':id,'context?':id,'mode?':modes,'pending?':prompt,'proof?':id,'review?':id,...meta})
 const gateway={protocol:uint,coverage,tasks:arr(id),'preferred?':id,'install?':s,recovery:e('connection','durable')}
 const details={...gateway,task:id,members:arr(mem),phase:e('ready','paused','review','stopping','finished','sealed','lost'),'sealed?':b,'released?':report,'events?':arr(event,128),'after?':id,'history?':arr(entry,64),...payload}
-define(W,'status','Check connection, owned tasks, members, prompts and events. Request fresh proof before closing.',
+define(W,'status','Check tasks, prompts and members. Use inspectPage for read-only reconciliation. Request fresh proof before closing.',
  union({}, {task:id},{key,...cursor},{task:id,after:id,'waitMs?':duration},{task:id,from:key,'opener?':id,'waitMs?':duration},{task:id,proofFor:id},{task:id,cursor:id}),
  [{kind:c('summary'),...gateway},{kind:c('task'),...details},{kind:c('history'),...gateway,history:arr(entry,64),...payload}],
  {task:'T'},'D','read','默认摘要。task 读成员状态。from 按原键圈定观测期，opener 按成员筛选，不能由最近操作推定 originKey。proofFor 签发至多 30 秒证明。key 只查已授权根及后代索引，历史翻页保留 key，不给出重试许可','GAP 重扫。连接恢复先核身份，STOPPED 无法自动继续','outcome / review / close / attach')
@@ -157,10 +165,11 @@ define(T,'begin','Create an empty task when layout or a preset is needed before 
  union({key,'mode?':c('daily'),...daily},{key,mode:c('incognito'),'profile?':id,'window?':uint,'group?':union(...placement.oneOf.slice(0,2))},{key,mode:c('isolated'),'preset?':id}),
  {...receipt,task:id,mode:e('daily','isolated','incognito'),'profile?':id},
  {...k,group:{existing:'G'}},'B','root','默认日用，existing 需活的原生组引用。隐身仅允许既有授权的目录、阅读和布局，不允许接管或创建私有标签','PRIVATE_READ_ONLY 不切换至普通模式。STALE_GROUP 重扫','tabs → begin → group / open')
-define(T,'group','Arrange native tab groups. Add candidates without taking debugger control, update or keep members.',
- {...task,change:union({add:id,'moveWindow?':b,'permanent?':b,'name?':groupName,'color?':color},{remove:id},{update:o({'name?':groupName,'color?':color},{minProperties:1})},{keep:id})},
- {...receipt,'tab?':id,'item?':id,'group?':groupInfo,'groups?':arr(groupInfo),'name?':groupName,'color?':color,'window?':uint,'tabId?':uint,'removedWindow?':uint,'removedGroup?':i(-1),'reason?':s,'placement?':s,'disposition?':s},
- {...t,change:{add:'C'}},'L','root','add 接受 tab 或本任务 item。默认可还原、不跨窗口、不移动固定页，remove / keep 按 item','LAYOUT_CHANGED 重查，保留手动布局','begin / attach → group → deliver')
+define(T,'group','Permanently append tab tickets in order to an existing native group in one call. Or manage a task with change.',
+ union({...task,change:union({add:id,'moveWindow?':b,'permanent?':b,'name?':groupName,'color?':color},{remove:id},{update:o({'name?':groupName,'color?':color},{minProperties:1})},{keep:id})},
+   {key,existing:id,append:{...arr(id,16,1),uniqueItems:true},'moveWindow?':b,'permanent?':b}),
+ [{...receipt,'tab?':id,'item?':id,'group?':groupInfo,'groups?':arr(groupInfo),'name?':groupName,'color?':color,'window?':uint,'tabId?':uint,'removedWindow?':uint,'removedGroup?':i(-1),'reason?':s,'placement?':s,'disposition?':s},{...receipt,task:id,batch:appendBatch}],
+ {...k,existing:'G',append:['A','B']},'L','root','add 接受 tab 或本任务 item。默认可还原、不跨窗口、不移动固定页，remove / keep 按 item','LAYOUT_CHANGED 重查，保留手动布局','begin / attach → group → deliver')
 define(T,'deliver','Seal exactly these managed result items against the live native group. No editing after sealing.',
  {...task,expected:names,'includeBorrowed?':b},{...receipt,members:names,unmanaged,groups:arr(uint),sealed:c(true)},
  {...t,expected:['A','B']},'L','root','非空唯一 item 集，默认拒绝借入页。对所有管理项重查，单列未托管页并保留','DELIVERY_MISMATCH 先核差异，finish 再验','status → deliver → finish')
@@ -293,7 +302,7 @@ export const settings=o({
  'cacheBytes?':i(1048576,1073741824),'images?':e('auto','omit','include'),'testId?':id,'consoleLevel?':e('debug','info','warning','error'),
  'redact?':arr(id,128),'allowOrigins?':arr(url,256),'denyOrigins?':arr(url,256),'isolation?':e('shared','fresh'),'presets?':arr(preview,32)
 })
-export const instructions='tabs → read, or open/attach → inspect. Each write uses an intent key and returns the next page. Check isError, ok, pending and needs. Query outcome on interruption. Never retry unknown. finish releases the task.'
+export const instructions='tabs → read or group(existing, append) for permanent ordered placement. open/attach → inspect. Use fill/press directly for known values. Each write needs a fresh key. Use the returned page next. Check isError, ok, pending and needs. Query outcome on interruption. Never retry unknown. Use status → inspectPage for unresolved pages. finish releases the task.'
 // Exact contract used for validation. The smaller display schema below never changes inputs or approvals.
 export const standardTools=rows.filter(r=>standard.includes(r.pack)).map(r=>r.tool)
 export function discover(config={},grants={}){
@@ -306,7 +315,7 @@ export function discover(config={},grants={}){
 
 // A safe output supertype for MCP discovery. Preserve discriminators and fields used in recovery.
 // Exact output validation remains mandatory even for older hosts that do not consume outputSchema.
-const visible=new Set(('key receipt page task item tool code effect next completed failedIndex uncertainIndex total needs pending after events '+
+const visible=new Set(('batch verified results tabId unmanagedCount inspectPage fragments frameGaps childFrame key receipt page task item tool code effect next completed failedIndex uncertainIndex total needs pending after events '+
  'current ref name match value href link text artifact more gaps request url status grantMatch reason '+
  'profile review proof delivered lost active tab window groupId download time format result expiresAt action locator replayed').split(' '))
 function projection(x,level=0){
@@ -321,11 +330,16 @@ function projection(x,level=0){
  if(x.enum||Object.hasOwn(x,'const'))return x
  return {type:x.type}
 }
-export const project=t=>({...t,outputSchema:projection(t.outputSchema)})
+export const project=t=>{
+ const outputSchema=projection(t.outputSchema)
+ // The legacy success would otherwise accept the append variant as well.
+ if(t.name==='group')outputSchema.oneOf[0].not={required:['batch']}
+ return {...t,outputSchema}
+}
 export const expanded=standardTools.map(project)
 
 // Keep the discriminated success variants. Compact only the displayed nested data.
-const coreFields=new Set('key state receipt page task item tool code effect next completed failedIndex uncertainIndex needs pending after events current ref name text value match grantMatch href link artifact more gaps request url status review proof delivered tab window groupId active download replayed'.split(' '))
+const coreFields=new Set('batch verified results tabId unmanagedCount inspectPage fragments frameGaps childFrame key state receipt page task item tool code effect next completed failedIndex uncertainIndex needs pending after events current ref name text value match grantMatch href link artifact more gaps request url status review proof delivered tab window groupId active download replayed'.split(' '))
 const short=(x,depth=0)=>{
  if(x.type==='array')return {type:'array',items:short(x.items,depth+1)}
  if(x.type==='object'){
@@ -340,18 +354,19 @@ const short=(x,depth=0)=>{
  if(x.enum)return x.enum.length>6?s:x
  return {type:x.type}
 }
-const simpleError=o({ok:c(false),code:s,effect,stage:s,next:s,'key?':s,'receipt?':s,'page?':s,'completed?':uint,'failedIndex?':uint,'uncertainIndex?':uint})
+const simpleError=o({'batch?':appendBatch,'reason?':s,'retryAfterMs?':uint,ok:c(false),code:s,effect,stage:s,next:s,'key?':s,'receipt?':s,'page?':s,'completed?':uint,'failedIndex?':uint,'uncertainIndex?':uint})
 // A partial success shape for discovery only. Preserve the union in the validator and declarations.
 const trimmed=t=>{
  const cases=t.outputSchema.oneOf.slice(0,-1)
- const keep=new Set(['needs','pending','more','gaps','current','members','events','item','review','proof','nodes','entries','history','watermark','artifact','delivered','page','task','opened','link','after','replayed','sealed','report','focus','candidates','reason','value','matched','actual','changes','text','links','request','response','locator'])
+ const keepFields=new Set(['batch','inspectPage','fragments','frameGaps','childFrame','needs','pending','more','gaps','current','members','events','item','review','proof','nodes','entries','history','watermark','artifact','delivered','page','task','opened','link','after','replayed','sealed','report','focus','candidates','reason','value','matched','actual','changes','text','links','request','response','locator'])
+ const itemExtraFields=new Set(['batch','results','verified','tabId','unmanagedCount','inspectPage','childFrame','frame','parent','reason','part','offset','data','last','id','role','access','kind','target','mode','read','control','title','seq','index','level','matched','opener','retain','originKey','message'])
  const properties={}
  for(const x of cases)for(const [k,v] of Object.entries(x.properties)){
-   if(x.required?.includes(k)||keep.has(k)){
+   if(x.required?.includes(k)||keepFields.has(k)){
       if(v.type==='array'&&v.items.type==='object'){
          const child={}
          for(const [field,y] of Object.entries(v.items.properties??{})){
-           if(!coreFields.has(field)&&!['id','role','access','kind','target','mode','read','control','title','seq','index','level','matched','opener','retain','originKey','message'].includes(field))continue
+           if(!coreFields.has(field)&&!itemExtraFields.has(field))continue
            child[field]=short(y,2)
          }
          properties[k]={type:'array',items:{type:'object',properties:child}}

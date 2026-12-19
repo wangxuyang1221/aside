@@ -502,7 +502,10 @@ export async function connectBridge(
               clearTimeout(expiry)
               pending.delete(id)
               if (response.error)
-                fail(Object.assign(new Error(String(response.error)), { retained: response.retained }))
+                fail(Object.assign(new Error(String(response.error)), {
+                  retained: response.retained,
+                  claimRejected: op === 'claim' && response.claimRejected === true,
+                }))
               else ok(response.value as T)
             })
             send({ id, op, args, deadlineMs: 25000 }, urgent)
