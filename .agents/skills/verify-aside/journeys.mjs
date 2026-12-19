@@ -64,11 +64,11 @@ function wire(client, sentinel) {
     return result.structuredContent;
   }
   async function screenshot(page, op, after) {
-    const result = await raw("screenshot", { tab: page.tab, op, after });
+    const result = await raw("screenshot", { page: page.page, key: op, inline: true, after });
     assert.ok(!result.isError, "Screenshot failed: " + result.content[0].text);
     const shot = result.structuredContent;
     assert.equal(shot.document, page.document);
-    assert.equal(shot.tab, page.tab);
+    page.page = shot.page;
     assert.equal(shot.title, page.title);
     assert.equal(shot.url, page.url);
     const block = one(result.content.filter(b => b.type === "image"), "screenshot");
@@ -79,7 +79,7 @@ function wire(client, sentinel) {
 }
 
 async function finish(w, task, pages) {
-  const { pages: done } = await w.call("end", { task, action: { kind: "finish" }, op: "done" });
+  const { report: { pages: done } } = await w.call("finish", { task, key: randomUUID() });
   for (const page of pages) {
     const row = one(done.filter(t => t.item === page.item), "released member");
     assert.equal(row.tabId, page.tabId);
@@ -89,7 +89,7 @@ async function finish(w, task, pages) {
 }
 
 const panel = { x: 250, y: 60, w: 660, h: 450 };
-const host = { by: "pixel", x: 95, y: 103, region: { x: 20, y: 84, w: 180, h: 40 } };
+const host = { x: 95, y: 103, region: { x: 20, y: 84, w: 180, h: 40 } };
 
 async function desktop(h, w, browser, samples) {
   const { context, sw, observer } = browser;
@@ -121,7 +121,7 @@ async function desktop(h, w, browser, samples) {
   assert.equal(row.title, "H5 workspace");
   assert.equal(row.url, baseUrl + "/journey/h5");
   assert.equal(row.tabId, target.tabId);
-  const page = await w.call("bind", { source: { kind: "tab", tab: row.tab }, op: "desk.bind" });
+  const page = await w.call("attach", { tab: row.tab, key: "desk.attach" });
   assert.equal(page.tabId, target.tabId);
   let image = await w.screenshot(page, "desk.first");
   // Chrome's debugger notification can resize the viewport during the first
@@ -139,9 +139,13 @@ async function desktop(h, w, browser, samples) {
     await verifyPixels(observer, image, [["Remote workspace", 20, 36], ["Home", 280, 100], ["Hosts", 40, 112, 155]]);
     async function step(op, at, labels, gesture = { kind: "click" }) {
       assert.equal(image.pointable, true, "Expected pointable before " + op);
-      const result = await w.call("pointer", { view: image.view, op, at, gesture });
-      assert.equal(result.tab, page.tab);
-      image = await w.screenshot(page, op + ".result", { op, region: panel, ms: 5000 });
+      const target = { image: image.image, ...at };
+      const input = { page: image.page, key: op };
+      const result = gesture.kind === "wheel"
+        ? await w.call("pointer", { ...input, gesture: { at: target, wheel: { dx: gesture.dx, dy: gesture.dy } } })
+        : await w.call("click", { ...input, target });
+      page.page = result.page;
+      image = await w.screenshot(page, op + ".result", { receipt: result.receipt, region: panel, ms: 5000 });
       if (gesture.kind === "wheel") {
         const wheels = await target.page.evaluate(() => window.wheels);
         console.log("  Wheel events=" + JSON.stringify(wheels));
@@ -160,17 +164,17 @@ async function desktop(h, w, browser, samples) {
     const last = ["cluster-11", "cluster-12", "cluster-13", "cluster-14", "cluster-15"];
     const rows = (ids, step) => ids.map((id, i) => [id, 282, 140 + i * step]);
     await verifyPixels(observer, image, [["Clusters", 40, 176, 160]]);
-    await step("desk.clusters", { by: "pixel", x: 95, y: 166 },
+    await step("desk.clusters", { x: 95, y: 166 },
       [["Clusters 1/2", 280, 100], ...rows(first, 42), ["Next", 40, 240, 150]]);
-    await step("desk.next", { by: "pixel", x: 90, y: 230 },
+    await step("desk.next", { x: 90, y: 230 },
       [["Clusters 2/2", 280, 100], ...rows(second, 64)]);
-    await step("desk.scroll", { by: "pixel", x: 640, y: 420 },
+    await step("desk.scroll", { x: 640, y: 420 },
       [["Clusters 2/2 end", 280, 100], ...rows(last, 64), ["Open", 765, 396, 90]],
       { kind: "wheel", dx: 0, dy: 600 });
     assert.equal(new Set([...first, ...second, ...last]).size, 15);
     assert.ok(w.events.length - count <= 12);
     const details = w.events.length;
-    await step("desk.detail", { by: "pixel", x: 780, y: 385, region: { x: 270, y: 369, w: 595, h: 40 } },
+    await step("desk.detail", { x: 780, y: 385, region: { x: 270, y: 369, w: 595, h: 40 } },
       [["Cluster details", 280, 100], ["cluster-15", 280, 160], ["Zone east-4 / healthy", 280, 210]]);
     const actual = await target.page.evaluate(() => [actions, dispatches, docToken]);
     assert.deepEqual(actual[0], ["Hosts 4", "Clusters 1/2", "Clusters 2/2", "Clusters 2/2 end", "Cluster details"]);
@@ -200,10 +204,12 @@ async function stress(h, w, page, app, observer) {
   const prepare = (delay, i) => app.evaluate(([delay, seed]) => prepare(delay, seed), [delay, i]);
   const click = async image => {
     assert.equal(image.pointable, true);
-    return w.raw("pointer", { op: h.nextOp(), view: image.view, at: host, gesture: { kind: "click" } });
+    const result = await w.raw("click", { key: h.nextOp(), page: image.page, target: { image: image.image, ...host } });
+    page.page = result.structuredContent.page ?? page.page;
+    return result;
   };
   const sent = () => app.evaluate(() => dispatches.slice());
-  const allowed = ["STALE_IMAGE", "SCENE_CHANGED", "VIEW_CHANGED", "UNSUPPORTED_GEOMETRY", "USER_EDITED"];
+  const allowed = ["IMAGE_CHANGED", "GEOMETRY_CHANGED", "HUMAN_ACTIVE", "STALE_IMAGE", "SCENE_CHANGED", "VIEW_CHANGED", "UNSUPPORTED_GEOMETRY", "USER_EDITED"];
   function rejected(result) {
     assert.equal(result.isError, true);
     assert.ok(allowed.includes(result.structuredContent.code), JSON.stringify(result.structuredContent));
@@ -218,7 +224,7 @@ async function stress(h, w, page, app, observer) {
       const result = await click(image);
       if (!result.isError) {
         first += retry === 0 ? 1 : 0;
-        const outcome = await shot({ op: result.structuredContent.op, region: panel, ms: 5000 });
+        const outcome = await shot({ receipt: result.structuredContent.receipt, region: panel, ms: 5000 });
         assert.equal(outcome.change, "settled", "seed=" + i);
         await verifyPixels(observer, outcome, [["Hosts 4", 280, 100], ["h-51", 282, 272]]);
         assert.deepEqual(await sent(), [[95, 103, true]]);
@@ -273,20 +279,18 @@ async function ssh(h, w, browser, sentinel) {
     5000, 25, "Chrome did not finish loading the workspace portal");
   await installProbe(sw);
   const found = await w.call("tabs", { query: "Workspace portal" });
-  assert.equal(found.next, null);
+  assert.ok(!found.more);
   const source = one(found.tabs.filter(t => t.url === url && t.control), "portal");
   assert.equal(source.tabId, target.tabId);
-  const page = await w.call("bind", { op: "portal.bind", source: { kind: "tab", tab: source.tab } });
-  const { tab, task } = page;
+  const page = await w.call("attach", { key: "portal.attach", tab: source.tab });
+  const { item, task } = page;
   assert.equal(page.tabId, target.tabId);
   async function see(value) {
-    const tree = await w.call("snapshot", { tab, values: true, wait: {
-      kind: "all", conditions: [{ test: "text", value }], ms: 5000,
-    } });
+    const tree = await w.call("inspect", { page: page.page, values: true,
+      when: { conditions: [{ text: value }], timeoutMs: 5000 } });
     assert.equal(tree.document, page.document);
-    assert.equal(tree.tab, tab);
     assert.equal(tree.url, url);
-    assert.ok(!tree.next);
+    assert.ok(!tree.more);
     return tree;
   }
   function field(tree, name, role, origins, grant = false) {
@@ -302,50 +306,50 @@ async function ssh(h, w, browser, sentinel) {
       id = frame.parent;
     }
     assert.deepEqual(chain, origins, "Wrong frame chain for " + name);
-    return { by: "ref", value: node.ref, frame: node.frame };
+    return { ref: node.ref };
   }
   const inner = [base, base], login = [base, base, auth];
-  async function click(tree, at, op) {
-    const result = await w.call("pointer", { op, view: tree.view, at, gesture: { kind: "click" } });
-    assert.equal(result.tab, tab);
+  async function click(tree, target, key) {
+    page.page = (await w.call("click", { key, page: tree.page, target })).page;
   }
   let d = await see("Workspace A");
   const workspace = field(d, "Workspace A", "row", inner);
-  assert.ok(d.nodes.find(n => n.ref === workspace.value).states?.some(s => /collapsed|expanded.*false/.test(s)));
+  assert.ok(d.nodes.find(n => n.ref === workspace.ref).states?.some(s => /collapsed|expanded.*false/.test(s)));
   await click(d, workspace, "portal.expand");
   d = await see("Web SSH");
   await click(d, field(d, "Web SSH", "button", inner), "portal.web");
   d = await see("Connect");
-  const protocol = await w.call("fill", { op: "portal.protocol", view: d.view, fields: [
-    { target: field(d, "Protocol", "combobox", login), value: { kind: "select", by: "label", values: ["SSH"] } },
+  const protocol = await w.call("fill", { key: "portal.protocol", page: d.page, fields: [
+    { target: field(d, "Protocol", "combobox", login), value: { select: [{ label: "SSH" }] } },
   ] });
   assert.equal(protocol.completed, 1);
+  page.page = protocol.page;
   d = await see("Connect");
-  const grant = { kind: "grant", alias: "fixture.login" };
-  const filled = await w.call("fill", { op: "portal.form", view: d.view, fields: [
-    { target: field(d, "Account", "textbox", login), value: { kind: "text", text: "demo" } },
+  const grant = { grant: "fixture.login" };
+  const filled = await w.call("fill", { key: "portal.form", page: d.page, fields: [
+    { target: field(d, "Account", "textbox", login), value: "demo" },
     { target: field(d, "Access", undefined, login, true), value: grant },
   ] });
   assert.equal(filled.completed, 2);
-  assert.equal(filled.tab, tab);
+  page.page = filled.page;
   d = await see("Connect");
   const frame = portal.frame({ url: auth + "/journey/auth" });
   const decoy = portal.frame({ url: auth + "/journey/decoy" });
   assert.ok((await frame.locator("#access").inputValue()) === sentinel, "Wrong synthetic grant delivered");
   assert.equal(await decoy.locator("#access").inputValue(), "");
   await click(d, field(d, "Connect", "button", login), "portal.submit");
-  const state = await w.call("status", { task, popup: { from: tab, op: "portal.submit", ms: 5000 } });
-  const candidate = one(state.tabs.filter(t => t.access === "popup" && t.opener === tab &&
-    t.originOp === "portal.submit"), "related popup");
+  const state = await w.call("status", { task, from: "portal.submit", opener: item, waitMs: 5000 });
+  const candidate = one(state.members.filter(t => t.access === "popup" && t.opener === item), "related popup");
+  assert.ok(candidate.originKey === "portal.submit" || candidate.reason === "ORIGIN_UNCONFIRMED");
   assert.ok(candidate.document);
   assert.equal(candidate.url, base + "/journey/console");
   const popup = one(context.pages().filter(p => p.url() === candidate.url), "Chrome popup");
   const token = await popup.evaluate(() => window.docToken);
   assert.ok(token);
-  const shell = await w.call("bind", { op: "shell.bind", source: { kind: "tab", tab: candidate.tab, task } });
+  const shell = await w.call("attach", { key: "shell.attach", tab: candidate.tab, task });
   assert.equal(shell.document, candidate.document);
   assert.equal(shell.task, task);
-  assert.notEqual(shell.tab, tab);
+  assert.notEqual(shell.item, item);
   let image = await w.screenshot(shell, "shell.first");
   assert.ok(image.focus?.receiver, "Terminal lacks input focus");
   await verifyPixels(observer, image, [["Console connected", 20, 40], ["Welcome", 20, 100], ["ready 0 >", 20, 145]]);
@@ -363,18 +367,16 @@ async function ssh(h, w, browser, sentinel) {
     assert.equal(image.focus.role, receiverRole);
     assert.equal(await popup.evaluate(() => document.activeElement.tagName), "TEXTAREA");
     const op = "shell.query." + i;
-    const write = await w.call("keys", {
-      op, view: image.view, stroke: { kind: "text", text: "fixture " + query, enter: true },
-    });
-    assert.equal(write.tab, shell.tab);
+    const write = await w.call("press", { key: op, page: image.page, text: "fixture " + query, enter: true });
+    shell.page = write.page;
     image = await w.screenshot(shell, "shell.result." + i, {
-      op, region: { x: 12, y: 65, w: 150, h: 100 }, ms: 5000,
+      receipt: write.receipt, region: { x: 12, y: 65, w: 150, h: 100 }, ms: 5000,
     });
     assert.equal(image.change, "settled");
     await verifyPixels(observer, image, [[answer, 20, 100], ["ready " + (i + 1) + " >", 20, 145]]);
   }
   await popup.locator("input").focus();
-  const rejected = await w.raw("keys", { op: "shell.refuse", view: image.view, stroke: { kind: "text", text: "refuse" } });
+  const rejected = await w.raw("press", { key: "shell.refuse", page: image.page, text: "refuse" });
   assert.equal(rejected.isError, true);
   assert.equal(rejected.structuredContent.code, "FOCUS_CHANGED");
   assert.equal(await popup.locator("input").inputValue(), "");
@@ -387,8 +389,8 @@ async function ssh(h, w, browser, sentinel) {
 
   // Adversarial checks are separate from the positive path's call budget.
   const follow = await w.call("tabs", { query: "Workspace portal" });
-  const again = await w.call("bind", { op: "check.bind", source: { kind: "tab", tab: one(follow.tabs, "portal").tab } });
-  const fresh = () => w.call("snapshot", { tab: again.tab });
+  const again = await w.call("attach", { key: "check.attach", tab: one(follow.tabs, "portal").tab });
+  const fresh = () => w.call("inspect", { page: again.page });
   for (const [alias, name, origins] of [
     ["fixture.login", "Access", login],
     ["fixture.wrong-frame", "Other access", [base, auth]],
@@ -398,10 +400,11 @@ async function ssh(h, w, browser, sentinel) {
     const node = tree.nodes.find(n => n.name === name);
     // Password controls without a grant can be absent from the accessibility tree.
     const target = node?.ref ? field(tree, name, undefined, origins) : {
-      by: "selector", value: "#access", frame: one(tree.frames.filter(f => f.origin === auth &&
+      css: "#access", frame: one(tree.frames.filter(f => f.origin === auth &&
         (tree.frames.find(p => p.id === f.parent)?.parent ? 3 : 2) === origins.length), "login frame").id,
     };
-    const denied = await w.raw("fill", { op: h.nextOp(), view: tree.view, fields: [{ target, value: { kind: "grant", alias } }] });
+    const denied = await w.raw("fill", { key: h.nextOp(), page: tree.page, fields: [{ target, value: { grant: alias } }] });
+    again.page = denied.structuredContent.page ?? again.page;
     assert.equal(denied.isError, true, "Grant should be rejected: " + alias);
     assert.ok(["DENIED", "GRANT_REQUIRED"].includes(denied.structuredContent.code));
     assert.equal(denied.structuredContent.completed ?? 0, 0);
@@ -409,22 +412,22 @@ async function ssh(h, w, browser, sentinel) {
     assert.deepEqual(await frame.evaluate(() => [writes, submits]), [1, 1]);
   }
   const tree = await fresh();
-  await w.call("pointer", {
-    op: "check.double", view: tree.view, at: field(tree, "Open two previews", "button", [base]), gesture: { kind: "click" },
-  });
-  const previews = await w.call("status", { task: again.task, popup: { from: again.tab, op: "check.double", ms: 5000 } });
-  const options = previews.tabs.filter(t => t.access === "popup" && t.opener === again.tab);
+  const popupStatus = from => w.call("status", { task: again.task, from, opener: again.item, waitMs: 5000 });
+  again.page = (await w.call("click", {
+    key: "check.double", page: tree.page, target: field(tree, "Open two previews", "button", [base]),
+  })).page;
+  const previews = await popupStatus("check.double");
+  const options = previews.members.filter(t => t.access === "popup" && t.opener === again.item);
   assert.equal(new Set(options.map(t => t.tab)).size, 2, "Ambiguous popups collapsed to one");
   assert.ok(options.every(t => t.url === base + "/journey/neighbor"));
   const redirect = await fresh();
-  await w.call("pointer", {
-    op: "check.redirect", view: redirect.view, at: field(redirect, "Open redirected preview", "button", [base]),
-    gesture: { kind: "click" },
+  await w.call("click", {
+    key: "check.redirect", page: redirect.page, target: field(redirect, "Open redirected preview", "button", [base]),
   });
-  const redirects = await w.call("status", { task: again.task, popup: { from: again.tab, op: "check.redirect", ms: 5000 } });
-  const landed = one(redirects.tabs.filter(t => t.opener === again.tab && t.originOp === "check.redirect"), "redirected popup");
-  assert.equal(landed.url, base + "/redirect-target");
-  const proof = await w.call("bind", { op: "check.landed", source: { kind: "tab", task: again.task, tab: landed.tab } });
+  const redirects = await popupStatus("check.redirect");
+  const landed = one(redirects.members.filter(t => t.opener === again.item &&
+    t.url === base + "/redirect-target"), "redirected popup");
+  const proof = await w.call("attach", { key: "check.landed", task: again.task, tab: landed.tab });
   assert.equal(proof.document, landed.document);
   assert.equal(proof.title, "Redirect Target Ready");
   await finish(w, again.task, [again, proof]);

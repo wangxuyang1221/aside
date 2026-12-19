@@ -201,4 +201,56 @@ test("exports must resolve inside the actual root", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("the pinned v4 oracle rejects malformed successes and errors", verifyResponseChecks);
+test("the pinned 0.6.0-alpha oracle rejects malformed successes and errors", verifyResponseChecks);
+
+import { check } from "./oracle/check.mjs";
+import { lifecycleCheck } from "./oracle/lifecycle-check.mjs";
+import { closureCheck } from "./oracle/closure-check.mjs";
+import { deliveryCheck } from "./oracle/delivery-check.mjs";
+import { initial, step } from "./oracle/gesture.mjs";
+import { checkRecording } from "./optional.mjs";
+
+test("strict and wire schemas cover every registered union and reject invalid combinations", () => {
+  assert.ok(check().violations > 0);
+});
+test("lifecycle includes reordered, conflicting and interrupted operations", () => {
+  const { report } = lifecycleCheck();
+  assert.equal(report.pairs, 264);
+  assert.equal(report.ordered, 82);
+});
+test("dismissal and intervention prevent successful closure even after disappearance", () => {
+  assert.deepEqual(closureCheck(), { decisions: 101, request: 4, retain: 97, closure: 27, done: 1, none: 1, unknown: 25 });
+});
+test("native layout is rechecked against all managed and unmanaged members", () => {
+  assert.deepEqual(deliveryCheck().report, { pairs: 59, accepted: 7, ordinary: 1, seal: 19, finish: 32 });
+});
+test("a sent click can neither become none nor dispatch a second press", () => {
+  for (const fault of ["timeout", "stop", "revoke", "crash", "mismatch"]) {
+    let state = initial(1);
+    const events = [];
+    for (const input of ["arm", "move", "down1", fault, "reconnect", "repeat", "arm", "move", "down1", "up1"]) {
+      const [next, action] = step(state, input);
+      state = next;
+      if (action) events.push(action);
+    }
+    assert.deepEqual(events, ["move", "down1"]);
+    assert.equal(state.effect, "unknown");
+  }
+});
+test("a file signature alone cannot establish a playable recording or trace", () => {
+  assert.throws(() => checkRecording("trace", Buffer.from("504b0506", "hex")));
+  assert.throws(() => checkRecording("video", Buffer.from("1a45dfa37765626d", "hex")));
+});
+
+import { attachedCases } from "./attached.mjs";
+import { reliabilityCases } from "./reliability.mjs";
+import { optionalCases } from "./optional.mjs";
+import { parityModes } from "./parity.mjs";
+import { matrix } from "./ci/matrix.mjs";
+
+test("the executable case registries agree with the reviewed CI matrix", () => {
+  const cases = mode => matrix.suites.find(s => s.mode === mode).cases;
+  assert.deepEqual(cases("all"), ["stdio-tools-and-legacy-reject", "isolated-policy-and-files",
+    ...Object.keys(reliabilityCases), ...Object.keys(optionalCases), ...Object.keys(attachedCases)]);
+  assert.deepEqual(cases("parity"), parityModes.map(name => "parity-" + name));
+});

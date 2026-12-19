@@ -1,131 +1,141 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import Ajv from "ajv/dist/2020.js";
+import { tools, wire, settings, instructions, discover, brief, optional, catalog as rows } from "./oracle/source.mjs";
+import { policy } from "./oracle/invariants.mjs";
+import { postconditions } from "./oracle/postconditions.mjs";
+import { reviewResponse } from "./oracle/lifecycle.mjs";
 
-// Canonicalize object keys only. The fingerprint pins instructions and the complete
-// v4 tool definitions, including ordering, annotations and nested unions.
-const fingerprint = "58424c46c084bc3736ea3eb423f34e7b7aa4f52e62a981d47e1723ac6d5a126e";
-let cached;
-const checks = new Map();
-
-export function catalog() {
-  if (cached) return cached;
-  const file = new URL("../../../dist/tools.json", import.meta.url);
-  const actual = JSON.parse(readFileSync(file, "utf8"));
-  const normalized = JSON.stringify(actual, (_, value) => value?.constructor === Object
-    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-  assert.equal(createHash("sha256").update(normalized).digest("hex"), fingerprint, "v4 tool contract changed");
-  const validator = new AjvJsonSchemaValidator();
-  for (const tool of actual.tools) {
-    checks.set(tool.name, {
-      input: validator.getValidator(tool.inputSchema),
-      output: validator.getValidator(tool.outputSchema),
-    });
+const { aside, playwright } = JSON.parse(readFileSync(new URL("./contracts.json", import.meta.url)));
+const ajv = new Ajv({ strict: false, ownProperties: true });
+const inputs = new Map(), outputs = new Map();
+export const validSettings = ajv.compile(settings);
+export const packages = optional.join(",");
+export function catalog(config = {}, grants = {}) {
+  assert.equal(createHash("sha256").update(JSON.stringify({ tools, wire, settings, instructions })).digest("hex"),
+    aside.sha256, "Frozen Aside contract changed");
+  assert.equal(tools.length, 48);
+  for (const [pack, expected] of Object.entries(aside.packages))
+    assert.deepEqual(rows.filter(r => r.pack === pack).map(r => r.tool.name), expected);
+  for (const t of tools) {
+    if (inputs.has(t.name)) continue;
+    inputs.set(t.name, ajv.compile(t.inputSchema));
+    outputs.set(t.name, ajv.compile(t.outputSchema));
   }
-  return cached = actual;
+  return { instructions, tools: discover(config, grants).map(brief) };
+}
+
+export async function checkDiscovery(client, init, config, grants) {
+  const expected = catalog(config, grants);
+  assert.ok(aside.versions.includes(init.protocolVersion));
+  const listed = await client.listTools();
+  assert.equal(listed.length, expected.tools.length,
+    `Aside ${aside.version} discovery expected ${expected.tools.length} tools, received ${listed.length}`);
+  assert.equal(init.instructions, instructions);
+  const legacy = ({ name, description, inputSchema }) => ({ name, description, inputSchema });
+  assert.deepEqual(listed, init.protocolVersion === "2024-11-05" ? expected.tools.map(legacy) : expected.tools);
 }
 
 export function checkResponse(name, args, result, version) {
-  catalog();
-  if (!checks.has(name)) return;
-  const { input, output } = checks.get(name);
-  const payload = JSON.parse(result.content[0].text);
-  assert.equal(result.content[0].text, JSON.stringify(payload), name + " must return compact JSON");
-  if (version !== "2024-11-05" || result.structuredContent !== undefined)
-    assert.deepEqual(result.structuredContent, payload, name + " text and structuredContent differ");
-  const shape = output(payload);
-  assert.ok(shape.valid, name + " output: " + shape.errorMessage);
-  assert.equal(result.isError ?? false, "code" in payload, name + " error signals disagree");
-  if (result.isError) {
-    assert.ok(payload.code && payload.stage);
-    assert.equal(result.content.length, 1, "Fault leaked extra content");
+  if (!inputs.size) catalog();
+  assert.ok(aside.versions.includes(version));
+  const valid = outputs.get(name);
+  assert.ok(valid, "Unknown tool " + name);
+  const [first, ...blocks] = result.content;
+  assert.equal(first.type, "text");
+  const body = JSON.parse(first.text);
+  assert.equal(first.text, JSON.stringify(body), "Expected compact JSON");
+  if (version === "2024-11-05") assert.equal(result.structuredContent, undefined);
+  else assert.deepEqual(result.structuredContent, body, name + " text and structuredContent differ");
+  if (!valid(body)) assert.fail(name + " output: " + ajv.errorsText(valid.errors));
+  assert.equal(result.isError ?? false, !body.ok, name + " error signals disagree");
+  try {
+    policy(name, args, inputs);
+  } catch (error) {
+    assert.equal(body.ok, false, name + " accepted " + error.message);
+    assert.equal(body.effect, "none");
+    assert.equal(body.code, error.message);
+    assert.ok(!body.receipt && !blocks.length);
     return;
   }
-  const request = input(args);
-  assert.ok(request.valid, name + " accepted invalid input: " + request.errorMessage);
-  const images = result.content.filter(item => item.type === "image");
-  if (name === "screenshot") {
-    assert.equal(images.length, 1, "Missing or duplicate screenshot");
-    assert.ok(images[0].data && images[0].mimeType.startsWith("image/") && payload.width > 0 && payload.height > 0);
+  postconditions(name, args, body);
+  reviewResponse(name, args, body);
+  if (!body.ok || name !== "screenshot" || args.inline === false) assert.equal(blocks.length, 0);
+  else {
+    if (args.inline) assert.equal(blocks.length, 1);
+    assert.ok(blocks.length <= 1 && body.width && body.height);
+    for (const block of blocks) {
+      assert.equal(block.type, "image");
+      assert.equal(block.mimeType, body.artifact.mime);
+      assert.equal(Buffer.from(block.data, "base64").length, body.artifact.bytes);
+    }
   }
 }
 
-// Run malformed replies through the same checks used for real stdio. This
-// verifies the verifier itself and never substitutes for a server interaction.
 export function verifyResponseChecks() {
-  const version = "2025-11-25";
-  const fault = { code: "INVALID_ARGUMENT", stage: "validate", effect: "none" };
-  const reply = (data, isError = false) => ({
+  assert.equal(catalog().tools.length, 31);
+  assert.equal(catalog({ preset: "minimal" }).tools.length, 18);
+  assert.equal(catalog({ enable: optional }).tools.length, 45);
+  const fault = { ok: false, code: "INVALID_ARGUMENT", stage: "validate", effect: "none", next: "fix" };
+  const reply = (data, isError = true) => ({
     structuredContent: data, isError, content: [{ type: "text", text: JSON.stringify(data) }],
   });
-  const check = result => checkResponse("tabs", {}, result, version);
-  check(reply(fault, true));
-  assert.throws(() => check(reply({ tabs: [] })));
-  assert.throws(() => check(reply({ ...fault, tabs: [] }, true)));
-  assert.throws(() => check(reply(fault)));
-  assert.throws(() => check({ ...reply(fault, true), structuredContent: undefined }));
-  assert.throws(() => check({ ...reply(fault, true), content: [{ type: "text", text: "{" }] }));
-  assert.throws(() => checkResponse("screenshot", { tab: "t", op: "s" }, reply({
-    tab: "t", op: "s", document: "d", view: "v", title: "", url: "", width: 1, height: 1, pointable: true,
-  }), version), /Missing or duplicate screenshot/);
+  const check = result => checkResponse("tabs", {}, result, aside.versions[0]);
+  check(reply(fault));
+  for (const bad of [reply({ ok: true, tabs: [] }, false), reply({ ...fault, tabs: [] }), reply(fault, false),
+    { ...reply(fault), structuredContent: undefined }, { ...reply(fault), structuredContent: {} },
+    { ...reply(fault), content: [{ type: "text", text: "{" }] }]) assert.throws(() => check(bad));
+  for (const key of Object.keys(fault)) {
+    const incomplete = { ...fault };
+    delete incomplete[key];
+    assert.throws(() => check(reply(incomplete)));
+  }
+  for (const { tool, example } of rows) policy(tool.name, example, inputs);
 }
 
 export async function rejectLegacy(client, name, args) {
   const reply = await client.request("tools/call", { name, arguments: args });
-  if (reply.error) {
-    assert.ok([-32601, -32602].includes(reply.error.code), "Unexpected legacy RPC failure");
-  } else {
+  if (reply.error) assert.ok([-32601, -32602].includes(reply.error.code));
+  else {
     assert.equal(reply.result.isError, true);
-    assert.equal(JSON.parse(reply.result.content[0].text).code, "UPGRADE_REQUIRED");
+    assert.ok(["UPGRADE_REQUIRED", "UNKNOWN_TOOL", "TOOL_NOT_FOUND", "DENIED", "UNSUPPORTED", "INVALID_ARGUMENT"]
+      .includes(JSON.parse(reply.result.content[0].text).code));
   }
 }
 
-export async function verifyStdio(h) {
-  const { McpClient, tracker, home, listDescendantProcesses, isBrowserProcess } = h;
-  const { instructions, tools } = catalog();
-  const { playwright, aside } = JSON.parse(readFileSync(new URL("./contracts.json", import.meta.url)));
-  const retired = new Set([...Object.keys(playwright), ...Object.keys(aside), "aside_select"]);
-  assert.equal(retired.size, 41);
-  assert.equal(tools.length, 20);
-  assert.ok(instructions.length <= 250);
-  for (const version of ["2025-11-25", "2025-06-18", "2024-11-05"]) {
-    const client = new McpClient(home, tracker);
-    const checkIdle = () => {
-      const children = listDescendantProcesses(client.pid);
-      assert.ok(!children.some(isBrowserProcess), "Discovery started a browser");
-      if (process.platform === "win32") assert.deepEqual(children, [], "Discovery started a helper");
-    };
+export async function verifyStdio({ McpClient, tracker, home, listDescendantProcesses, isBrowserProcess }) {
+  const file = join(home, "settings.json");
+  const config = { version: 6, enable: optional, waitMs: 4321 };
+  assert.ok(validSettings(config));
+  writeFileSync(file, JSON.stringify(config));
+  const plans = [
+    ...aside.versions.map(version => ({ version })),
+    { policy: { runLocal: true } },
+    { env: { ASIDE_PRESET: "minimal" }, config: { preset: "minimal" } },
+    { env: { ASIDE_ENABLE: packages }, config },
+    { env: { ASIDE_SETTINGS: file }, config },
+    { env: { ASIDE_TRUSTED_HOST: "1" }, grants: { dedicatedHost: true }, policy: { runLocal: true } },
+  ];
+  for (const { version = aside.versions[0], env, config, grants, policy } of plans) {
+    const client = new McpClient(home, tracker, undefined, { env, policy });
     try {
       const init = await client.initialize(version);
       assert.equal(init.protocolVersion, version);
-      assert.equal(init.instructions, instructions);
-      const listed = await client.listTools();
-      if (version === "2024-11-05") {
-        const project = ({ name, description, inputSchema }) => ({ name, description, inputSchema });
-        assert.deepEqual(listed.map(project), tools.map(project));
-      } else assert.deepEqual(listed, tools);
-      checkIdle();
-      assert.equal((await client.callToolOk("status")).protocol, 4);
-      const offline = await client.callToolRaw("tabs");
-      if (!offline.isError) assert.equal(JSON.parse(offline.content[0].text).tabs.length, 0);
-      for (const name of retired) await rejectLegacy(client, name, {});
-      for (const v of [1, 2, 3]) await rejectLegacy(client, "aside_find", { v });
-      await rejectLegacy(client, "aside_open", { url: h.fixture.baseUrl + "/isolated", mode: "isolated" });
-      for (const { name } of tools) {
-        const failure = await client.callToolError(name, { v: 3, page: "old", revision: "old" }, "INVALID_ARGUMENT");
-        assert.equal(failure.effect, "none");
+      await checkDiscovery(client, init, config, grants);
+      const names = catalog(config, grants).tools.map(t => t.name);
+      for (const name of tools.map(t => t.name).filter(name => !names.includes(name)))
+        await rejectLegacy(client, name, rows.find(r => r.tool.name === name).example);
+      if (!env && !policy) {
+        for (const name of new Set([...aside.retired, ...Object.keys(playwright)])) await rejectLegacy(client, name, {});
+        for (const name of names) await client.callToolError(name, { v: 3 }, "INVALID_ARGUMENT");
       }
-      for (const [name, args] of [
-        ["tabs", { limit: 201 }], ["tabs", { cursor: "" }], ["begin", { mode: "isolated", profile: "daily" }],
-        ["bind", { source: { kind: "current", task: "T", tab: "hidden" }, op: "x" }],
-        ["fill", { view: "V", fields: [], op: "x" }], ["end", { task: "T", op: "x" }],
-      ]) await client.callToolError(name, args, "INVALID_ARGUMENT");
+      if (env?.ASIDE_SETTINGS) assert.equal((await client.callToolOk("config")).settings.waitMs, 4321);
       assert.deepEqual((await client.callToolOk("status")).tasks, []);
-      checkIdle();
-      console.log("  protocol=%s discovery_bytes=%d retired=%d", version, Buffer.byteLength(JSON.stringify({tools: listed})), retired.size);
-    } finally {
-      await client.close();
-    }
+      const children = listDescendantProcesses(client.pid);
+      assert.ok(!children.some(isBrowserProcess), "Discovery started a browser");
+      if (process.platform === "win32") assert.deepEqual(children, []);
+    } finally { await client.close(); }
   }
 }

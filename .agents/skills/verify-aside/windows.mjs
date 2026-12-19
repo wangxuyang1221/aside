@@ -209,6 +209,8 @@ export function installWindows(cli, dir, extractCode) {
   assert.equal(client.command, process.execPath);
   assert.deepEqual(client.args, [cli, "mcp"]);
   assert.equal(client.env.ASIDE_HOME, home);
+  for (const variable of ["ASIDE_TRUSTED_HOST", "ASIDE_ENABLE", "ASIDE_SETTINGS", "ASIDE_POLICY_FD"])
+    assert.ok(!Object.hasOwn(client.env, variable), "Unexpected privileged startup setting " + variable);
   assert.ok(result.stdout.includes(join(dirname(dirname(cli)), "extension")), "Missing extension path");
   if (fresh) verifyDoctor();
   return { pairingCode, hostManifest };
