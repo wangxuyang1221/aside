@@ -5,6 +5,9 @@ export const matrix = JSON.parse(readFileSync(new URL("../features/windows-matri
 const expected = ["P", "A", "R"].flatMap((prefix, i) =>
   Array.from({ length: [25, 22, 8][i] }, (_, n) => prefix + String(n + 1).padStart(i === 2 ? 1 : 2, "0")));
 
+expected.push("G1", "G2", "G3", "G4", "G5", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "C1", "C2", "C3", "V1");
+export const contractVersion = "0.6.0-alpha";
+
 export function validate(plan) {
   assert.deepEqual(plan.platforms, ["windows", "macos"]);
   assert.deepEqual(plan.rows.map(row => row.id), expected);
@@ -19,6 +22,31 @@ export function validate(plan) {
     for (const name of row.cases) assert.ok(names.includes(name), row.id + " has an unknown case");
   }
   for (const name of names) assert.ok(plan.rows.some(row => row.cases.includes(name)), "Unmapped case " + name);
+  const inventory = ["attached-complete-discovery", "attached-two-profiles-and-revoke"];
+  const mandatory = {
+    A02: inventory,
+    A06: ["attached-complete-discovery", "attached-cross-connection-and-review"],
+    A11: ["isolated-stop-fence", "attached-stop-in-flight"],
+    R2: inventory,
+    R3: ["attached-complete-discovery", "attached-edit-guards", "attached-replace-and-focus",
+      "attached-popup-origin", "attached-cross-connection-and-review"],
+    R5: ["isolated-race-replay", "isolated-intent-ownership", "isolated-stop-fence", "attached-stop-in-flight",
+      "attached-cross-connection-and-review", "attached-two-profiles-and-revoke"],
+    R7: ["isolated-policy-and-files", "attached-edit-guards", "optional-trace", "optional-video",
+      "attached-two-profiles-and-revoke"],
+    G4: ["attached-stop-in-flight", "attached-cross-connection-and-review"],
+    V1: ["optional-trace", "optional-video"],
+    C2: ["optional-network-scopes"],
+  };
+  const all = plan.suites.find(s => s.mode === "all").cases;
+  for (const [id, cases] of Object.entries(mandatory)) {
+    const row = plan.rows.find(r => r.id === id);
+    for (const name of cases) assert.ok(all.includes(name) && row.cases.includes(name), id + " missing " + name);
+  }
+  const journeys = plan.suites.find(s => s.mode === "journeys").cases;
+  for (const id of ["R3", "R7"])
+    assert.ok(journeys.includes("journey-ssh") && plan.rows.find(r => r.id === id).cases.includes("journey-ssh"),
+      id + " missing journey-ssh");
   for (const group of plan.lab) {
     assert.ok(expected.includes(group.id) && plan.platforms.includes(group.platform));
     assert.ok(["stable", "cft"].includes(group.browser) && ["preview", "supported"].includes(group.tier));
@@ -38,12 +66,13 @@ export function labRequirements(tier) {
     .flatMap(({ variants, id, platform, browser }) => variants.map(variant => ({ platform, browser, id, variant })));
 }
 
-const tools = new Set([
-  "tabs", "read", "show", "status", "begin", "bind", "group", "end", "receipt", "snapshot",
-  "screenshot", "pointer", "fill", "keys", "navigate", "respond", "emulate", "trace", "evaluate", "run_local",
-  ...Object.keys(JSON.parse(readFileSync(new URL("../contracts.json", import.meta.url))).playwright),
-]);
+const { aside, playwright } = JSON.parse(readFileSync(new URL("../contracts.json", import.meta.url)));
+assert.equal(aside.version, contractVersion);
+const tools = new Set([...Object.values(aside.packages).flat(), ...Object.keys(playwright)]);
 const faults = new Set(`
+CRASHED CONFIDENTIAL KEY_CONFLICT STALE_PAGE STALE_TAB IMAGE_CHANGED STALE_TARGET STALE_PROOF PROTECTED HUMAN_ACTIVE
+NOT_RETURNED UNRESOLVED PROMPT STALE_PROMPT STOPPED INVALID_EXPECT UNBALANCED SCRIPT_ERROR ENCODE_FAILED
+ORIGIN_UNCONFIRMED UNSUPPORTED NO_PROFILE OFFLINE TIMEOUT SCOPE_UNAVAILABLE REVOKED DOCUMENT_CHANGED
 ATTACH_FAILED BRIDGE_BUSY BRIDGE_ERROR BROWSER_UNAVAILABLE BUSY CANCELLED CAPACITY COLLAPSED
 CONNECTION_LOST DEBUGGER_BUSY DELIVERY_MISMATCH DENIED DETACHED DETACH_FAILED DIALOG_PENDING
 FILE_EXISTS FOCUS_CHANGED FRAME_UNAVAILABLE GRANT_REQUIRED GROUP_BUSY GROUP_UNAVAILABLE INCOMPLETE_VIEW
@@ -55,7 +84,7 @@ STALE STALE_CANDIDATE STALE_CURSOR STALE_GROUP STALE_IMAGE STALE_REF TAB_PROTECT
 TARGET_CHANGED TARGET_CLOSED TARGET_REPLACED TASK_ENDED TOOL_FAILED UNEXPECTED_MEMBER UNSUPPORTED_GEOMETRY
 UPGRADE_REQUIRED USER_EDITED USER_STOPPED VIEW_CHANGED WAIT_TIMEOUT WINDOW_MINIMIZED WINDOW_MISMATCH WRONG_PROFILE
 `.trim().split(/\s+/));
-const frame = /^(?:verify|parity|journeys|journey-fixtures|attached|contract|reliability|native-wire|rollout|windows-rollout|windows|screenshots)\.mjs:[1-9]\d{0,4}$/;
+const frame = /^(?:verify|optional|session|parity|journeys|journey-fixtures|attached|contract|reliability|native-wire|rollout|windows-rollout|windows|screenshots)\.mjs:[1-9]\d{0,4}$/;
 
 // Apply the same projection before logging and after reading untrusted child output.
 function diagnostic(data, allowDrag) {
@@ -107,8 +136,8 @@ export function caseDiagnostic(error, root = new URL("../", import.meta.url)) {
     const path = paths.find(prefix => location?.startsWith(prefix));
     if (path) frames.add(location.slice(path.length));
   }
-  // The v4 compact fault is also used as the message of raw-result assertions.
-  const code = /^(?:Expected \w+ to succeed, got error: |\w+ failed: )?\{"code":"([A-Z_]+)","stage":/.exec(message)?.[1];
+  // The compact fault is also used as the message of raw-result assertions.
+  const code = /^(?:Expected \w+ to succeed, got error: |\w+ failed: )?\{(?:"ok":false,)?"code":"([A-Z_]+)","stage":/.exec(message)?.[1];
   const kind = error?.code === "ERR_ASSERTION" ? "assertion" :
     error?.name === "TimeoutError" ? "playwright-timeout" : error?.kind;
   return diagnostic({ kind, code, frames: [...frames], method: error?.method, tool: error?.tool,
@@ -136,8 +165,11 @@ export function parseSuite(suite, output, exitCode) {
   ];
   const category = text => categories.find(([, regex]) => regex.test(text))?.[0];
   for (const [index, line] of lines.entries()) {
-    const success = line.match(doctor ? /^ok (stdio): v4 discovery pid=\d+$/ : /^ok ([\w-]+) \((\d+)ms\)/);
-    if (success && suite.cases.includes(success[1])) cases.push(success[1]);
+    const success = line.match(doctor ? /^ok (stdio): 0\.6\.0-alpha discovery pid=\d+$/ : /^ok ([\w-]+) \((\d+)ms\)/);
+    if (success) {
+      if (suite.cases.includes(success[1])) cases.push(success[1]);
+      else failures.push("unexpected-case");
+    }
     const failure = line.match(/^FAIL ([\w-]+)/);
     if (failure) {
       const previous = lines[index - 1];
@@ -159,7 +191,7 @@ export function parseSuite(suite, output, exitCode) {
   const clean = doctor ? lines.includes("doctor cleanup lingering=0") :
     lines.some(line => /^cleanup ok \(tracked_pids=\d+, lingering=0\)/.test(line));
   const race = suite.mode !== "all" || lines.some(line =>
-    /^ok isolated-race-replay .*schedules=100 observed_clicks=100/.test(line));
+    /^ok isolated-race-replay \(\d+ms\) \[schedules=100 observed_clicks=100 interrupted=20\]$/.test(line));
   const complete = cases.length === suite.cases.length && suite.cases.every(name => cases.includes(name));
   const passed = exitCode === 0 && clean && complete && portsReleased && race && !failures.length;
   if (!passed && !errors.length) {

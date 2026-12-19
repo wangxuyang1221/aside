@@ -59,7 +59,7 @@ node --input-type=module -e 'import {labRequirements} from "./.agents/skills/ver
 
 | Variant | Measurements |
 | --- | --- |
-| `v4-upgrade-rollback` | `--rollout` 必须使用另一份受信 Windows v4 制品，将 `ASIDE_WINDOWS_BASELINE` 指向其独立解压目录，`baseline` 记录该制品的 SHA-256 |
+| `alpha-upgrade-rollback` | `--rollout` 必须使用另一份受信 Windows 0.6.0-alpha 制品，将 `ASIDE_WINDOWS_BASELINE` 指向其独立解压目录，`baseline` 记录该制品的 SHA-256 |
 | `second-account`, `same-account-other-logon` | 账户数 `accounts`，后者加同账户会话数 `logons` |
 | `stop-latency`, `schedule-seeds` | 前者为 `samples`、`p95ms`，后者为 `seeds`、`invalidWrites` |
 | `905s` | MCP 心跳次数 `heartbeats` |

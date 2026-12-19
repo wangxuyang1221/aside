@@ -4,10 +4,15 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 
+import { contractVersion } from "./matrix.mjs";
+
 console.log("package-platform");
 assert.equal(process.platform, "win32");
 assert.equal(process.arch, "x64");
 console.log("package-inventory");
+assert.equal(JSON.parse(readFileSync("package.json")).version, contractVersion);
+const { verifyResponseChecks } = await import("../contract.mjs");
+verifyResponseChecks();
 for (const entry of readdirSync(".", { recursive: true, withFileTypes: true })) {
   assert.ok(entry.isDirectory() || entry.isFile(), "Nonportable package entry");
 }

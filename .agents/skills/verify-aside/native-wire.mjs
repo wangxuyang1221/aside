@@ -24,9 +24,10 @@ function fragmented(packet) {
 
 // Observe the registered executable before Chrome opens its own channel.
 // The synthetic hello never accepts an invitation or claims a tab.
-export async function checkWire({ path, allowed_origins: [origin] }, code, tracker, waitUntil) {
+export async function checkWire({ path, allowed_origins: [origin] }, code, tracker, waitUntil, version) {
+  assert.ok(Number.isInteger(version) && version > 3);
   const profile = randomBytes(16).toString("hex");
-  const hello = { control: "hello", profile, epoch: randomUUID(), version: 4 };
+  const hello = { control: "hello", profile, epoch: randomUUID(), version };
   const old = frame({ ...hello, version: 3 }, true);
   assert.equal(old[0], 10);
   const runs = [

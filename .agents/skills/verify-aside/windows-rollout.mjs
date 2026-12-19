@@ -22,7 +22,7 @@ function buildId(root) {
 export function previousBuild(h, optional = false) {
   const old = process.env.ASIDE_WINDOWS_BASELINE;
   if (optional && !old) return;
-  assert.ok(old && isAbsolute(old), "Provide a distinct verified v4 build in ASIDE_WINDOWS_BASELINE");
+  assert.ok(old && isAbsolute(old), "Provide a distinct verified 0.6.0-alpha build in ASIDE_WINDOWS_BASELINE");
   const before = buildId(old), after = buildId(resolve(h.cliPath, "../.."));
   assert.notEqual(before, after, "Windows baseline and candidate builds are indistinguishable");
   console.log("  runtime hashes", before, after);
@@ -45,7 +45,7 @@ export async function windowsRollout(h) {
     const chrome = await h.launchProfile(tracker, fixture, { asideHome, userDataDir, extension, headed: h.headed });
     const client = new h.McpClient(asideHome, tracker, tool);
     await client.initialize();
-    assert.equal((await client.listTools()).length, 20);
+    assert.equal((await client.listTools()).length, 31);
     return { ...chrome, client };
   };
   const pair = async (p, code) => (await h.pairViaPopup(p.context, p.extId, code, p.client,
@@ -100,12 +100,12 @@ export async function windowsRollout(h) {
   const row = await waitUntil(async () => (await current.client.callToolOk("tabs")).tabs.find(t =>
     t.profile === profile && t.tabId === current.deskTabId && t.control), 10000, 100, "Compatible upgrade lost pairing");
   verifyDoctor([profile]);
-  const bind = tab => ({ source: { kind: "tab", tab }, op: nextOp() });
-  await current.client.callToolError("bind", bind(ticket));
-  const lease = await current.client.callToolOk("bind", bind(row.tab));
-  const snapshot = await current.client.callToolOk("snapshot", { tab: lease.tab });
+  const bind = tab => ({ tab, key: nextOp() });
+  await current.client.callToolError("attach", bind(ticket));
+  const lease = await current.client.callToolOk("attach", bind(row.tab));
+  const snapshot = await current.client.callToolOk("inspect", { page: lease.page });
   assert.equal(snapshot.title, "Aside Desk");
-  await current.client.callToolOk("end", { task: lease.task, op: nextOp(), action: { kind: "finish" } });
+  await current.client.callToolOk("finish", { task: lease.task, key: nextOp() });
   await close(current);
 
   command(h.cliPath, "revoke");
@@ -116,8 +116,8 @@ export async function windowsRollout(h) {
   const restored = await start(cli);
   assert.equal(restored.extId, first.extId);
   assert.deepEqual((await restored.client.callToolOk("tabs")).tabs, []);
-  await restored.client.callToolError("bind", bind(ticket));
+  await restored.client.callToolError("attach", bind(ticket));
   await pair(restored, rollback.pairingCode);
   await close(restored);
-  return "v4 staged interruption, compatible upgrade, pause, default, offline revoke, rollback and fresh consent";
+  return "0.6.0-alpha staged interruption, compatible upgrade, pause, default, offline revoke, rollback and fresh consent";
 }

@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { release } from "node:os";
 import { join, resolve } from "node:path";
-import { matrix, parseSuite, suitesFor } from "./matrix.mjs";
+import { contractVersion, matrix, parseSuite, suitesFor } from "./matrix.mjs";
 import { sha256 } from "./browser.mjs";
 import { copyVerifier, extractCandidate, failureDetail, skill } from "./candidate.mjs";
 
@@ -15,7 +15,7 @@ const platform = windows ? "windows" : "macos";
 const suites = suitesFor(platform, env.ASIDE_CANDIDATE === "true");
 const proof = join(runner, "aside-proof.json");
 const summary = {
-  commit: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
+  contractVersion, commit: env.GITHUB_SHA, run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT,
   image: env.ImageVersion, os: release(), platform, arch: process.arch, node: process.versions.node,
   browser: env.CFT_VERSION, browserSha256: env.CFT_SHA256,
   core: JSON.parse(readFileSync("node_modules/playwright-core/package.json")).version,

@@ -13,13 +13,26 @@ export const fail = (code) => {
 export const epoch = uuid()
 export const versions = new Map()
 export let changes = 0
+export let layoutRevision = 0
 export function changed(id) {
   ++changes
+  ++layoutRevision
   if (id !== undefined) versions.set(id, changes)
 }
+export function getLayoutRevision() {
+  return layoutRevision
+}
 export function check(x) {
-  if (x?.lost || x?.task.stopReason) fail(x.lost || x.task.stopReason)
-  if (!x || x.done || x.task.stopping || leases.get(x.id) !== x) fail('STALE')
+  if (x?.lost || x?.task?.stopReason) fail(x.lost || x.task.stopReason)
+  if (
+    !x ||
+    x.done ||
+    x.task.stopping ||
+    leases.get(x.id) !== x ||
+    (x.boundStopEpoch !== undefined && x.stopEpoch !== x.boundStopEpoch) ||
+    (x.boundTaskStopEpoch !== undefined && x.task.stopEpoch !== x.boundTaskStopEpoch)
+  )
+    fail('STALE')
 }
 export function mine(sid, page) {
   const x = [...leases.values()].find((x) => x.task.sid === sid && page && x.page === page)
@@ -227,7 +240,8 @@ export async function read(sid, key) {
   leases.set(c.id, x)
   try {
     const t = await verifyCandidate(c)
-    if (!ordinary(t.url) || t.discarded || t.frozen) fail('RESTRICTED_TARGET')
+    if (t.discarded || t.frozen) fail('TAB_SUSPENDED')
+    if (!ordinary(t.url)) fail('RESTRICTED_TARGET')
     const frame = await documentFor(t.id)
     if (!frame?.documentId || frame.url !== t.url) fail('STALE')
     check(x)

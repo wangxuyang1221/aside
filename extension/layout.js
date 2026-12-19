@@ -16,13 +16,240 @@ import {
   split,
   delay,
   changed,
+  getLayoutRevision,
 } from './state.js'
 import { bind, detach, generation } from './session.js'
 
 const queues = new Map()
 const groupLocks = new Map()
+const groupGenerations = new Map()
+let nextGroupGeneration = 0
 const groups = chrome.tabGroups
 const tabs = chrome.tabs
+
+export function groupGeneration(groupId) {
+  if (groupId === undefined || groupId < 0) return undefined
+  let gen = groupGenerations.get(groupId)
+  if (gen === undefined) {
+    gen = ++nextGroupGeneration
+    groupGenerations.set(groupId, gen)
+  }
+  return gen
+}
+
+function witnessScript() {
+  if (!globalThis.__asideWitness) {
+    const w = (globalThis.__asideWitness = {
+      edits: 0,
+      trustedEdits: 0,
+      dirty: false,
+      beforeunload: false,
+    })
+    const onEdit = (e) => {
+      w.edits++
+      if (e?.isTrusted) w.trustedEdits++
+      w.dirty = true
+      try {
+        chrome.runtime
+          .sendMessage({ asideWitness: 'edit', edits: w.edits, trusted: !!e?.isTrusted })
+          .catch?.(() => {})
+      } catch {}
+    }
+    for (const type of [
+      'beforeinput',
+      'input',
+      'change',
+      'keydown',
+      'paste',
+      'cut',
+      'drop',
+      'compositionstart',
+    ])
+      window.addEventListener(type, onEdit, { capture: true, passive: true })
+    window.addEventListener(
+      'beforeunload',
+      () => {
+        w.beforeunload = true
+        try {
+          chrome.runtime.sendMessage({ asideWitness: 'beforeunload' }).catch?.(() => {})
+        } catch {}
+      },
+      { capture: true },
+    )
+  }
+  return {
+    edits: globalThis.__asideWitness.edits,
+    trustedEdits: globalThis.__asideWitness.trustedEdits,
+    dirty: globalThis.__asideWitness.dirty,
+    beforeunload: globalThis.__asideWitness.beforeunload,
+  }
+}
+
+export async function installWitness(x, { allowClosing = false } = {}) {
+  if (!x || (x.done && !allowClosing)) return null
+  const frames = await chrome.scripting
+    .executeScript({
+      target: { tabId: x.id, allFrames: true },
+      world: 'ISOLATED',
+      func: witnessScript,
+    })
+    .catch(() => null)
+  if (!frames?.length) return null
+  x.witnessInstalled = true
+  return frames
+}
+
+export function recordWitnessEvent(tabId, msg) {
+  const x = leases.get(tabId)
+  if (!x || x.done) return
+  if (msg.asideWitness === 'beforeunload') {
+    x.beforeunloadPending = true
+    if (x.closingAttempt) {
+      x.closingAttempt.beforeunloadOpened = true
+      x.closingAttempt.onInterrupt?.('beforeunload')
+    }
+    return
+  }
+  if (msg.asideWitness === 'edit') {
+    if (!x.action || x.exposed || x.humanActive || x.viewed) {
+      x.editEpoch++
+      x.dirty = true
+      x.userEdited = true
+      x.foreignEdit = true
+    }
+  }
+}
+
+export async function syncWitness(x, tab, { afterAgentAction = false, allowClosing = false } = {}) {
+  const t = tab ?? (await lookup(x.id))
+  if (!t) return { ok: false, allFrames: false, edits: x.witnessEdits, beforeunload: false, humanActive: false }
+  const w = await chrome.windows.get(t.windowId).catch(() => null)
+  const humanActive = !!(w?.focused && (t.active || split(t)))
+  x.humanActive = humanActive
+  if (humanActive) {
+    x.viewed = true
+    x.exposed = true
+  }
+  if (t.url === 'about:blank' && x.blank && x.fromCreation && !x.exposed && !x.viewed && !x.dirty) {
+    return { ok: true, allFrames: true, edits: 0, beforeunload: false, humanActive }
+  }
+  if (!ordinary(t.url)) {
+    return {
+      ok: false,
+      allFrames: false,
+      edits: x.witnessEdits,
+      beforeunload: x.beforeunloadPending,
+      humanActive,
+    }
+  }
+  const [frames, navFrames] = await Promise.all([
+    installWitness(x, { allowClosing }),
+    chrome.webNavigation.getAllFrames({ tabId: x.id }).catch(() => null),
+  ])
+  if (!frames?.length) {
+    return {
+      ok: false,
+      allFrames: false,
+      edits: x.witnessEdits,
+      beforeunload: x.beforeunloadPending,
+      humanActive,
+    }
+  }
+  const totalEdits = frames.reduce((sum, f) => sum + (f?.result?.edits || 0), 0)
+  const anyBeforeunload = frames.some((f) => f?.result?.beforeunload)
+  const expectedFrames = navFrames
+    ? navFrames.filter((f) => !f.errorOccurred && ordinary(f.url)).length
+    : frames.length
+  const allFrames = frames.length >= expectedFrames
+  if (afterAgentAction) {
+    if (!x.exposed && !x.viewed && !humanActive && !x.foreignEdit) x.agentWitnessEdits = totalEdits
+    x.witnessEdits = totalEdits
+  } else {
+    if (totalEdits > x.agentWitnessEdits) {
+      if (totalEdits !== x.witnessEdits || !x.dirty) x.editEpoch++
+      x.dirty = true
+      x.userEdited = true
+      x.foreignEdit = true
+    }
+    x.witnessEdits = totalEdits
+  }
+  if (anyBeforeunload) x.beforeunloadPending = true
+  return { ok: true, allFrames, edits: totalEdits, beforeunload: anyBeforeunload, humanActive }
+}
+
+export async function assertCurrentTab(x, tab) {
+  const wins = await chrome.windows.getAll({ windowTypes: ['normal'] })
+  const focused = wins.find((w) => w.focused)
+  const last = focused ?? (await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null))
+  const live = tab ?? (await current(x))
+  if (!last || !live.active || live.windowId !== last.id) fail('TARGET_CHANGED')
+}
+
+export async function safeRemoveTab(x, a, { finishing = false } = {}) {
+  if (x.dialog || x.beforeunloadPending || x.beforeunloadDismissed) {
+    return { closed: false, uncertain: false, reason: x.beforeunloadDismissed ? 'PROTECTED' : 'DIALOG_PENDING' }
+  }
+  const attempt = {
+    id: uuid(),
+    beforeunloadOpened: false,
+    beforeunloadDismissed: false,
+    competingClose: false,
+    interrupted: false,
+    done: false,
+    onInterrupt: null,
+  }
+  x.closingAttempt = attempt
+  let timer
+  const interrupted = new Promise((resolve) => {
+    attempt.onInterrupt = (why) => resolve({ interrupted: true, why })
+    timer = setTimeout(() => {
+      attempt.interrupted = true
+      resolve({ interrupted: true, why: 'timeout' })
+    }, 2000)
+  })
+  const removal = tabs.remove(x.id).then(
+    () => ({ removed: true }),
+    (err) => ({ removed: false, err }),
+  )
+  try {
+    const outcome = await Promise.race([removal, interrupted])
+    attempt.done = true
+    if (
+      outcome.interrupted ||
+      !outcome.removed ||
+      attempt.beforeunloadOpened ||
+      attempt.beforeunloadDismissed ||
+      attempt.interrupted ||
+      attempt.competingClose ||
+      a?.cancelled?.() ||
+      (!finishing && x.task.stopping) ||
+      x.task.stopReason === 'USER_STOPPED' ||
+      x.lost === 'USER_STOPPED'
+    ) {
+      x.uncertain = true
+      x.touched = true
+      return {
+        closed: false,
+        uncertain: true,
+        reason: attempt.beforeunloadDismissed
+          ? 'PROTECTED'
+          : attempt.beforeunloadOpened
+            ? 'DIALOG_PENDING'
+            : 'OUTCOME_UNKNOWN',
+      }
+    }
+    const stillThere = await lookup(x.id)
+    if (stillThere || attempt.beforeunloadOpened || attempt.beforeunloadDismissed || attempt.competingClose) {
+      x.uncertain = true
+      x.touched = true
+      return { closed: false, uncertain: true, reason: 'OUTCOME_UNKNOWN' }
+    }
+    return { closed: true, uncertain: false }
+  } finally {
+    clearTimeout(timer)
+    if (x.closingAttempt === attempt) x.closingAttempt = undefined
+  }
+}
 
 async function layout(x, work, windows = [x.window], groupId) {
   let lock
@@ -64,11 +291,13 @@ export async function begin(sid, a, send, onRelease) {
     id: a.task,
     alias: uuid(),
     revision: 0,
+    stopEpoch: 0,
     name: a.name,
     color: a.color || 'blue',
     window: a.window,
     private: a.sessionKind === 'incognito',
     groups: new Map(),
+    groupGenerations: new Map(),
     stopped: new Set(),
     members: new Map(),
     history: new Map(),
@@ -83,9 +312,11 @@ export async function begin(sid, a, send, onRelease) {
       const g = await groups.get(ref.id).catch(() => null)
       if (!g || g.windowId !== ref.window || tickets.get(a.groupRef) !== ref) fail('STALE_GROUP')
       taskFor(sid, task.id)
-      task.target = { id: g.id, window: g.windowId }
+      const gen = groupGeneration(g.id)
+      task.target = { id: g.id, window: g.windowId, generation: gen }
       task.window = g.windowId
       task.groups.set(g.windowId, g.id)
+      task.groupGenerations.set(g.id, gen)
     } catch (error) {
       tasks.delete(task.id)
       throw error
@@ -93,7 +324,7 @@ export async function begin(sid, a, send, onRelease) {
   }
   return { task: task.id }
 }
-function reserve(task, id, window, source) {
+function reserve(task, id, window, source, fromCreation = false) {
   if (task.stopping || task.stopped.has(id)) fail(task.stopReason || 'USER_STOPPED')
   if (leases.has(id)) fail('BUSY')
   task.revision++
@@ -104,9 +335,23 @@ function reserve(task, id, window, source) {
     member: 'item_' + uuid(),
     ticket: 'tab_' + uuid(),
     source,
+    fromCreation,
     frames: 0,
     popups: new Map(),
     placement: 'inPlace',
+    editEpoch: 0,
+    stopEpoch: 0,
+    dirty: false,
+    userEdited: false,
+    foreignEdit: false,
+    exposed: source === 'borrowed',
+    humanActive: false,
+    witnessInstalled: false,
+    witnessEdits: 0,
+    agentWitnessEdits: 0,
+    beforeunloadPending: false,
+    beforeunloadDismissed: false,
+    movedSinceSeal: false,
   }
   leases.set(id, x)
   task.members.set(x.member, x)
@@ -121,6 +366,7 @@ export function describe(x) {
     placement: x.placement,
     reason: x.reason,
     groupId: x.group,
+    groupGeneration: x.groupGeneration,
     tabId: x.id,
     windowId: x.window,
     active: x.active,
@@ -174,7 +420,7 @@ async function create(task, a) {
       task.history.set(tab.id, retained)
       throw Object.assign(new Error(task.stopReason || source?.lost || 'OUTCOME_UNKNOWN'), { retained })
     }
-    const result = reserve(task, tab.id, window, a.disposition || 'result')
+    const result = reserve(task, tab.id, window, a.disposition || 'result', true)
     result.blank = a.url === 'about:blank'
     result.openedFrom = source
     return result
@@ -197,6 +443,8 @@ async function join(x, a) {
       if (id !== undefined && !target) fail('STALE_GROUP')
       if (target && t.groupId === target.id) {
         x.group = target.id
+        x.groupGeneration = groupGeneration(target.id)
+        x.task.groupGenerations.set(target.id, x.groupGeneration)
         x.placement = 'alreadyGrouped'
         return
       }
@@ -265,6 +513,8 @@ async function join(x, a) {
         check(x)
         await groups.update(x.group, { title: x.task.name, color: x.task.color })
       }
+      x.groupGeneration = groupGeneration(x.group)
+      x.task.groupGenerations.set(x.group, x.groupGeneration)
       if ((await current(x)).groupId !== x.group) fail('STALE')
       x.placement = 'grouped'
       if (a.permanent && origin && !(await groups.get(origin.id).catch(() => null)))
@@ -342,16 +592,14 @@ export async function acquire(task, a, kind) {
   }
   try {
     if (!existing && a.layoutToken) x.ticket = a.layoutToken
+    const requireCurrent = !!(a.requireCurrent || a.current)
     if (a.candidate) {
       const c = candidate(task.sid, a.candidate)
       tickets.delete(a.candidate)
       const verified = await verifyCandidate(c)
-      if (a.current) {
-        const w = await chrome.windows.getLastFocused({ windowTypes: ['normal'] })
-        if (!verified.active || verified.windowId !== w.id || !(await current(x)).active)
-          fail('TARGET_CHANGED')
-      }
+      if (requireCurrent) await assertCurrentTab(x, verified)
       x.candidate = c
+      x.requireCurrent = requireCurrent
     }
     const t = await current(x)
     x.originalGroup ??= t.groupId
@@ -359,6 +607,15 @@ export async function acquire(task, a, kind) {
       if (x.page) fail('BUSY')
       x.location = await ready(x)
       if (x.candidate && !existing) await verifyCandidate(x.candidate)
+      if (requireCurrent) await assertCurrentTab(x)
+      if (ordinary(x.location.url)) {
+        const frames = await installWitness(x)
+        if (frames?.length) {
+          const initial = frames.reduce((sum, f) => sum + (f?.result?.edits || 0), 0)
+          x.witnessEdits = initial
+          x.agentWitnessEdits = initial
+        }
+      }
     }
     if (a.cancelled()) fail('CANCELLED')
     if (task.name || task.target) await join(x, a)
@@ -369,10 +626,12 @@ export async function acquire(task, a, kind) {
       x.page = a.pageToken
       await rememberScroll(x, t)
       check(x)
+      if (requireCurrent) await assertCurrentTab(x)
       if (a.cancelled()) fail('CANCELLED')
       bind(x, t, lose)
     }
     const after = await current(x)
+    if (requireCurrent) await assertCurrentTab(x, after)
     x.active = after.active
     return { ...describe(x), windowId: after.windowId, groupId: after.groupId, location: x.location }
   } catch (error) {
@@ -415,7 +674,10 @@ async function scroll(x, action) {
 async function rememberScroll(x, tab) {
   const w = await chrome.windows.get(tab.windowId)
   check(x)
-  x.viewed ||= w.focused && (tab.active || split(tab))
+  const visible = tab.active || split(tab)
+  x.humanActive = !!(w.focused && visible)
+  x.viewed ||= x.humanActive || tab.active
+  if (x.viewed) x.exposed = true
   if (!x.viewed) x.scroll = await scroll(x, 'read')
 }
 export async function observedScroll(x) {
@@ -534,15 +796,19 @@ export async function group(task, a) {
   }
   return { ...describe(x), disposition }
 }
+export async function deliverTask(task, a) {
+  const windows = [...new Set([...task.groups.keys(), ...(task.window !== undefined ? [task.window] : [])])]
+  return layout(
+    { task, window: task.window },
+    () => deliver(task, a),
+    windows,
+    task.target?.id,
+  )
+}
+
 export async function keep(task, a) {
   const all = a.scope === 'group'
-  if (all)
-    return layout(
-      { task, window: task.window },
-      () => deliver(task, a),
-      [...task.groups.keys()],
-      task.target?.id,
-    )
+  if (all) return deliverTask(task, a)
   const x = task.members.get(a.member)
   check(x)
   if (x.source === 'borrowed') fail('DENIED')
@@ -553,49 +819,154 @@ export async function keep(task, a) {
 
 async function deliver(task, a) {
   taskFor(task.sid, task.id)
+  if (task.sealed) fail('SEALED')
+  if (!Array.isArray(a.expected)) fail('INVALID_ARGUMENT')
   const expected = new Set(a.expected)
   if (!expected.size || expected.size !== a.expected.length) fail('INVALID_ARGUMENT')
-  const delivery = [...expected].map((member) => {
-    const x = task.members.get(member)
-    return x ? { member, tabId: x.id, groupId: x.group, windowId: x.window } : { member }
-  })
-  const allTabs = await tabs.query({})
+  const [allTabs, allGroups] = await Promise.all([tabs.query({}), groups.query({})])
   taskFor(task.sid, task.id)
+  const liveTabs = new Map(allTabs.map((t) => [t.id, t]))
+  const liveGroups = new Map(allGroups.map((g) => [g.id, g]))
+  const seenTabIds = new Set()
+  const deliveredMembers = []
+  const delivery = []
+  const selectedGroupKeys = new Set()
+  for (const [w, g] of task.groups) selectedGroupKeys.add(`${w}/${g}`)
+
   const pages = a.expected.map((member) => {
     const x = task.members.get(member)
-    if (!x || x.done) return { member, reason: 'MISSING_MEMBER' }
-    const t = allTabs.find((t) => t.id === x.id)
-    const matches =
-      t &&
-      x.group !== undefined &&
-      t.groupId === x.group &&
-      t.windowId === x.window &&
-      (x.source !== 'borrowed' || a.includeBorrowed)
+    if (!x || x.done) {
+      return { member, retained: false, detached: true, disposition: 'missing', reason: 'MISSING_MEMBER' }
+    }
+    const t = liveTabs.get(x.id)
+    const duplicate = seenTabIds.has(x.id)
+    seenTabIds.add(x.id)
+    if (t && t.groupId >= 0) selectedGroupKeys.add(`${t.windowId}/${t.groupId}`)
+    if (x.group !== undefined && x.group >= 0) selectedGroupKeys.add(`${x.window}/${x.group}`)
+    const liveGroup = x.group !== undefined ? liveGroups.get(x.group) : undefined
+    let reason
+    if (duplicate) reason = 'DUPLICATE_MEMBER'
+    else if (!t) reason = 'MISSING_MEMBER'
+    else if (x.lost || x.quarantined) reason = 'DETACHED'
+    else if (x.source === 'borrowed' && a.includeBorrowed !== true) reason = 'BORROWED_MEMBER'
+    else if (x.group === undefined || x.group < 0) reason = x.reason || 'NOT_GROUPED'
+    else if (t.windowId !== x.window) reason = 'WINDOW_MISMATCH'
+    else if (t.groupId !== x.group) reason = 'NOT_GROUPED'
+    else if (!liveGroup || liveGroup.windowId !== t.windowId || groupGenerations.get(x.group) !== x.groupGeneration)
+      reason = 'GROUP_REPLACED'
+    else if (x.movedSinceSeal) reason = 'LAYOUT_CHANGED'
+
+    if (!reason) {
+      deliveredMembers.push(x)
+      delivery.push({
+        member: x.member,
+        tabId: x.id,
+        groupId: x.group,
+        windowId: x.window,
+        groupGeneration: x.groupGeneration,
+        source: x.source,
+      })
+    }
     return {
       ...describe(x),
+      windowId: t?.windowId ?? x.window,
       groupId: t?.groupId,
       retained: !!t,
-      reason: matches ? undefined : x.reason || 'NOT_GROUPED',
+      detached: !x.channel || x.channel.closed,
+      disposition: reason ? 'mismatch' : 'kept-group',
+      reason,
     }
   })
-  const selected = [...task.members.values()].filter((x) => !x.done && x.group !== undefined)
-  for (const x of selected)
-    if (!expected.has(x.member)) pages.push({ ...describe(x), reason: 'UNEXPECTED_MEMBER' })
+
+  for (const x of task.members.values()) {
+    if (x.done || expected.has(x.member)) continue
+    if (x.group !== undefined || x.source !== 'temporary') {
+      const t = liveTabs.get(x.id)
+      pages.push({
+        ...describe(x),
+        windowId: t?.windowId ?? x.window,
+        groupId: t?.groupId,
+        retained: !!t,
+        detached: !x.channel || x.channel.closed,
+        disposition: 'unexpected',
+        reason: 'UNEXPECTED_MEMBER',
+      })
+    }
+  }
+
+  const expectedTabIds = new Set(deliveredMembers.map((x) => x.id))
   const unmanaged = allTabs
-    .filter((t) => task.groups.get(t.windowId) === t.groupId && !task.members.has(leases.get(t.id)?.member))
+    .filter(
+      (t) =>
+        t.groupId >= 0 &&
+        selectedGroupKeys.has(`${t.windowId}/${t.groupId}`) &&
+        !expectedTabIds.has(t.id),
+    )
     .map(({ id: tabId, windowId, groupId }) => ({ tabId, windowId, groupId }))
+
   if (pages.some((p) => p.reason))
-    throw Object.assign(new Error('DELIVERY_MISMATCH'), { retained: { pages, unmanaged } })
-  for (const x of selected) {
+    throw Object.assign(new Error('DELIVERY_MISMATCH'), { retained: { pages, delivered: false, unmanaged } })
+
+  for (const x of deliveredMembers) {
     if (x.source === 'temporary') x.source = 'result'
     x.keptGroup = true
+    x.sealedGroup = x.group
+    x.sealedWindow = x.window
+    x.sealedGroupGeneration = x.groupGeneration
   }
   task.delivery = delivery
+  task.deliveredGroups = [...new Set(delivery.map((d) => d.groupId))]
   task.sealed = true
-  return { members: selected.map(describe), pages, unmanaged }
+  task.revision++
+  return {
+    sealed: true,
+    revision: task.revision,
+    layoutRevision: getLayoutRevision(),
+    members: deliveredMembers.map(describe),
+    groups: task.deliveredGroups,
+    pages,
+    unmanaged,
+  }
 }
 
-export function release(x, preserve) {
+export function fenceStop(task, memberRef) {
+  if (!memberRef) {
+    task.stopEpoch = (task.stopEpoch || 0) + 1
+    task.stopping = true
+    task.stopReason = 'USER_STOPPED'
+    for (const x of task.members.values()) {
+      x.stopEpoch = (x.stopEpoch || 0) + 1
+      x.lost = 'USER_STOPPED'
+      x.touched = true
+      x.action = undefined
+      task.stopped.add(x.id)
+      if (x.closingAttempt) {
+        x.closingAttempt.interrupted = true
+        x.closingAttempt.onInterrupt?.('stopped')
+      }
+      x.channel?.close()
+    }
+    return undefined
+  }
+  const x =
+    task.members.get(memberRef) ??
+    [...task.members.values()].find((m) => m.page === memberRef || m.id === memberRef)
+  if (!x) fail('STALE')
+  x.stopEpoch = (x.stopEpoch || 0) + 1
+  x.lost = 'USER_STOPPED'
+  x.touched = true
+  x.action = undefined
+  task.stopped.add(x.id)
+  if (x.closingAttempt) {
+    x.closingAttempt.interrupted = true
+    x.closingAttempt.onInterrupt?.('stopped')
+  }
+  x.channel?.close()
+  return x
+}
+
+export function release(x, preserve, options = {}) {
+  const closeTemporary = !!options.closeTemporary && !preserve
   if (preserve || x.action || x.uncertain) x.touched = true
   if (x.done) return x.done
   // A followed result becomes independent only after its first verified snapshot.
@@ -621,29 +992,73 @@ export function release(x, preserve) {
       }),
       ...pending,
     ])
-    const disposition = await layout(x, async () => {
-      if (x.quarantined) return 'quarantined'
-      if (x.touched || x.dialog) return 'handed-back'
-      if (x.scroll && x.lastScroll && !x.viewed) await scroll(x, 'restore')
-      if (x.touched) return 'handed-back'
-      if (x.keptGroup) return (await lookup(x.id))?.groupId === x.group ? 'kept-group' : 'partial'
-      if (x.source === 'temporary') {
-        const t = await lookup(x.id)
-        if (
-          !t ||
-          x.touched ||
-          t.pinned ||
-          t.windowId !== x.window ||
-          t.groupId !== (x.group ?? x.originalGroup) ||
-          leases.get(x.id) !== x
-        )
-          return 'handed-back'
-        await tabs.remove(x.id)
-        return (await lookup(x.id)) ? 'partial' : 'closed'
-      }
-      const outcome = await restore(x)
-      return x.source === 'result' && outcome === 'in-place' ? 'kept' : outcome
-    }, [x.window, x.before?.window ?? x.window]).catch(() => 'partial')
+    const urgentStop = x.lost === 'USER_STOPPED' || x.task.stopReason === 'USER_STOPPED'
+    let disposition
+    if (x.quarantined) disposition = 'quarantined'
+    else if (urgentStop) disposition = 'handed-back'
+    else
+      disposition = await layout(
+        x,
+        async () => {
+          if (x.quarantined) return 'quarantined'
+          if (x.touched || x.dialog) return 'handed-back'
+          if (x.scroll && x.lastScroll && !x.viewed) await scroll(x, 'restore')
+          if (x.touched) return 'handed-back'
+          if (x.keptGroup) {
+            const live = await lookup(x.id)
+            return live &&
+              live.groupId === x.group &&
+              live.windowId === x.window &&
+              !x.movedSinceSeal
+              ? 'kept-group'
+              : 'partial'
+          }
+          if (x.source === 'temporary' && closeTemporary) {
+            const t = await lookup(x.id)
+            if (
+              !t ||
+              x.touched ||
+              x.dirty ||
+              x.userEdited ||
+              x.foreignEdit ||
+              x.exposed ||
+              x.viewed ||
+              x.humanActive ||
+              !x.fromCreation ||
+              x.dialog ||
+              x.beforeunloadPending ||
+              x.beforeunloadDismissed ||
+              x.uncertain ||
+              t.pinned ||
+              split(t) ||
+              t.active ||
+              t.windowId !== x.window ||
+              t.groupId !== (x.group ?? x.originalGroup) ||
+              leases.get(x.id) !== x
+            )
+              return 'handed-back'
+            const witness = await syncWitness(x, t, { allowClosing: true })
+            if (
+              !witness.ok ||
+              !witness.allFrames ||
+              witness.beforeunload ||
+              witness.humanActive ||
+              x.dirty ||
+              x.userEdited ||
+              x.foreignEdit ||
+              x.exposed ||
+              x.touched ||
+              witness.edits !== x.agentWitnessEdits
+            )
+              return 'handed-back'
+            const removed = await safeRemoveTab(x, undefined, { finishing: true })
+            return removed.closed ? 'closed' : 'partial'
+          }
+          const outcome = await restore(x)
+          return x.source === 'result' && outcome === 'in-place' ? 'kept' : outcome
+        },
+        [x.window, x.before?.window ?? x.window],
+      ).catch(() => 'partial')
     if (!x.quarantined && leases.get(x.id) === x) leases.delete(x.id)
     const t = await lookup(x.id)
     const result = {
@@ -652,6 +1067,7 @@ export function release(x, preserve) {
       retained: !!t,
       groupId: t?.groupId,
       detached: !x.quarantined,
+      movedSinceSeal: !!x.movedSinceSeal,
       reason: x.lost || x.task.stopReason || x.reason,
     }
     x.task.history.set(x.member, result)
@@ -664,39 +1080,103 @@ export function release(x, preserve) {
   return x.done
 }
 export function end(task, preserve, reason) {
+  if (reason === 'USER_STOPPED' && !task.stopping) fenceStop(task)
   if (reason === 'USER_STOPPED' || !task.stopReason) task.stopReason = reason
   task.stopping = true
   if (preserve) for (const x of task.members.values()) x.touched = true
   if (task.ending) return task.ending
-  const pending = [...task.members.values()].map((x) => release(x, preserve))
+  const pending = [...task.members.values()].map((x) =>
+    release(x, preserve, { closeTemporary: !preserve }),
+  )
   task.ending = Promise.all(pending).then(async () => {
-    const tabsNow = await tabs.query({})
+    const [tabsNow, groupsNow] = await Promise.all([tabs.query({}), groups.query({})])
     tasks.delete(task.id)
     const actual = new Map(tabsNow.map((t) => [t.id, t]))
+    const actualGroups = new Map(groupsNow.map((g) => [g.id, g]))
+    const deliveryByMember = new Map((task.delivery ?? []).map((p) => [p.member, p]))
+    const deliveredGroupKeys = new Set(
+      (task.delivery ?? []).map((p) => `${p.windowId}/${p.groupId}`),
+    )
     const pages = [...task.history.values()].map((p) => {
       const t = actual.get(p.tabId)
+      let mismatchReason = p.reason
+      const expected = deliveryByMember.get(p.member)
+      if (!preserve && task.sealed && expected) {
+        const g = actualGroups.get(expected.groupId)
+        if (!t) mismatchReason = 'MISSING_MEMBER'
+        else if (!p.detached) mismatchReason = 'INCOMPLETE_RELEASE'
+        else if (p.movedSinceSeal) mismatchReason = 'LAYOUT_CHANGED'
+        else if (t.windowId !== expected.windowId) mismatchReason = 'WINDOW_MISMATCH'
+        else if (t.groupId !== expected.groupId) mismatchReason = 'LAYOUT_CHANGED'
+        else if (
+          !g ||
+          g.windowId !== expected.windowId ||
+          groupGenerations.get(expected.groupId) !== expected.groupGeneration
+        )
+          mismatchReason = 'GROUP_REPLACED'
+      }
       return {
         ...p,
         retained: !!t,
         active: t?.active,
         groupId: t?.groupId,
         windowId: t?.windowId ?? p.windowId,
+        reason: mismatchReason,
       }
     })
-    const delivered =
-      task.delivery &&
-      !!task.sealed &&
-      task.delivery.every((p) => {
-        const t = actual.get(p.tabId)
-        return (
-          t && t.groupId === p.groupId && t.windowId === p.windowId && task.history.get(p.member)?.detached
-        )
-      })
-    const managed = new Set(pages.map((p) => p.tabId))
+    let delivered
+    if (task.delivery && task.sealed) {
+      const retainedDeliveredTabs = pages
+        .filter((p) => p.retained && deliveryByMember.has(p.member))
+        .map((p) => p.tabId)
+      const distinctDelivered = retainedDeliveredTabs.length === new Set(retainedDeliveredTabs).size
+      const extraRetainedInGroup = pages.some(
+        (p) =>
+          p.retained &&
+          !deliveryByMember.has(p.member) &&
+          p.groupId !== undefined &&
+          p.groupId >= 0 &&
+          deliveredGroupKeys.has(`${p.windowId}/${p.groupId}`),
+      )
+      delivered =
+        distinctDelivered &&
+        !extraRetainedInGroup &&
+        task.delivery.every((p) => {
+          const t = actual.get(p.tabId)
+          const g = actualGroups.get(p.groupId)
+          const hist = task.history.get(p.member)
+          return !!(
+            t &&
+            g &&
+            t.groupId === p.groupId &&
+            t.windowId === p.windowId &&
+            g.windowId === p.windowId &&
+            groupGenerations.get(p.groupId) === p.groupGeneration &&
+            hist?.detached === true &&
+            !hist?.movedSinceSeal
+          )
+        })
+    }
+    const groupKeys = new Set(deliveredGroupKeys)
+    for (const [w, g] of task.groups) groupKeys.add(`${w}/${g}`)
+    const managed = new Set(
+      task.delivery ? task.delivery.map((p) => p.tabId) : pages.map((p) => p.tabId),
+    )
     const unmanaged = tabsNow
-      .filter((t) => t.groupId >= 0 && task.groups.get(t.windowId) === t.groupId && !managed.has(t.id))
+      .filter((t) => t.groupId >= 0 && groupKeys.has(`${t.windowId}/${t.groupId}`) && !managed.has(t.id))
       .map(({ id: tabId, windowId, groupId }) => ({ tabId, windowId, groupId }))
-    return { pages, delivered, unmanaged }
+    if (!preserve && task.sealed && task.delivery && !delivered) {
+      throw Object.assign(new Error('LAYOUT_CHANGED'), {
+        retained: { pages, delivered: false, unmanaged },
+      })
+    }
+    return {
+      pages,
+      delivered,
+      unmanaged,
+      layoutRevision: getLayoutRevision(),
+      revision: task.revision,
+    }
   })
   return task.ending
 }
@@ -708,30 +1188,68 @@ export function lose(id, reason = 'USER_STOPPED') {
     x.task.stopping = true
     return
   }
+  if (x.lost !== reason) x.stopEpoch = (x.stopEpoch || 0) + 1
   x.lost = reason
-  if (reason === 'USER_STOPPED') x.task.stopped.add(id)
+  x.action = undefined
+  if (x.closingAttempt) {
+    if (reason === 'TARGET_CLOSED' && !x.closingAttempt.done) {
+      if (x.closingAttempt.beforeunloadOpened || x.closingAttempt.beforeunloadDismissed) {
+        x.closingAttempt.competingClose = true
+        x.closingAttempt.onInterrupt?.('competingClose')
+      }
+    } else if (reason === 'USER_STOPPED') {
+      x.closingAttempt.interrupted = true
+      x.closingAttempt.onInterrupt?.('stopped')
+    }
+  }
+  if (reason === 'USER_STOPPED') {
+    x.task.stopped.add(id)
+    x.channel?.close()
+  }
   return release(x, true)
 }
 export function observeLayout() {
-  tabs.onActivated.addListener(({ tabId }) => {
+  tabs.onActivated.addListener(({ tabId, windowId }) => {
     changed()
+    for (const y of leases.values()) {
+      if (y.window === windowId && y.id !== tabId) y.humanActive = false
+    }
     const x = leases.get(tabId)
-    if (x) x.viewed = true
+    if (x) {
+      x.viewed = true
+      x.exposed = true
+      x.humanActive = true
+    }
     if (showing && showing.id !== tabId) showing.conflict = true
   })
   tabs.onCreated.addListener((t) => {
-    for (const pending of creating) pending.add(t.id)
+    const ownCreate = [...creating].some((pending) => {
+      pending.add(t.id)
+      return true
+    })
     changed()
+    if (!ownCreate && t.openerTabId !== undefined && !leases.has(t.id)) {
+      const opener = leases.get(t.openerTabId)
+      if (opener?.popups && !opener.popups.has(t.id)) {
+        opener.popups.set(t.id, { confirmed: false, at: Date.now() })
+      }
+    }
   })
   tabs.onDetached.addListener((id) => {
     changed()
     const x = leases.get(id)
-    if (x && !x.moving) x.touched = true
+    if (x && !x.moving) {
+      x.touched = true
+      if (x.task.sealed && x.keptGroup) x.movedSinceSeal = true
+    }
   })
   tabs.onAttached.addListener((id, info) => {
     changed()
     const x = leases.get(id)
-    if (x) x.window = info.newWindowId
+    if (x) {
+      x.window = info.newWindowId
+      if (x.task.sealed && x.keptGroup && info.newWindowId !== x.sealedWindow) x.movedSinceSeal = true
+    }
   })
   tabs.onRemoved.addListener((id) => {
     changed(id)
@@ -755,25 +1273,41 @@ export function observeLayout() {
       (delta.pinned !== undefined ||
         delta.splitViewId !== undefined ||
         (delta.groupId !== undefined && delta.groupId !== (x.group ?? x.originalGroup)))
-    )
+    ) {
       x.touched = true
+      if (
+        x.task.sealed &&
+        x.keptGroup &&
+        delta.groupId !== undefined &&
+        delta.groupId !== x.sealedGroup
+      )
+        x.movedSinceSeal = true
+    }
   })
   chrome.windows.onFocusChanged.addListener((id) => {
     changed()
     if (id >= 0 && showing && showing.window !== id) showing.conflict = true
+    for (const y of leases.values()) {
+      if (y.window !== id) y.humanActive = false
+    }
     if (id >= 0)
       void tabs
         .query({ windowId: id, active: true })
         .then((active) => {
           for (const t of active) {
             const x = leases.get(t.id)
-            if (x) x.viewed = true
+            if (x) {
+              x.viewed = true
+              x.exposed = true
+              x.humanActive = true
+            }
           }
         })
         .catch(() => {})
   })
   groups.onRemoved.addListener((g) => {
     changed()
+    groupGenerations.delete(g.id)
     for (const [key, ref] of tickets) if (ref.group && ref.id === g.id) tickets.delete(key)
     for (const task of tasks.values())
       if (!task.target && task.groups.get(g.windowId) === g.id) task.groups.delete(g.windowId)
@@ -787,9 +1321,24 @@ export function observeLayout() {
     chrome.webNavigation.onErrorOccurred,
   ])
     event.addListener(({ tabId, frameId }) => changed(frameId === 0 ? tabId : undefined))
+  for (const event of [chrome.webNavigation.onCommitted, chrome.webNavigation.onDOMContentLoaded])
+    event.addListener(({ tabId, frameId, url }) => {
+      const x = leases.get(tabId)
+      if (!x || x.done) return
+      if (frameId === 0) {
+        x.witnessEdits = 0
+        x.agentWitnessEdits = 0
+        x.beforeunloadPending = false
+        x.beforeunloadDismissed = false
+      }
+      if (ordinary(url)) void installWitness(x)
+    })
   chrome.webNavigation.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => {
     const x = leases.get(sourceTabId)
-    if (x?.popups) x.popups.set(tabId, { op: x.action?.op ?? x.lastOp, at: Date.now() })
+    if (!x?.popups) return
+    const proven = !!(x.action && x.action.op && performance.now() <= x.action.expires)
+    if (proven) x.popups.set(tabId, { originKey: x.action.op, confirmed: true, at: Date.now() })
+    else x.popups.set(tabId, { confirmed: false, at: Date.now() })
   })
   chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId, url }) => {
     const x = leases.get(tabId)

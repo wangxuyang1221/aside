@@ -1,12 +1,12 @@
 import { writeFile } from 'node:fs/promises'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import standalone from 'ajv/dist/standalone/index.js'
-import { instructions, tools } from '../dist/tools.js'
+import { instructions, settingsSchema, tools, wire } from '../dist/tools.js'
 
 // Discovery is independent of the browser, the native host and any paired profile.
 await writeFile(
   new URL('../dist/tools.json', import.meta.url),
-  JSON.stringify({ instructions, tools }) + '\n',
+  JSON.stringify({ instructions, tools: wire, settingsSchema }) + '\n',
 )
 
 // Validate every definition at build time. A short-lived MCP server should
@@ -16,4 +16,5 @@ for (const { name, inputSchema, outputSchema } of tools) {
   ajv.addSchema(inputSchema, 'input_' + name)
   ajv.addSchema(outputSchema, 'output_' + name)
 }
+ajv.addSchema(settingsSchema, 'settings')
 await writeFile(new URL('../dist/validators.cjs', import.meta.url), standalone(ajv))

@@ -1,6 +1,7 @@
 # Aside Features
 
-- [Stdio MCP and isolated mode](stdio-and-isolated.md) 记录工具清单、三版协议协商、显式隔离、写入引用、并发、取消、授权、文件边界与进程退出条件。
-- [Playwright compatibility](parity.md) 记录 25 个标准工具的真实对照组、显式目标、引用、模态状态、文件、会话关闭和合成旅程。
-- [Attached Chrome](attached-chrome.md) 记录配对、完整发现、共同操作、截图与窗口采集、原生组、收藏视频、显式停止、并发与故障场景。
-- [Rollout and measurement](rollout.md) 记录有头长测、代际切换、回退及性能对照方法。
+- [Stdio MCP and isolated mode](stdio-and-isolated.md) 介绍启动包、隔离、意图、并发和可选包。
+- [Playwright compatibility](parity.md) 介绍官方对照、页面操作、诊断、文件和合成旅程。
+- [Attached Chrome](attached-chrome.md) 介绍原页、草稿、弹窗、组交付和桌面截图。
+- [Rollout and measurement](rollout.md) 介绍长测、代际切换、回退和基准。
+- [Acceptance matrix](windows-matrix.json) 列出自动化用例与独立实验室变体。

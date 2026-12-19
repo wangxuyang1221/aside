@@ -1,6 +1,6 @@
 {
   "name": "aside",
-  "version": "0.5.0-alpha",
+  "version": "0.6.0-alpha",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.9.0",

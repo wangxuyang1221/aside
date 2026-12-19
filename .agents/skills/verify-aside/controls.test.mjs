@@ -7,9 +7,41 @@ import { runInNewContext } from "node:vm";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
+import { crc32, deflateRawSync } from "node:zlib";
 import { aliveWindows, compileObserver, recordTree, registration, requireDisposable, windows, within } from "./windows.mjs";
-import { verifyResponseChecks } from "./contract.mjs";
+import { checkResponse, verifyResponseChecks } from "./contract.mjs";
+import { startFixtureServer, diagnosticText } from "./verify.mjs";
 import { observeDragCommands, observeDragEvents, parcelPhase } from "./parity.mjs";
+
+test("diagnostics mask local profile directories with either separator", () => {
+  for (const [drive, slash] of [["", "/"], ["C:", "/"], ["d:", "\\"], ["C:", "\\\\"]]) {
+    const home = [drive, "Users", "Test Account"].join(slash);
+    assert.equal(diagnosticText(Error(home + slash + "file")), "<home>" + slash + "file");
+  }
+});
+
+test("the fixture releases every held response and counts duplicate requests", async t => {
+  const fixture = await startFixtureServer();
+  t.diagnostic("fixture pid=" + process.pid + " port=" + fixture.port);
+  const gate = fixture.holdResponse("/parity-gate");
+  try {
+    const replies = Promise.all([1, 2].map(async () => {
+      const response = await fetch(fixture.baseUrl + "/parity-gate", { signal: AbortSignal.timeout(5000) });
+      return response.text();
+    }));
+    const deadline = Date.now() + 3000;
+    while (fixture.gateHits() < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(gate.pending());
+    assert.equal(fixture.gateHits(), 2);
+    gate.resume();
+    gate.resume();
+    assert.deepEqual(await replies, ["Released", "Released"]);
+    assert.ok(!gate.pending());
+  } finally {
+    gate.resume();
+    await fixture.close();
+  }
+});
 
 test("P21 requires one trusted pickup and one correctly addressed, trusted parcel drop", () => {
   const start = { type: "dragstart", target: { id: "from" }, isTrusted: true };
@@ -201,4 +233,173 @@ test("exports must resolve inside the actual root", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("the pinned v4 oracle rejects malformed successes and errors", verifyResponseChecks);
+test("the pinned 0.6.0-alpha oracle rejects malformed successes and errors", verifyResponseChecks);
+
+import { check } from "./oracle/check.mjs";
+import { lifecycleCheck } from "./oracle/lifecycle-check.mjs";
+import { closureCheck } from "./oracle/closure-check.mjs";
+import { deliveryCheck } from "./oracle/delivery-check.mjs";
+import { initial, step } from "./oracle/gesture.mjs";
+import { checkDefaultTrace, checkRecording } from "./optional.mjs";
+
+test("strict and wire schemas cover every registered union and reject invalid combinations", () => {
+  assert.ok(check().violations > 0);
+});
+test("lifecycle includes reordered, conflicting and interrupted operations", () => {
+  const { report } = lifecycleCheck();
+  assert.equal(report.pairs, 264);
+  assert.equal(report.ordered, 82);
+});
+test("dismissal and intervention prevent successful closure even after disappearance", () => {
+  assert.deepEqual(closureCheck(), { decisions: 101, request: 4, retain: 97, closure: 27, done: 1, none: 1, unknown: 25 });
+});
+test("native layout is rechecked against all managed and unmanaged members", () => {
+  assert.deepEqual(deliveryCheck().report, { pairs: 59, accepted: 7, ordinary: 1, seal: 19, finish: 32 });
+});
+test("a sent click can neither become none nor dispatch a second press", () => {
+  for (const fault of ["timeout", "stop", "revoke", "crash", "mismatch"]) {
+    let state = initial(1);
+    const events = [];
+    for (const input of ["arm", "move", "down1", fault, "reconnect", "repeat", "arm", "move", "down1", "up1"]) {
+      const [next, action] = step(state, input);
+      state = next;
+      if (action) events.push(action);
+    }
+    assert.deepEqual(events, ["move", "down1"]);
+    assert.equal(state.effect, "unknown");
+  }
+});
+test("successful modern file publications require exactly one matching resource link", () => {
+  const artifact = { artifact: "A", mime: "text/plain", bytes: 7, uri: "file:///sample.txt" };
+  const link = { type: "resource_link", uri: artifact.uri, name: "sample.txt" };
+  const data = { ok: true, key: "op", receipt: "R", effect: "done", artifact };
+  const wire = (body, blocks, version) => ({
+    content: [{ type: "text", text: JSON.stringify(body) }, ...blocks],
+    isError: !body.ok, structuredContent: version === "2024-11-05" ? undefined : body,
+  });
+  for (const [name, args] of [["download", { key: "op", task: "T", download: "D" }],
+    ["export_file", { key: "op", artifact: "A" }]]) {
+    for (const version of ["2025-06-18", "2025-11-25", "2024-11-05"]) {
+      const check = (blocks, body = data) => checkResponse(name, args, wire(body, blocks, version), version);
+      if (version === "2024-11-05") {
+        check([]);
+        assert.throws(() => check([link]));
+      } else {
+        assert.throws(() => check([]));
+        check([link]);
+        check([{ ...link, mimeType: artifact.mime, title: "Sample", description: "Text file" }]);
+        for (const field of ["mimeType", "description", "title"])
+          for (const value of [1, "", "   ", null]) assert.throws(() => check([{ ...link, [field]: value }]));
+      }
+      for (const bad of [[link, link], [{ ...link, type: "text" }], [{ ...link, uri: link.uri + "x" }],
+        [{ ...link, name: "" }], [{ ...link, name: "   " }], [{ ...link, name: 7 }],
+        [{ ...link, unknown: "extra" }]]) assert.throws(() => check(bad));
+      const { uri, ...cached } = artifact;
+      check([], { ...data, artifact: cached });
+      assert.throws(() => check([link], { ...data, artifact: cached }));
+      const failure = { ok: false, code: "DENIED", stage: "authorize", effect: "none", next: "allow", artifact };
+      check([], failure);
+      assert.throws(() => check([link], failure));
+    }
+  }
+  const pdf = { ...data, page: "next" };
+  const check = blocks => checkResponse("pdf", { key: "op", page: "P" }, wire(pdf, blocks), "2025-11-25");
+  check([]);
+  assert.throws(() => check([link]));
+});
+
+test("a file signature alone cannot establish a playable recording or trace", () => {
+  assert.throws(() => checkRecording("trace", Buffer.from("504b0506", "hex")));
+  assert.throws(() => checkRecording("video", Buffer.from("1a45dfa37765626d", "hex")));
+});
+
+function traceZip(event, resource) {
+  const files = [["trace.trace", JSON.stringify(event) + '\n{"type":"after"}\n']];
+  if (resource) files.push([resource, "synthetic content"]);
+  const entries = [], directory = [];
+  let offset = 0;
+  for (const [name, text] of files) {
+    const data = Buffer.from(text);
+    const packed = deflateRawSync(data);
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(8, 8);
+    header.writeUInt32LE(crc32(data), 14);
+    header.writeUInt32LE(packed.length, 18);
+    header.writeUInt32LE(data.length, 22);
+    header.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50);
+    central.writeUInt16LE(20, 4);
+    header.copy(central, 6, 4);
+    central.writeUInt32LE(offset, 42);
+    entries.push(header, Buffer.from(name), packed);
+    directory.push(central, Buffer.from(name));
+    offset += header.length + name.length + packed.length;
+  }
+  const index = Buffer.concat(directory);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(index.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...entries, index, end]);
+}
+
+test("default trace ZIPs exclude screenshots, snapshots, sources and attachments", () => {
+  const event = { type: "context-options", options: { sources: false, screenshots: false, snapshots: false } };
+  checkDefaultTrace(traceZip(event));
+  for (const field of ["sources", "screenshots", "snapshots"])
+    assert.throws(() => checkRecording("trace", traceZip({ ...event, options: { [field]: true } })), /Unsafe default trace options/);
+  for (const name of ["resources/src@abc.txt", "sources/file", "src/hash.ts", "file.js", "attachments/opaque",
+    "resources/hash.png", "snapshots/frame"])
+    assert.throws(() => checkDefaultTrace(traceZip(event, name)), /Unexpected default trace resource/);
+  assert.throws(() => checkDefaultTrace(traceZip({ type: "after", attachments: [{ name: "code.ts" }] })),
+    /Unexpected default trace capture/);
+});
+
+test("a video block must carry frame data for the declared video track", () => {
+  const element = (id, ...parts) => {
+    const body = Buffer.concat(parts);
+    assert.ok(body.length < 127);
+    return Buffer.concat([Buffer.from(id, "hex"), Buffer.from([128 + body.length]), body]);
+  };
+  const header = element("1a45dfa3", element("4282", Buffer.from("webm")));
+  const one = Buffer.from([1]);
+  const track = element("ae", element("83", one), element("d7", one), element("86", Buffer.from("V_VP8")));
+  const tracks = element("1654ae6b", track);
+  const cluster = (...data) => element("1f43b675", element("a3", Buffer.from(data)));
+  const frame = cluster(129, 0, 0, 128, 42);
+  const check = (...parts) => checkRecording("video", Buffer.concat([header, element("18538067", ...parts)]));
+  check(tracks, frame);
+  assert.throws(() => check(tracks, cluster(130, 0, 0, 128, 42)));
+  assert.throws(() => check(tracks, cluster(129, 0, 0, 128)));
+  assert.throws(() => check(tracks, element("ec", frame)));
+  assert.throws(() => check(element("ec", tracks), frame));
+});
+
+import { attachedCases } from "./attached.mjs";
+import { reliabilityCases, schedule } from "./reliability.mjs";
+import { optionalCases } from "./optional.mjs";
+import { parityModes } from "./parity.mjs";
+import { matrix } from "./ci/matrix.mjs";
+
+test("race seeds select distinct contenders, commit boundaries and stop phases", () => {
+  const plans = Array.from({ length: 100 }, (_, i) => schedule(i + 1));
+  assert.equal(new Set(plans.map(p => JSON.stringify([p.order, p.split]))).size, 100);
+  for (const plan of plans) {
+    assert.deepEqual([...plan.order].sort(), ["conflict", "fill", "replay", "rival"]);
+    assert.ok(plan.split >= 0 && plan.split <= 4);
+  }
+  for (const phase of ["/pointermove", "/pointerdown"])
+    assert.equal(plans.filter(p => p.phase === phase).length, 10);
+});
+
+test("the executable case registries agree with the reviewed CI matrix", () => {
+  const cases = mode => matrix.suites.find(s => s.mode === mode).cases;
+  assert.deepEqual(cases("all"), ["stdio-tools-and-legacy-reject", "isolated-policy-and-files",
+    ...Object.keys(reliabilityCases), ...Object.keys(optionalCases), ...Object.keys(attachedCases)]);
+  assert.deepEqual(cases("parity"), parityModes.map(name => "parity-" + name));
+});

@@ -1,105 +1,221 @@
-import { setTimeout as delay } from 'node:timers/promises'
-import { fail, guard } from './errors.js'
-import type { Aim, Input, Rect } from './tools.js'
-import { Observations } from './observe.js'
-import { fileType, publish } from './policy.js'
+// Aside 0.6.0-alpha visual capture (S4 screenshot), masking, grid overlay,
+// visual settle detection, and strict image-to-viewport coordinate mapping.
 
-type Shot = Input<'screenshot'>
-type Photo = {
-  png: Buffer
-  raw: Buffer
+import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import type { JSHandle } from 'playwright-core'
+import { fail, guard, token } from './errors.js'
+import { Observations, type NodeTarget } from './observe.js'
+import type { FocusInfo } from './tools.js'
+
+export type Rect = {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export type ScreenshotArea =
+  | 'viewport'
+  | 'full'
+  | { clip: Rect }
+  | { target: NodeTarget }
+
+export type ScreenshotAfter = {
+  receipt: string
+  region?: Rect
+  ms?: number
+}
+
+export type ScreenshotOptions = {
+  area?: ScreenshotArea
+  scale?: 'css' | 'device'
+  format?: 'png' | 'jpeg' | 'webp'
+  quality?: number
+  omitBackground?: boolean
+  grid?: number
+  after?: ScreenshotAfter
+  inline?: boolean
+}
+
+export type ViewportGeometry = {
+  document: string
+  scrollX: number
+  scrollY: number
+  viewportW: number
+  viewportH: number
+  dpr: number
+  visualScale: number
+  emulateEpoch: number
+}
+
+export type ImageGeometrySnapshot = ViewportGeometry & {
+  image: string
+  clip: Rect
   width: number
   height: number
-  rect: Rect
-  geometry: string
+  scale: 'css' | 'device'
   pointable: boolean
   clipped: boolean
   at: number
-  scale: 'css' | 'device'
 }
-type Pixel = Extract<Aim, { by: 'pixel' }>
-const viewport = () => ({
-  width: innerWidth,
-  height: innerHeight,
-  x: scrollX,
-  y: scrollY,
-  scale: visualViewport?.scale,
-  dpr: devicePixelRatio,
-})
-function contains(p: Photo, r: Rect) {
-  if (r.x < 0 || r.y < 0 || r.x + r.w > p.width || r.y + r.h > p.height)
-    fail('UNSUPPORTED_GEOMETRY', 'region')
+
+export type ScreenshotResult = {
+  image: string
+  width: number
+  height: number
+  pointable: boolean
+  focus?: FocusInfo
+  change?: 'none' | 'changing' | 'settled'
+  bytes: number
+  mime: string
+  data: Buffer
+  sha256: string
+  inline?: boolean
 }
-function difference(a: Photo, b: Photo, r: Rect) {
+
+export type ResolvedImagePoint = {
+  image: string
+  cssX: number
+  cssY: number
+  x: number
+  y: number
+  region: Rect
+  document: string
+  validate: (wheel?: boolean) => Promise<void>
+  dispose: () => Promise<void>
+}
+
+type StoredPhoto = ImageGeometrySnapshot & {
+  png: Buffer
+  raw: Buffer
+}
+
+const MAX_IMAGES = 16
+const IMAGE_TTL_MS = 90_000
+const MAX_PIXELS = 12_000_000
+const MAX_ENCODED_BYTES = 8 * 1024 * 1024
+
+function readPageViewport() {
+  return {
+    viewportW: innerWidth,
+    viewportH: innerHeight,
+    scrollX,
+    scrollY,
+    visualScale: visualViewport?.scale ?? 1,
+    dpr: devicePixelRatio,
+  }
+}
+
+function geometriesEqual(a: ViewportGeometry, b: ViewportGeometry): boolean {
+  return (
+    a.document === b.document &&
+    a.scrollX === b.scrollX &&
+    a.scrollY === b.scrollY &&
+    a.viewportW === b.viewportW &&
+    a.viewportH === b.viewportH &&
+    a.dpr === b.dpr &&
+    a.visualScale === b.visualScale &&
+    a.emulateEpoch === b.emulateEpoch
+  )
+}
+
+function assertRectWithin(width: number, height: number, r: Rect, stage = 'validate'): void {
+  if (
+    !Number.isFinite(r.x) ||
+    !Number.isFinite(r.y) ||
+    !Number.isFinite(r.w) ||
+    !Number.isFinite(r.h) ||
+    r.x < 0 ||
+    r.y < 0 ||
+    r.w <= 0 ||
+    r.h <= 0 ||
+    r.x + r.w > width ||
+    r.y + r.h > height
+  ) {
+    fail('INVALID_ARGUMENT', stage, 'none', 'fix', { reason: 'rectangle is degenerate or out of bounds' })
+  }
+}
+
+function pixelDifference(a: StoredPhoto, b: StoredPhoto, r: Rect): { ratio: number; edges: number } {
   if (a.width !== b.width || a.height !== b.height) return { ratio: 1, edges: 0 }
-  let changed = 0,
-    edges = 0,
-    matched = 0,
-    count = 0
-  for (let y = Math.floor(r.y); y < r.y + r.h; y++)
-    for (let x = Math.floor(r.x); x < r.x + r.w; x++) {
+  let changed = 0
+  let edges = 0
+  let matched = 0
+  let count = 0
+  const yStart = Math.max(0, Math.floor(r.y))
+  const yEnd = Math.min(a.height, Math.ceil(r.y + r.h))
+  const xStart = Math.max(0, Math.floor(r.x))
+  const xEnd = Math.min(a.width, Math.ceil(r.x + r.w))
+
+  for (let y = yStart; y < yEnd; y++) {
+    for (let x = xStart; x < xEnd; x++) {
       const i = y * a.width + x
       count++
       if (Math.abs(a.raw[i] - b.raw[i]) > 24) changed++
-      if (x && y) {
-        const edge = (p: Photo) =>
-          Math.max(Math.abs(p.raw[i] - p.raw[i - 1]), Math.abs(p.raw[i] - p.raw[i - p.width]))
-        const l = edge(a),
-          m = edge(b)
-        // Weight strong edges. Small brightness shifts under hover can flip a
-        // binary threshold on most antialiased glyph pixels without moving them.
-        if (Math.max(l, m) > 32) {
-          edges += Math.max(l, m)
-          matched += Math.min(Math.max(l, m), Math.min(l, m) + 16)
+      if (x > 0 && y > 0) {
+        const edgeA = Math.max(Math.abs(a.raw[i] - a.raw[i - 1]), Math.abs(a.raw[i] - a.raw[i - a.width]))
+        const edgeB = Math.max(Math.abs(b.raw[i] - b.raw[i - 1]), Math.abs(b.raw[i] - b.raw[i - b.width]))
+        const strong = Math.max(edgeA, edgeB)
+        if (strong > 32) {
+          edges += strong
+          matched += Math.min(strong, Math.min(edgeA, edgeB) + 16)
         }
       }
     }
+  }
   return { ratio: changed / Math.max(1, count), edges: edges ? matched / edges : 1 }
 }
-function grid(width: number, height: number, step: number) {
+
+function buildGridOverlay(width: number, height: number, step: number): Buffer {
   const lines: string[] = []
-  for (let x = step; x < width; x += step)
-    lines.push('<path d="M' + x + ' 0V' + height + '"/><text x="' + (x + 2) + '" y="14">' + x + '</text>')
-  for (let y = step; y < height; y += step)
-    lines.push('<path d="M0 ' + y + 'H' + width + '"/><text x="2" y="' + (y - 2) + '">' + y + '</text>')
+  for (let x = step; x < width; x += step) {
+    lines.push(`<path d="M${x} 0V${height}"/><text x="${x + 2}" y="14">${x}</text>`)
+  }
+  for (let y = step; y < height; y += step) {
+    lines.push(`<path d="M0 ${y}H${width}"/><text x="2" y="${y - 2}">${y}</text>`)
+  }
   return Buffer.from(
-    '<svg width="' +
-      width +
-      '" height="' +
-      height +
-      '" xmlns="http://www.w3.org/2000/svg"><g fill="#f45" stroke="#f45" stroke-opacity=".65" font-size="11">' +
-      lines.join('') +
-      '</g></svg>',
+    `<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">` +
+      `<g fill="#f45" stroke="#f45" stroke-opacity=".65" font-size="11" font-family="monospace">${lines.join('')}</g>` +
+      `</svg>`,
   )
 }
-function screenEvidence() {
+
+function installScreenEvidence() {
   const controller = new AbortController()
-  const expiry = setTimeout(() => controller.abort(), 90000)
+  const expiry = setTimeout(() => controller.abort(), 90_000)
   const elements = new WeakMap<Element, string>()
+
   function fingerprint(el: Element) {
     const b = el.getBoundingClientRect()
     return [b.x, b.y, b.width, b.height, el.scrollLeft, el.scrollTop].join(',')
   }
+
   for (const el of document.querySelectorAll('*')) {
     const b = el.getBoundingClientRect()
-    if (b.bottom >= 0 && b.right >= 0 && b.x < innerWidth && b.y < innerHeight)
+    if (b.bottom >= 0 && b.right >= 0 && b.x < innerWidth && b.y < innerHeight) {
       elements.set(el, fingerprint(el))
+    }
   }
-  let intervention = false
-  for (const type of ['pointerdown', 'keydown', 'wheel'])
+
+  let humanIntervention = false
+  for (const type of ['pointerdown', 'keydown', 'wheel']) {
     window.addEventListener(
       type,
       (e) => {
-        if (e.isTrusted) intervention = true
+        if (e.isTrusted) humanIntervention = true
       },
       { capture: true, signal: controller.signal },
     )
+  }
+
   return {
     check(x: number, y: number) {
+      if (controller.signal.aborted) return 'IMAGE_CHANGED'
+      if (humanIntervention) return 'USER_EDITED'
       const el = document.elementFromPoint(x, y)
-      if (controller.signal.aborted) return 'STALE_IMAGE'
-      if (intervention) return 'USER_EDITED'
-      if (!el || !elements.has(el) || elements.get(el) !== fingerprint(el)) return 'SCENE_CHANGED'
+      if (!el || !elements.has(el) || elements.get(el) !== fingerprint(el)) return 'GEOMETRY_CHANGED'
       return ''
     },
     dispose() {
@@ -108,167 +224,389 @@ function screenEvidence() {
     },
   }
 }
+
 export class Visual {
-  private evidence?: import('playwright-core').JSHandle<ReturnType<typeof screenEvidence>>
-  private current?: Photo
-  private previous?: { op: string; photo: Photo }
-  constructor(private obs: Observations) {}
-  startWrite(op: string, visual: boolean) {
-    this.previous = visual && this.current ? { op, photo: this.current } : undefined
+  private readonly images = new Map<string, StoredPhoto>()
+  private readonly receiptBaselines = new Map<string, StoredPhoto>()
+  private evidence?: JSHandle<ReturnType<typeof installScreenEvidence>>
+  private latestImageId?: string
+  private emulateEpoch = 0
+
+  constructor(private readonly obs: Observations) {
+    this.obs.page.on('framenavigated', (frame) => {
+      if (frame === this.obs.page.mainFrame()) {
+        this.invalidateImages()
+      }
+    })
   }
-  reset() {
-    this.current = undefined
-    const e = this.evidence
+
+  get currentEmulateEpoch(): number {
+    return this.emulateEpoch
+  }
+
+  startWrite(receipt: string, visual = true): void {
+    const latest = this.latestImageId ? this.images.get(this.latestImageId) : undefined
+    if (visual && latest) {
+      if (this.receiptBaselines.size >= MAX_IMAGES) {
+        const oldest = this.receiptBaselines.keys().next().value
+        if (oldest) this.receiptBaselines.delete(oldest)
+      }
+      this.receiptBaselines.set(receipt, latest)
+    }
+  }
+
+  invalidateImages(bumpEmulate = false): void {
+    if (bumpEmulate) this.emulateEpoch++
+    this.images.clear()
+    this.latestImageId = undefined
+    this.disposeEvidence()
+  }
+
+  reset(): void {
+    this.invalidateImages(false)
+  }
+
+  private disposeEvidence(): void {
+    const handle = this.evidence
     this.evidence = undefined
-    if (e)
-      void e
+    if (handle) {
+      void handle
         .evaluate((v) => v.dispose())
         .catch(() => {})
-        .finally(() => e.dispose().catch(() => {}))
+        .finally(() => handle.dispose().catch(() => {}))
+    }
   }
-  private async capture(area: Shot['area'], scale: Photo['scale'], omitBackground = false): Promise<Photo> {
+
+  async readGeometry(): Promise<ViewportGeometry> {
+    const vp = await this.obs.page.evaluate(readPageViewport)
+    return {
+      document: this.obs.document(),
+      scrollX: vp.scrollX,
+      scrollY: vp.scrollY,
+      viewportW: vp.viewportW,
+      viewportH: vp.viewportH,
+      dpr: vp.dpr,
+      visualScale: vp.visualScale,
+      emulateEpoch: this.emulateEpoch,
+    }
+  }
+
+  getGeometry(imageId: string): ImageGeometrySnapshot | undefined {
+    const photo = this.images.get(imageId)
+    if (!photo) return undefined
+    const { png: _p, raw: _r, ...meta } = photo
+    return meta
+  }
+
+  private storePhoto(photo: StoredPhoto): void {
+    const now = Date.now()
+    for (const [id, p] of this.images) {
+      if (now - p.at > IMAGE_TTL_MS) this.images.delete(id)
+    }
+    while (this.images.size >= MAX_IMAGES) {
+      const oldest = this.images.keys().next().value
+      if (!oldest) break
+      this.images.delete(oldest)
+    }
+    this.images.set(photo.image, photo)
+    this.latestImageId = photo.image
+  }
+
+  private async captureRaw(
+    area: ScreenshotArea | undefined,
+    scale: 'css' | 'device',
+    omitBackground: boolean,
+    signal?: AbortSignal,
+  ): Promise<StoredPhoto> {
     const page = this.obs.page
-    const locator = area?.kind === 'element' ? await this.obs.resolve(area.target) : undefined
-    const clip = area?.kind === 'clip' ? area.region : undefined
-    const before = await page.evaluate(viewport)
-    const rect = clip ?? { x: 0, y: 0, w: before.width, h: before.height }
-    if (clip && (clip.x + clip.w > before.width || clip.y + clip.h > before.height))
-      fail('UNSUPPORTED_GEOMETRY')
+    const isClip = typeof area === 'object' && area !== null && 'clip' in area
+    const isTarget = typeof area === 'object' && area !== null && 'target' in area
+    const isFull = area === 'full'
+
+    const resolvedTarget = isTarget ? await this.obs.resolveTarget(area.target, { signal }) : undefined
+    const before = await this.readGeometry()
+
+    let clipRect: Rect
+    if (isClip) {
+      assertRectWithin(before.viewportW, before.viewportH, area.clip, 'validate')
+      clipRect = { x: area.clip.x, y: area.clip.y, w: area.clip.w, h: area.clip.h }
+    } else {
+      clipRect = { x: 0, y: 0, w: before.viewportW, h: before.viewportH }
+    }
+
     const mask = page.frames().map((f) => f.locator(this.obs.maskedFields))
-    const options = { type: 'png' as const, scale, omitBackground, mask, maskColor: '#303030', timeout: 5000 }
-    const png = locator
-      ? await locator.screenshot(options)
+    const shotOptions = {
+      type: 'png' as const,
+      scale,
+      omitBackground,
+      mask,
+      maskColor: '#303030',
+      timeout: 5000,
+    }
+
+    const png = resolvedTarget
+      ? await resolvedTarget.locator.screenshot(shotOptions)
       : await page.screenshot({
-          ...options,
-          fullPage: area?.kind === 'full',
-          clip: clip ? { x: clip.x, y: clip.y, width: clip.w, height: clip.h } : undefined,
+          ...shotOptions,
+          fullPage: isFull,
+          clip: isClip ? { x: clipRect.x, y: clipRect.y, width: clipRect.w, height: clipRect.h } : undefined,
         })
-    const width = png.readUInt32BE(16),
-      height = png.readUInt32BE(20)
-    if (width * height > 12000000) fail('PAYLOAD_TOO_LARGE', 'image')
+
+    const width = png.readUInt32BE(16)
+    const height = png.readUInt32BE(20)
+    if (width <= 0 || height <= 0 || width * height > MAX_PIXELS) {
+      fail('PAYLOAD_TOO_LARGE', 'encode', 'none', 'export', { reason: 'captured image dimensions exceed limit' })
+    }
+
     const { default: sharp } = await import('sharp')
     const raw = await sharp(png).removeAlpha().greyscale().raw().toBuffer()
-    const geometry = JSON.stringify(before)
+    const after = await this.readGeometry()
+
     const pointable =
-      (!area || area.kind === 'clip' || area.kind === 'viewport') &&
-      before.scale === 1 &&
-      geometry === JSON.stringify(await page.evaluate(viewport))
-    return { png, raw, width, height, geometry, rect, scale, pointable, clipped: !!clip, at: Date.now() }
+      !isFull &&
+      !isTarget &&
+      before.visualScale === 1 &&
+      geometriesEqual(before, after)
+
+    return {
+      image: token('img'),
+      document: before.document,
+      scrollX: before.scrollX,
+      scrollY: before.scrollY,
+      viewportW: before.viewportW,
+      viewportH: before.viewportH,
+      dpr: before.dpr,
+      visualScale: before.visualScale,
+      emulateEpoch: before.emulateEpoch,
+      clip: clipRect,
+      width,
+      height,
+      scale,
+      pointable,
+      clipped: isClip,
+      at: Date.now(),
+      png,
+      raw,
+    }
   }
-  private repeat(p: Photo) {
-    return this.capture(p.clipped ? { kind: 'clip', region: p.rect } : undefined, p.scale)
+
+  private repeatBaseline(base: StoredPhoto, signal?: AbortSignal): Promise<StoredPhoto> {
+    const area: ScreenshotArea = base.clipped ? { clip: base.clip } : 'viewport'
+    return this.captureRaw(area, base.scale, false, signal)
   }
-  async shot(a: Shot, roots: string[], signal: AbortSignal) {
-    let change: 'settled' | 'changing' | 'none' | undefined
-    let photo: Photo | undefined
+
+  async screenshot(options: ScreenshotOptions = {}, signal?: AbortSignal): Promise<ScreenshotResult> {
+    const format = options.format ?? 'png'
+    if (options.quality !== undefined && format === 'png') {
+      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'quality is only supported for jpeg and webp' })
+    }
+    const quality = format === 'png' ? undefined : (options.quality ?? 90)
+    if (quality !== undefined && (!Number.isInteger(quality) || quality < 1 || quality > 100)) {
+      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'quality must be an integer between 1 and 100' })
+    }
+    if (options.grid !== undefined && (!Number.isInteger(options.grid) || options.grid < 20 || options.grid > 400)) {
+      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'grid must be an integer between 20 and 400' })
+    }
+
+    const scale = options.scale ?? 'css'
+    const omitBackground = Boolean(options.omitBackground)
     const stamp = this.obs.stamp
-    if (a.after) {
-      if (a.after.op !== this.previous?.op) fail('STALE_IMAGE', 'after')
-      const base = this.previous.photo
-      const r = a.after.region ?? { x: 0, y: 0, w: base.width, h: base.height }
-      contains(base, r)
-      let last = base,
-        quiet = 0
+    let change: 'none' | 'changing' | 'settled' | undefined
+
+    if (options.after) {
+      const base = this.receiptBaselines.get(options.after.receipt)
+      if (!base) {
+        fail('IMAGE_CHANGED', 'locate', 'none', 'inspect', {
+          reason: 'no baseline screenshot recorded for the supplied receipt',
+        })
+      }
+      const region = options.after.region ?? { x: 0, y: 0, w: base.width, h: base.height }
+      assertRectWithin(base.width, base.height, region, 'validate')
+
+      let last = base
+      let quietSince = 0
       change = 'none'
-      const until = Date.now() + (a.after.ms ?? 3000)
+      const until = Date.now() + (options.after.ms ?? 3000)
+
       do {
-        guard(signal)
-        const next = await this.repeat(base)
-        const d = difference(base, next, r),
-          delta = difference(last, next, r)
-        change = d.ratio > 0.015 || d.edges < 0.9 ? 'changing' : 'none'
-        if (change === 'changing' && delta.ratio <= 0.015 && delta.edges >= 0.9) {
-          quiet ||= Date.now()
-          if (Date.now() - quiet >= 250) {
+        if (signal) guard(signal)
+        const next = await this.repeatBaseline(base, signal)
+        const diffFromBase = pixelDifference(base, next, region)
+        const diffFromLast = pixelDifference(last, next, region)
+        const changed = diffFromBase.ratio > 0.015 || diffFromBase.edges < 0.9
+        change = changed ? 'changing' : 'none'
+        if (changed && diffFromLast.ratio <= 0.015 && diffFromLast.edges >= 0.9) {
+          quietSince ||= Date.now()
+          if (Date.now() - quietSince >= 250) {
             change = 'settled'
             break
           }
-        } else quiet = 0
+        } else {
+          quietSince = 0
+        }
         last = next
         await delay(120, undefined, { signal })
       } while (Date.now() < until)
     }
-    this.reset()
-    this.evidence = await this.obs.page.evaluateHandle(screenEvidence)
-    photo = await this.capture(a.area, a.scale ?? 'css', a.omitBackground)
-    if (
-      !photo.pointable &&
-      !a.area &&
-      photo.geometry !== JSON.stringify(await this.obs.page.evaluate(viewport))
-    ) {
-      this.reset()
-      this.evidence = await this.obs.page.evaluateHandle(screenEvidence)
-      photo = await this.capture(a.area, a.scale ?? 'css', a.omitBackground)
+
+    this.disposeEvidence()
+    this.evidence = await this.obs.page.evaluateHandle(installScreenEvidence).catch(() => undefined)
+
+    let photo = await this.captureRaw(options.area, scale, omitBackground, signal)
+    if (!photo.pointable && (!options.area || options.area === 'viewport')) {
+      const liveGeom = await this.readGeometry()
+      if (!geometriesEqual(photo, liveGeom)) {
+        this.disposeEvidence()
+        this.evidence = await this.obs.page.evaluateHandle(installScreenEvidence).catch(() => undefined)
+        photo = await this.captureRaw(options.area, scale, omitBackground, signal)
+      }
     }
-    guard(signal)
-    const base = await this.obs.basic()
-    const focus = await this.obs.focus()
-    if (stamp !== this.obs.stamp) fail('VIEW_CHANGED', 'capture')
-    this.current = photo
-    const { width, height, pointable } = photo
-    const suffix = a.file && fileType(a.file)
-    const format =
-      a.format ?? (suffix === 'jpg' || suffix === 'jpeg' ? 'jpeg' : suffix === 'webp' ? 'webp' : 'png')
-    let bytes = photo.png
-    if (a.grid || format !== 'png') {
+
+    if (signal) guard(signal)
+    const focus = await this.obs.focus().catch(() => undefined)
+    if (stamp !== this.obs.stamp) {
+      fail('DOCUMENT_CHANGED', 'observe', 'none', 'inspect', { reason: 'document navigated during screenshot' })
+    }
+
+    let encoded: Buffer = photo.png
+    if (options.grid || format !== 'png') {
       const { default: sharp } = await import('sharp')
-      let pipeline = sharp(bytes)
-      if (a.grid) pipeline = pipeline.composite([{ input: grid(width, height, a.grid) }])
-      bytes = await pipeline.toFormat(format).toBuffer()
+      let pipeline = sharp(encoded)
+      if (options.grid) {
+        pipeline = pipeline.composite([{ input: buildGridOverlay(photo.width, photo.height, options.grid) }])
+      }
+      if (format === 'jpeg') {
+        encoded = await pipeline.jpeg({ quality: quality ?? 90 }).toBuffer()
+      } else if (format === 'webp') {
+        encoded = await pipeline.webp({ quality: quality ?? 90 }).toBuffer()
+      } else {
+        encoded = await pipeline.png().toBuffer()
+      }
     }
-    if (bytes.length > 8 * 1024 * 1024) fail('PAYLOAD_TOO_LARGE', 'encode')
-    guard(signal)
-    const saved = a.file ? publish(roots, a.file, format, bytes) : undefined
+
+    if (encoded.byteLength > MAX_ENCODED_BYTES) {
+      fail('PAYLOAD_TOO_LARGE', 'encode', 'done', 'export', { reason: 'encoded screenshot exceeds 8 MiB limit' })
+    }
+
+    if (signal) guard(signal)
+    this.storePhoto(photo)
+
+    const sha256 = createHash('sha256').update(encoded).digest('hex')
+    const mime = `image/${format}`
+
     return {
-      data: {
-        ...base,
-        tab: this.obs.tab,
-        op: a.op,
-        width,
-        height,
-        pointable,
-        focus,
-        change,
-        file: saved?.file,
-      },
-      image: { type: 'image' as const, mimeType: 'image/' + format, data: bytes.toString('base64') },
-      uri: saved?.uri,
+      image: photo.image,
+      width: photo.width,
+      height: photo.height,
+      pointable: photo.pointable,
+      ...(focus ? { focus } : {}),
+      ...(change ? { change } : {}),
+      bytes: encoded.byteLength,
+      mime,
+      data: encoded,
+      sha256,
+      ...(options.inline !== undefined ? { inline: options.inline } : {}),
     }
   }
-  async pixel(aim: Pixel, wheel = false) {
-    const photo = this.current
-    if (!photo || Date.now() - photo.at > 60000) fail('STALE_IMAGE', 'image')
-    if (!photo.pointable) fail('UNSUPPORTED_GEOMETRY', 'image')
-    const { width, height, rect } = photo
-    const { x, y } = aim
-    if (x >= width || y >= height) fail('UNSUPPORTED_GEOMETRY', 'pixel')
-    const point = { x: rect.x + ((x + 0.5) * rect.w) / width, y: rect.y + ((y + 0.5) * rect.h) / height }
-    const r = aim.region ?? {
+
+  async resolveImagePoint(
+    imageId: string,
+    x: number,
+    y: number,
+    region?: Rect,
+    currentGeometry?: ViewportGeometry,
+  ): Promise<ResolvedImagePoint> {
+    const photo = this.images.get(imageId)
+    if (!photo || Date.now() - photo.at > IMAGE_TTL_MS) {
+      fail('IMAGE_CHANGED', 'locate', 'none', 'inspect', { reason: 'image snapshot is missing, expired, or invalidated' })
+    }
+
+    if (!photo.pointable) {
+      fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect', {
+        reason: 'screenshot is not pointable (full-page, element, zoomed, or unstable viewport)',
+      })
+    }
+
+    if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= photo.width || y >= photo.height) {
+      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'pixel coordinates are outside image bounds' })
+    }
+
+    const r: Rect = region ?? {
       x: Math.max(0, x - 64),
       y: Math.max(0, y - 24),
-      w: Math.min(width, x + 64) - Math.max(0, x - 64),
-      h: Math.min(height, y + 24) - Math.max(0, y - 24),
+      w: Math.min(photo.width, x + 64) - Math.max(0, x - 64),
+      h: Math.min(photo.height, y + 24) - Math.max(0, y - 24),
     }
-    contains(photo, r)
-    if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) fail('UNSUPPORTED_GEOMETRY', 'region')
+    assertRectWithin(photo.width, photo.height, r, 'validate')
+    if (x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h) {
+      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', { reason: 'point lies outside the specified region' })
+    }
+
+    const live = currentGeometry ?? (await this.readGeometry())
+    if (live.document !== photo.document) {
+      fail('IMAGE_CHANGED', 'locate', 'none', 'inspect', { reason: 'document changed since screenshot was taken' })
+    }
+    if (live.emulateEpoch !== photo.emulateEpoch) {
+      fail('IMAGE_CHANGED', 'locate', 'none', 'inspect', { reason: 'emulation settings changed since screenshot' })
+    }
+    if (!geometriesEqual(photo, live)) {
+      fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect', {
+        reason: 'viewport size, scroll position, zoom, or DPR changed since screenshot',
+      })
+    }
+
+    const cssX = photo.clip.x + ((x + 0.5) * photo.clip.w) / photo.width
+    const cssY = photo.clip.y + ((y + 0.5) * photo.clip.h) / photo.height
+
+    if (this.evidence) {
+      const problem = await this.evidence
+        .evaluate((ev, pt) => ev.check(pt.x, pt.y), { x: cssX, y: cssY })
+        .catch(() => '')
+      if (problem === 'USER_EDITED') fail('USER_EDITED', 'locate', 'none', 'review')
+      if (problem === 'IMAGE_CHANGED') fail('IMAGE_CHANGED', 'locate', 'none', 'inspect')
+      if (problem === 'GEOMETRY_CHANGED') fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect')
+    }
+
     const page = this.obs.page
-    const problem = await this.evidence?.evaluate((e, p) => e.check(p.x, p.y), point)
-    if (problem) fail(problem, 'hit')
-    const hit = await page.evaluateHandle((p) => document.elementFromPoint(p.x, p.y), point)
-    const validate = async () => {
-      if (JSON.stringify(await page.evaluate(viewport)) !== photo.geometry) fail('VIEW_CHANGED', 'geometry')
-      if (
-        !(await hit.evaluate(
+    const hit = await page.evaluateHandle((pt) => document.elementFromPoint(pt.x, pt.y), { x: cssX, y: cssY })
+
+    const validate = async (wheel = false): Promise<void> => {
+      const checkGeom = await this.readGeometry()
+      if (checkGeom.document !== photo.document || checkGeom.emulateEpoch !== photo.emulateEpoch) {
+        fail('IMAGE_CHANGED', 'locate', 'none', 'inspect')
+      }
+      if (!geometriesEqual(photo, checkGeom)) {
+        fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect')
+      }
+      const sameHit = await hit
+        .evaluate(
           (el, p) => !!el && el === document.elementFromPoint(p.x, p.y) && !el.matches(p.secret),
-          { ...point, secret: this.obs.maskedFields },
-        ))
-      )
-        fail('SCENE_CHANGED', 'hit')
+          { x: cssX, y: cssY, secret: this.obs.maskedFields },
+        )
+        .catch(() => false)
+      if (!sameHit) {
+        fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect', { reason: 'element at point changed or is masked' })
+      }
       if (wheel) return
-      const fresh = await this.repeat(photo)
-      const d = difference(photo, fresh, r)
-      if (d.edges < 0.9 || (d.ratio > 0.2 && d.edges < 0.98)) fail('SCENE_CHANGED', 'compare')
+      const fresh = await this.repeatBaseline(photo)
+      const diff = pixelDifference(photo, fresh, r)
+      if (diff.edges < 0.9 || (diff.ratio > 0.2 && diff.edges < 0.98)) {
+        fail('IMAGE_CHANGED', 'locate', 'none', 'inspect', { reason: 'visual region around target point changed' })
+      }
     }
-    return { ...point, validate, dispose: () => hit.dispose() }
+
+    return {
+      image: photo.image,
+      cssX,
+      cssY,
+      x: cssX,
+      y: cssY,
+      region: r,
+      document: photo.document,
+      validate,
+      dispose: async () => {
+        await hit.dispose().catch(() => {})
+      },
+    }
   }
 }

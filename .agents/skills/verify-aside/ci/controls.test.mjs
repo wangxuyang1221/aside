@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { locked, windowsTar } from "./browser.mjs";
 import { copyVerifier, extractCandidate, failureDetail, skill } from "./candidate.mjs";
-import { caseDiagnostic, labRequirements, matrix, parseSuite, suitesFor, validate } from "./matrix.mjs";
+import { caseDiagnostic, contractVersion, labRequirements, matrix, parseSuite, suitesFor, validate } from "./matrix.mjs";
 import { checkRelease } from "./release.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -18,7 +18,7 @@ function example(tier) {
   const source = { run: "123", commit: "a".repeat(40), verifier: "b".repeat(40) };
   const candidate = { ...source, tier, windows: digest("windows"), macos: digest("macos"), core: "1.66.0" };
   const reports = matrix.platforms.map(platform => ({
-    ...source, attempt: "1", phase: "complete", platform, artifact: candidate[platform],
+    ...source, contractVersion, attempt: "1", phase: "complete", platform, artifact: candidate[platform],
     core: candidate.core, browser: locked.version, browserSha256: locked[platform], node: "22.22.2",
     arch: platform === "windows" ? "x64" : "arm64", image: "image", os: "build", result: "pass",
     expected: matrix.rows.map(row => row.id),
@@ -28,7 +28,7 @@ function example(tier) {
     const windows = key.platform === "windows";
     const scale = key.variant.match(/^dpi-(\d+)-zoom-(\d+)$/);
     const metrics = {
-      "v4-upgrade-rollback": { baseline: digest("different v4") },
+      "alpha-upgrade-rollback": { baseline: digest("different alpha") },
       "second-account": { accounts: 2 },
       "same-account-other-logon": { accounts: 1, logons: 2 },
       "stop-latency": { samples: 60, p95ms: 250 },
@@ -156,12 +156,20 @@ test("preparation failures expose only exact phase markers and safe codes", () =
   }
 });
 
-test("the reviewed ledger binds all 55 promises to known cases", () => {
+test("the reviewed ledger binds all 71 promises to known cases", () => {
   validate(matrix);
   const changed = structuredClone(matrix);
   changed.rows.pop();
   assert.throws(() => validate(changed));
-  assert.equal(matrix.rows.length, 55);
+  assert.equal(matrix.rows.length, 71);
+  for (const id of ["A02", "A06", "A11", "R2", "R3", "R5", "R7"]) {
+    for (const name of matrix.rows.find(r => r.id === id).cases) {
+      const incomplete = structuredClone(matrix);
+      const row = incomplete.rows.find(r => r.id === id);
+      row.cases = row.cases.filter(c => c !== name);
+      assert.throws(() => validate(incomplete), new RegExp(id + " missing " + name));
+    }
+  }
   const supported = labRequirements("supported");
   assert.equal(supported.filter(row => row.platform === "windows" && row.variant.startsWith("dpi-")).length, 8);
 });
@@ -198,20 +206,20 @@ test("only verifier frames survive multiline assertions and Windows async stacks
 
 test("timeout sources and compact product faults remain distinct", () => {
   const suite = matrix.suites.find(s => s.mode === "parity");
-  const error = { kind: "mcp-timeout", method: "tools/call", tool: "snapshot", timeoutMs: 30000,
+  const error = { kind: "mcp-timeout", method: "tools/call", tool: "inspect", timeoutMs: 30000,
     stack: "Error\n    at async runParity (" + new URL("../parity.mjs", import.meta.url).href + ":1056:9)" };
   const log = "DIAG " + JSON.stringify(caseDiagnostic(error)) + "\r\nFAIL parity-attached (34567ms): timed out synthetic-secret";
   const report = parseSuite(suite, log, 1);
   assert.deepEqual(report.errors, ["timeout"]);
   assert.deepEqual(report.diagnostics, [{ case: "parity-attached", elapsedMs: 34567, kind: "mcp-timeout",
-    method: "tools/call", tool: "snapshot", timeoutMs: 30000, frames: ["parity.mjs:1056"] }]);
+    method: "tools/call", tool: "inspect", timeoutMs: 30000, frames: ["parity.mjs:1056"] }]);
   assert.deepEqual(caseDiagnostic({ ...error, method: "initialize", stack: "" }),
     { kind: "mcp-timeout", method: "initialize", timeoutMs: 30000, frames: [] });
   assert.deepEqual(caseDiagnostic({ ...error, kind: "condition-timeout", stack: "" }),
     { kind: "condition-timeout", timeoutMs: 30000, frames: [] });
   assert.equal(caseDiagnostic({ name: "TimeoutError", message: "secret" }).kind, "playwright-timeout");
-  const reply = '{"code":"WAIT_TIMEOUT","stage":"secret","effect":"none"}';
-  assert.deepEqual(caseDiagnostic({ message: "Expected snapshot to succeed, got error: " + reply }),
+  const reply = '{"ok":false,"code":"WAIT_TIMEOUT","stage":"secret","effect":"none"}';
+  assert.deepEqual(caseDiagnostic({ message: "Expected inspect to succeed, got error: " + reply }),
     { kind: "product-error", code: "WAIT_TIMEOUT", frames: [] });
   assert.deepEqual(caseDiagnostic({ code: "ERR_ASSERTION", message: "Screenshot failed: " + reply }),
     { kind: "assertion", code: "WAIT_TIMEOUT", frames: [] });
@@ -296,6 +304,7 @@ for (const tier of ["preview", "supported"]) {
 for (const [reason, mutate] of Object.entries({
   "unknown release tier": ({ candidate }) => candidate.tier = "development",
   "wrong candidate": ({ reports }) => reports[0].artifact = digest("rebuilt"),
+  "wrong contract": ({ reports }) => reports[1].contractVersion = "0.5.0-alpha",
   "wrong commit": ({ reports }) => reports[1].commit = "c".repeat(40),
   "floating browser": ({ reports }) => reports[0].browserSha256 = digest("floating"),
   "replaced first attempt": ({ reports }) => reports[0].attempt = "2",
@@ -307,7 +316,7 @@ for (const [reason, mutate] of Object.entries({
   "duplicate receipt": ({ lab }) => lab.records[0].receipt = lab.records[1].receipt,
   "other package": ({ lab }) => lab.records[0].artifact = digest("rebuilt"),
   "same build as baseline": ({ candidate, lab }) =>
-    lab.records.find(row => row.variant === "v4-upgrade-rollback").baseline = candidate.windows,
+    lab.records.find(row => row.variant === "alpha-upgrade-rollback").baseline = candidate.windows,
   "missing DPI": ({ lab }) => lab.records.find(row => row.variant === "dpi-125-zoom-110").dpiPercent = 150,
   "missing login": ({ lab }) => lab.records.find(row => row.variant === "second-account").variant = "same-account-other-logon",
   "insufficient accounts": ({ lab }) => lab.records.find(row => row.variant === "second-account").accounts = 1,
@@ -331,3 +340,23 @@ for (const [reason, mutate] of Object.entries({
     assert.throws(() => checkRelease(item.candidate, item.reports, item.lab));
   });
 }
+
+test("all CI modes require exactly their own case set and cleanup evidence", () => {
+  for (const suite of matrix.suites) {
+    const doctor = suite.mode === "doctor";
+    const lines = doctor ? ["ok stdio: 0.6.0-alpha discovery pid=42", "doctor cleanup lingering=0"] : [
+      ...suite.cases.map(name => "ok " + name + " (1ms)" +
+        (name === "isolated-race-replay" ? " [schedules=100 observed_clicks=100 interrupted=20]" : "")),
+      "fixture pid=42 loopback port=2222", "fixture released port=2222", "cleanup ok (tracked_pids=8, lingering=0)",
+    ];
+    const log = lines.join("\r\n");
+    assert.equal(parseSuite(suite, log, 0).result, "pass", suite.mode);
+    for (const broken of [lines.slice(1), lines.slice(0, -1), [...lines, lines[0]]])
+      assert.equal(parseSuite(suite, broken.join("\n"), 0).result, "fail");
+    if (!doctor) assert.equal(parseSuite(suite, log + "\nok extra (1ms)", 0).result, "fail");
+    if (suite.mode === "all") {
+      assert.equal(parseSuite(suite, log.replace("observed_clicks=100", "observed_clicks=99"), 0).result, "fail");
+      assert.equal(parseSuite(suite, log.replace(" interrupted=20", ""), 0).result, "fail");
+    }
+  }
+});

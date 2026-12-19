@@ -13,6 +13,33 @@ export function generation(x) {
   return String(versions.get(x.id) || 0)
 }
 
+const ALLOWED_TOOLS = new Set([
+  'click',
+  'pointer',
+  'fill',
+  'press',
+  'go',
+  'answer',
+  'drop',
+  'emulate',
+  'screenshot',
+  'inspect',
+  'wait',
+  'evaluate',
+  'run_local',
+  'pdf',
+  'verify',
+  'storage',
+  'set_storage',
+  'logs',
+  'request',
+  'route',
+  'unroute',
+])
+const INPUT_TOOLS = new Set(['click', 'pointer', 'fill', 'press', 'answer', 'drop', 'run_local'])
+const NAVIGATE_TOOLS = new Set(['go', 'run_local'])
+const FILE_TOOLS = new Set(['drop', 'fill', 'run_local'])
+
 // Native Messaging carries one official CDP channel per immutable page handle.
 class NativeClientChannel {
   closed = false
@@ -21,9 +48,40 @@ class NativeClientChannel {
   }
   send(body) {
     const x = this.member
-    if (this.closed || x.done || x.task.stopping || leases.get(x.id) !== x) return
-    if (body.method === 'Page.javascriptDialogOpening') x.dialog = true
-    if (body.method === 'Page.javascriptDialogClosed') x.dialog = false
+    if (
+      this.closed ||
+      x.done ||
+      x.task.stopping ||
+      leases.get(x.id) !== x ||
+      (x.boundStopEpoch !== undefined && x.stopEpoch !== x.boundStopEpoch) ||
+      (x.boundTaskStopEpoch !== undefined && x.task.stopEpoch !== x.boundTaskStopEpoch)
+    )
+      return
+    if (body.method === 'Page.javascriptDialogOpening') {
+      x.dialog = true
+      x.dialogType = body.params?.type
+      if (body.params?.type === 'beforeunload') {
+        x.beforeunloadPending = true
+        if (x.closingAttempt) {
+          x.closingAttempt.beforeunloadOpened = true
+          x.closingAttempt.onInterrupt?.('beforeunload')
+        }
+      }
+    }
+    if (body.method === 'Page.javascriptDialogClosed') {
+      x.dialog = false
+      if (x.dialogType === 'beforeunload' || x.beforeunloadPending) {
+        x.beforeunloadPending = false
+        if (body.params?.result === false) {
+          x.beforeunloadDismissed = true
+          if (x.closingAttempt) {
+            x.closingAttempt.beforeunloadDismissed = true
+            x.closingAttempt.onInterrupt?.('dismissed')
+          }
+        }
+      }
+      x.dialogType = undefined
+    }
     x.task.send({ sid: x.task.sid, page: x.page, event: 'cdp', body })
   }
   close() {
@@ -53,6 +111,8 @@ async function dragMove(owned, command, authorize) {
 }
 
 export function bind(x, tab, onLost) {
+  x.boundStopEpoch = x.stopEpoch ?? 0
+  x.boundTaskStopEpoch = x.task.stopEpoch ?? 0
   check(x)
   const channel = new NativeClientChannel(x)
   function authorize(command) {
@@ -71,7 +131,7 @@ export function bind(x, tab, onLost) {
       fail('DENIED')
     if (
       method === 'Page.handleJavaScriptDialog' &&
-      !(x.dialog && action && x.action?.key === action && x.action.tool === 'respond')
+      !(x.dialog && action && x.action?.key === action && x.action.tool === 'answer')
     )
       fail('DIALOG_PENDING')
     if (
@@ -87,14 +147,16 @@ export function bind(x, tab, onLost) {
       !action
     )
       fail('DENIED')
+    if (method.startsWith('Input.') && !INPUT_TOOLS.has(x.action?.tool)) fail('DENIED')
     if (
-      method.startsWith('Input.') &&
-      !['fill', 'keys', 'pointer', 'respond', 'run_local'].includes(x.action?.tool)
+      ['Page.navigate', 'Page.navigateToHistoryEntry'].includes(method) &&
+      !NAVIGATE_TOOLS.has(x.action?.tool)
     )
       fail('DENIED')
-    if (method === 'Page.navigate' && !['navigate', 'run_local'].includes(x.action?.tool)) fail('DENIED')
+    if (method === 'DOM.setFileInputFiles' && !FILE_TOOLS.has(x.action?.tool)) fail('DENIED')
     if (action) {
       if (x.action?.key !== action || performance.now() > x.action.expires) fail('STALE_REF')
+      if (!ALLOWED_TOOLS.has(x.action.tool)) fail('DENIED')
       if (method.startsWith('Input.') && (x.action.generation !== generation(x) || x.dialog)) {
         fail('STALE_REF')
       }

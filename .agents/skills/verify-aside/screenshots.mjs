@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -61,7 +61,7 @@ export async function runScreenshots(h) {
   const proof = mkdtempSync(join(dirname(scratch), "aside-screenshots-"));
   console.log("  evidence=" + proof);
   const root = mkdtempSync(join(scratch, "exports-"));
-  const client = new h.McpClient(scratch, tracker, undefined, { cwd: root, root, policy: { runLocal: true, roots: [root] } });
+  const client = new h.McpClient(scratch, tracker, undefined, { cwd: root, root, policy: { roots: [root] } });
   await client.initialize();
   let seq = 0;
   const op = () => "screen-" + (++seq);
@@ -73,27 +73,20 @@ export async function runScreenshots(h) {
   const page = context.pages().find(p => p.url() === fixture.baseUrl + "/desk");
   await page.setContent(scene);
   const desk = (await client.callToolOk("tabs")).tabs.find(t => t.tabId === deskTabId);
-  const { tab, task } = await client.callToolOk("bind", { op: op(), source: { kind: "tab", tab: desk.tab } });
-  const snapshot = () => client.callToolOk("snapshot", { tab });
-  const scriptShot = async (code, name, trial) => {
-    const { view } = await snapshot();
-    const action = () => client.callToolOk("run_local", { op: op(), view, source: { kind: "code", code } });
-    return trial ? trial(name, action) : action();
-  };
-  const screenshot = async args => {
-    const raw = await client.callToolRaw("screenshot", { tab, op: op(), ...args });
+  const lease = await client.callToolOk("attach", { key: op(), tab: desk.tab });
+  const snapshot = () => client.callToolOk("inspect", { page: lease.page });
+  const screenshot = async ({ file, ...args }) => {
+    const raw = await client.callToolRaw("screenshot", { page: lease.page, key: op(), inline: true, ...args });
     assert.ok(!raw.isError, "Screenshot failed: " + raw.structuredContent.code);
     const { structuredContent: shot, content } = raw;
-    assert.equal(shot.tab, tab);
+    lease.page = shot.page;
     const image = content.find(b => b.type === "image");
     assert.equal(image?.mimeType, "image/" + (args.format ?? "png"));
     const bytes = Buffer.from(image.data, "base64");
-    if (args.file) {
-      if (args.file === "auto") {
-        assert.ok(shot.file && shot.file !== "auto");
-      } else assert.equal(realpathSync(resolve(root, shot.file)), realpathSync(resolve(root, args.file)));
-      assert.ok(bytes.equals(readFileSync(within(root, resolve(root, shot.file)))), "Exported file differs from image");
-    } else assert.equal(shot.file, undefined, "Unexpected export");
+    if (file) {
+      await client.callToolOk("export_file", { key: op(), artifact: shot.artifact.artifact, path: file });
+      assert.ok(bytes.equals(readFileSync(within(root, resolve(root, file)))), "Exported file differs from image");
+    }
     return { shot, bytes };
   };
   await snapshot();
@@ -185,17 +178,15 @@ export async function runScreenshots(h) {
       writeFileSync(join(proof, `${zoom}-native.png`), surface);
       assert.deepEqual([surface.readUInt32BE(16), surface.readUInt32BE(20)], m.device, "Unexpected native surface size");
       const shot = async (name, args, script) => {
-        const element = args.area?.kind === "element";
+        const element = Boolean(args.area?.target);
         const format = args.format ?? "png";
         const file = join(proof, `${zoom}-${name}.${format}`);
         let bytes, shot;
         if (script) {
           const options = { path: join(root, `${zoom}-${name}.png`) };
           if (args.scale) options.scale = args.scale;
-          const code = `async page => (await ${script}.screenshot(${JSON.stringify(options)})).length`;
-          const response = await scriptShot(code, name, trial);
-          bytes = readFileSync(options.path);
-          assert.equal(Number(response.result), bytes.length);
+          bytes = await trial(name, () => script.screenshot(options));
+          assert.deepEqual(readFileSync(options.path), bytes);
         } else {
           ({ shot, bytes } = await trial(name, () => screenshot(args)));
           assert.equal(shot.pointable, !element);
@@ -216,18 +207,18 @@ export async function runScreenshots(h) {
         }
         assert.deepEqual(await metrics(page), m, "Screenshot disturbed the page");
       };
-      const target = { area: { kind: "element", target: { by: "selector", value: "#near" } } };
+      const target = { area: { target: "#near" } };
       await shot("default", {});
       await shot("device", { format: "jpeg", scale: "device", file: zoom + "-viewport.jpg" });
       await shot("element", { ...target, format: "webp" });
       await shot("element-device", { ...target, scale: "device" });
-      await shot("page", {}, "page");
-      await shot("locator", { ...target, scale: "css" }, "page.locator('#near')");
-      await shot("handle", target, "(await page.$('#near'))");
+      await shot("page", {}, page);
+      await shot("locator", { ...target, scale: "css" }, page.locator("#near"));
+      await shot("handle", target, await page.$("#near"));
       const region = { x: Math.floor(m.box[0]), y: Math.floor(m.box[1]), w: 198, h: 98 };
       for (const scale of ["css", "device"]) {
         const { shot: clip, bytes } = await trial("clip-" + scale,
-          () => screenshot({ area: { kind: "clip", region }, scale }));
+          () => screenshot({ area: { clip: region }, scale }));
         assert.ok(clip.pointable);
         const expected = [region.w, region.h].map(d => Math.round(d * (scale === "device" ? m.dpr : 1)));
         assert.deepEqual([clip.width, clip.height], expected);
@@ -241,8 +232,8 @@ export async function runScreenshots(h) {
             window.__hits.push({ id: e.target.id, x: e.clientX, y: e.clientY, trusted: e.isTrusted });
           }, { once: true });
         });
-        const args = { view: clip.view, op: op(), at: { by: "pixel", x, y }, gesture: { kind: "click" } };
-        await client.callToolOk("pointer", args);
+        const args = { page: clip.page, key: op(), target: { image: clip.image, x, y } };
+        lease.page = (await client.callToolOk("click", args)).page;
         const hits = await page.evaluate(() => window.__hits);
         assert.equal(hits.length, 1);
         assert.ok(hits[0].trusted && hits[0].id === "near");
@@ -265,19 +256,19 @@ export async function runScreenshots(h) {
   await sw.evaluate(id => chrome.tabs.setZoom(id, 1), deskTabId);
   await waitUntil(async () => (await metrics(page)).dpr === scaleFactor, 3000, 100, "Could not reset zoom");
   assert.ok(await page.locator("#far").evaluate(el => el.getBoundingClientRect().top > innerHeight));
-  const auto = await screenshot({ file: "auto" });
+  const auto = await screenshot({ file: "auto.png" });
   await inspect(page, auto.bytes, "png", (await metrics(page)).css);
-  const far = await screenshot({ area: { kind: "element", target: { by: "selector", value: "#far" } }, file: "far.png" });
+  const far = await screenshot({ area: { target: "#far" }, file: "far.png" });
   assert.equal(far.shot.pointable, false);
   await inspect(page, far.bytes, "png", [200, 100], "#d020c0");
   const clip = { x: 10, y: 10, width: 80, height: 60 };
   const options = { path: join(root, "clip.png"), scale: "css", clip };
-  await scriptShot(`async page => (await page.screenshot(${JSON.stringify(options)})).length`);
+  await page.screenshot(options);
   const clipped = readFileSync(options.path);
   assert.deepEqual([clipped.readUInt32BE(16), clipped.readUInt32BE(20)], [80, 60]);
-  await client.callToolOk("end", { task, op: op(), action: { kind: "finish" } });
+  await client.callToolOk("finish", { task: lease.task, key: op() });
   assert.ok(readFileSync(join(root, "far.png")).equals(far.bytes));
-  assert.ok(readFileSync(resolve(root, auto.shot.file)).equals(auto.bytes));
+  assert.ok(readFileSync(resolve(root, "auto.png")).equals(auto.bytes));
   await client.close();
   await context.close();
   assert.equal(failures.length, 0, failures.join("\n"));

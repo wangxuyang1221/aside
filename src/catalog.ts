@@ -1,285 +1,1007 @@
+// Aside 0.6.0-alpha S1 read-only catalog (`tabs`, `read`) and candidate token registry.
+
+import { clean, fail, guard, jsonBytes, safeURL, token } from './errors.js'
 import { connectBridge, registry, ticket, type Bridge, type Event } from './native.js'
-import { clean, fail, safeURL, token } from './errors.js'
-import type { Input, Output } from './tools.js'
-type Scan = Output<'tabs'>
-type Reading = Output<'read'>
-type Tab = Scan['tabs'][number]
-type Listing = {
-  rows: Array<
-    Tab & {
-      candidate?: string
-      windowId: number
-      groupId: number
-      pendingUrl?: string
-      openerTabId?: number
-      splitViewId?: number
-    }
-  >
-  windows: Scan['windows']
-  groups: Array<Scan['groups'][number] & { windowId: number; groupRef: string }>
+import { defaultSettings } from './policy.js'
+
+const DEFAULT_CANDIDATE_TTL_MS = 120 * 1000
+const DEFAULT_CURSOR_TTL_MS = 60 * 1000
+const MAX_CURSOR_BYTES = 8 * 1024 * 1024
+const MAX_SCANS_CACHED = 16
+const MAX_PROFILES = 32
+const VALID_COLORS = new Set<GroupColor>([
+  'grey',
+  'blue',
+  'red',
+  'yellow',
+  'green',
+  'pink',
+  'purple',
+  'cyan',
+  'orange',
+])
+
+export type GroupColor =
+  | 'grey'
+  | 'blue'
+  | 'red'
+  | 'yellow'
+  | 'green'
+  | 'pink'
+  | 'purple'
+  | 'cyan'
+  | 'orange'
+
+export type CoverageEntry = {
+  profile: string
+  online: boolean
+  incognito?: boolean
+  unstable?: boolean
+  reason?: string
+}
+
+export type WindowEntry = {
+  profile: string
+  id: number
+  focused: boolean
+  lastFocused: boolean
+  state: string
+  type: string
+  incognito: boolean
+}
+
+export type GroupEntry = {
+  ref: string
+  profile: string
+  id: number
+  window: number
+  title: string
+  color: GroupColor
+  collapsed: boolean
+  shared?: boolean
+}
+
+export type TabOwner = {
+  id: string
+  own: boolean
+  access: 'control' | 'layout' | 'pending'
+  name?: string
+}
+
+export type TabEntry = {
+  profile: string
+  tabId: number
+  tab?: string
+  window: number
+  index: number
+  group: number
+  title: string
+  url: string
+  pendingUrl?: string
+  active: boolean
+  incognito: boolean
+  pinned: boolean
+  discarded: boolean
+  frozen?: boolean
+  status: string
+  opener?: number
+  split?: number
+  read: boolean
+  control: boolean
+  layout: boolean
+  reason?: string
+  owner?: TabOwner
+}
+
+export type TabsInput =
+  | { query?: string; profile?: string; limit?: number; cursor?: undefined }
+  | { cursor: string; query?: undefined; profile?: undefined; limit?: undefined }
+
+export type TabsOutput = {
+  ok: true
+  scan: string
+  counts: { tabs: number; windows: number; groups: number; matched: number }
+  coverage: CoverageEntry[]
+  current?: string
+  windows: WindowEntry[]
+  groups: GroupEntry[]
+  tabs: TabEntry[]
+  more?: string
+  gaps?: string[]
+}
+
+export type ReadInput = {
+  tab: string
+  cursor?: string
+}
+
+export type ReadOutput = {
+  ok: true
+  tab: string
+  document: string
+  text: string
+  signals: string[]
+  more?: string
+  gaps?: string[]
+}
+
+export type TabCandidate = {
+  kind: 'tab'
+  token: string
+  profile: string
+  key: string
+  tabId: number
+  windowId: number
+  url: string
+  documentId?: string
+  generation: number
+  incognito: boolean
+  opener?: number
+  discarded?: boolean
+  frozen?: boolean
+  task?: string
+  expiresAt: number
+}
+
+export type GroupCandidate = {
+  kind: 'group'
+  token: string
+  profile: string
+  key: string
+  groupId: number
+  windowId: number
+  title: string
+  color: GroupColor
+  incognito?: boolean
+  generation: number
+  expiresAt: number
+}
+
+export type RegisterTabInput = {
+  profile: string
+  key: string
+  tabId: number
+  windowId: number
+  url: string
+  documentId?: string
+  incognito?: boolean
+  opener?: number
+  discarded?: boolean
+  frozen?: boolean
+  task?: string
+}
+
+export type RegisterGroupInput = {
+  profile: string
+  key: string
+  groupId: number
+  windowId: number
+  title?: string
+  color?: GroupColor
+  incognito?: boolean
+}
+
+export type BridgeFactory = (
+  profile: string,
+  onEvent: (e: Event) => void,
+  onDisconnect: (reason: string) => void,
+) => Promise<Bridge>
+
+export type CatalogOptions = {
+  outputBytes?: number
+  candidateTtlMs?: number
+  cursorTtlMs?: number
+  bridgeFactory?: BridgeFactory
+}
+
+type RawListing = {
+  rows: Array<{
+    tabId: number
+    windowId: number
+    index: number
+    groupId: number
+    title?: string
+    url?: string
+    pendingUrl?: string
+    active: boolean
+    openerTabId?: number
+    splitViewId?: number
+    pinned: boolean
+    discarded?: boolean
+    frozen?: boolean
+    incognito: boolean
+    status?: string
+    owner?: TabOwner
+    candidate?: string
+    documentId?: string
+    read?: boolean
+    control?: boolean
+    layout?: boolean
+    reason?: string
+  }>
+  windows: Array<{
+    id: number
+    focused: boolean
+    lastFocused: boolean
+    state: string
+    type: string
+    incognito: boolean
+  }>
+  groups: Array<{
+    id: number
+    windowId: number
+    groupRef: string
+    title?: string
+    color?: string
+    collapsed: boolean
+    shared?: boolean
+  }>
   incognito: boolean
   unstable: boolean
 }
-type Slice = { expires: number; result: Reading | Scan; tab?: string; scan: string }
-type Candidate = {
-  profile: string
-  key: string
-  expires: number
-  private?: boolean
-  opener?: string
-  task?: string
+
+type RawRead = {
+  document: string
+  text: string
+  signals?: string[]
+  gaps?: string[]
 }
+
+type TabsCursorSlice = {
+  scan: string
+  expiresAt: number
+  bytes: number
+  page: TabsOutput
+}
+
+type ReadCursorSlice = {
+  scan: string
+  tab: string
+  expiresAt: number
+  bytes: number
+  page: ReadOutput
+}
+
+function tabGenKey(profile: string, tabId: number): string {
+  return `${profile}\0${tabId}`
+}
+
+function normalizeColor(raw: string | undefined): GroupColor {
+  return raw && VALID_COLORS.has(raw as GroupColor) ? (raw as GroupColor) : 'grey'
+}
+
+function mintToken(kind: 'tab' | 'group', profile: string, key: string): string {
+  try {
+    return ticket(kind, profile, key)
+  } catch {
+    return token(kind)
+  }
+}
+
+function mapReadError(error: unknown): never {
+  const code = error instanceof Error ? error.message : 'TOOL_FAILED'
+  switch (code) {
+    case 'STALE_CANDIDATE':
+    case 'STALE':
+    case 'TARGET_CHANGED':
+    case 'TARGET_CLOSED':
+      fail('STALE_TAB', 'locate', 'none', 'status')
+    case 'TAB_SUSPENDED':
+      fail('TAB_SUSPENDED', 'authorize', 'none', 'stop')
+    case 'RESTRICTED_TARGET':
+      fail('RESTRICTED_TARGET', 'authorize', 'none', 'allow')
+    case 'BUSY':
+      fail('BUSY', 'reserve', 'none', 'wait')
+    case 'CANCELLED':
+      fail('CANCELLED', 'cancel', 'none', 'status')
+    case 'PROFILE_OFFLINE':
+    case 'OFFLINE':
+    case 'CONNECTION_LOST':
+      fail('OFFLINE', 'authorize', 'none', 'status')
+    case 'UPGRADE_REQUIRED':
+      fail('UPGRADE_REQUIRED', 'validate', 'none', 'stop')
+    case 'PAUSED':
+      fail('STOPPED', 'authorize', 'none', 'stop')
+    default:
+      fail(code, 'observe', 'none', 'status')
+  }
+}
+
 export class Catalog {
   private connections = new Map<string, Promise<Bridge>>()
-  private cursors = new Map<string, Slice>()
-  private candidates = new Map<string, Candidate>()
-  private install = registry().install
+  private tabsCursors = new Map<string, TabsCursorSlice>()
+  private readCursors = new Map<string, ReadCursorSlice>()
+  private tabCandidates = new Map<string, TabCandidate>()
+  private groupCandidates = new Map<string, GroupCandidate>()
+  private tabGenerations = new Map<string, number>()
+  private cursorBytes = 0
+  private install: string
+  private readonly outputBytes: number
+  private readonly candidateTtlMs: number
+  private readonly cursorTtlMs: number
+  private readonly bridgeFactory: BridgeFactory
+
   constructor(
-    private event: (e: Event) => void,
-    private disconnected: (bridge: Bridge, reason: string) => void,
-  ) {}
-  private reset() {
-    this.cursors.clear()
-    this.candidates.clear()
+    private readonly onEvent: (e: Event) => void = () => {},
+    private readonly onDisconnected: (bridge: Bridge, reason: string) => void = () => {},
+    options: CatalogOptions = {},
+  ) {
+    this.outputBytes = options.outputBytes ?? defaultSettings.outputBytes
+    this.candidateTtlMs = options.candidateTtlMs ?? DEFAULT_CANDIDATE_TTL_MS
+    this.cursorTtlMs = options.cursorTtlMs ?? DEFAULT_CURSOR_TTL_MS
+    this.bridgeFactory = options.bridgeFactory ?? connectBridge
+    this.install = this.safeInstall()
   }
-  close() {
-    this.reset()
-    for (const conn of this.connections.values())
+
+  private safeInstall(): string {
+    try {
+      return registry().install
+    } catch {
+      return ''
+    }
+  }
+
+  private resetCache(): void {
+    this.tabsCursors.clear()
+    this.readCursors.clear()
+    this.tabCandidates.clear()
+    this.groupCandidates.clear()
+    this.cursorBytes = 0
+  }
+
+  private prune(now = Date.now()): void {
+    for (const [id, c] of this.tabCandidates) {
+      if (c.expiresAt <= now) this.tabCandidates.delete(id)
+    }
+    for (const [id, c] of this.groupCandidates) {
+      if (c.expiresAt <= now) this.groupCandidates.delete(id)
+    }
+    for (const [id, s] of this.tabsCursors) {
+      if (s.expiresAt <= now) {
+        this.tabsCursors.delete(id)
+        this.cursorBytes -= s.bytes
+      }
+    }
+    for (const [id, s] of this.readCursors) {
+      if (s.expiresAt <= now) {
+        this.readCursors.delete(id)
+        this.cursorBytes -= s.bytes
+      }
+    }
+  }
+
+  close(): void {
+    this.resetCache()
+    for (const conn of this.connections.values()) {
       void conn.then(
         (b) => b.close(),
         () => {},
       )
+    }
     this.connections.clear()
   }
-  connection(profile: string) {
+
+  connection(profile: string): Promise<Bridge> {
     let conn = this.connections.get(profile)
     if (!conn) {
-      conn = connectBridge(profile, this.event, (reason) => {
+      conn = this.bridgeFactory(profile, this.onEvent, (reason) => {
         if (this.connections.get(profile) === conn) this.connections.delete(profile)
-        this.reset()
+        this.invalidateProfile(profile)
         void conn!.then(
-          (b) => this.disconnected(b, reason),
+          (b) => this.onDisconnected(b, reason),
           () => {},
         )
       }).catch((e) => {
         if (this.connections.get(profile) === conn) this.connections.delete(profile)
-        if (e?.message === 'UPGRADE_REQUIRED') throw e
-        return fail('PROFILE_OFFLINE', 'route')
+        if (e instanceof Error && e.message === 'UPGRADE_REQUIRED') throw e
+        fail('OFFLINE', 'authorize', 'none', 'status')
       })
       this.connections.set(profile, conn)
     }
     return conn
   }
-  state() {
+
+  state(): { install: string; profiles: string[]; preferred: string | undefined } {
     const info = registry()
     if (info.install !== this.install) {
       this.close()
       this.install = info.install
     }
-    for (const table of [this.candidates, this.cursors])
-      for (const [id, v] of table) if (v.expires < Date.now()) table.delete(id)
-    if (info.profiles.length > 32) fail('CAPACITY')
+    this.prune()
+    if (info.profiles.length > MAX_PROFILES) {
+      fail('OVER_BUDGET', 'observe', 'none', 'stop')
+    }
     return info
   }
-  async status() {
+
+  async status(signal?: AbortSignal): Promise<{
+    protocol: number
+    install: string
+    preferred: string | undefined
+    coverage: CoverageEntry[]
+  }> {
+    if (signal) guard(signal)
     const { install, profiles, preferred } = this.state()
-    return {
-      protocol: 4,
-      install,
-      preferred,
-      profiles: await Promise.all(
-        profiles.map(async (profile) => ({
-          profile,
-          ...(await this.connection(profile)
-            .then((b) => b.request<{ online: boolean; incognito: boolean }>('features', {}))
-            .catch((e) => ({ online: false, reason: e.message }))),
-        })),
-      ),
-    }
-  }
-  register(profile: string, key: string, extra: Partial<Candidate> = {}) {
-    const id = ticket('tab', profile, key)
-    if (!this.candidates.has(id))
-      this.candidates.set(id, { profile, key, expires: Date.now() + 120000, ...extra })
-    return id
-  }
-  resolve(id: string) {
-    const c = this.candidates.get(id)
-    if (!c || c.expires < Date.now()) fail('STALE_CANDIDATE', 'route')
-    return c
-  }
-  async active(profile: string) {
-    const data = await (await this.connection(profile)).request<Listing>('find', {})
-    const w = currentWindow(data.windows)
-    if (!w) fail('NO_WINDOW')
-    const row = data.rows.find((r) => r.windowId === w.id && r.active)
-    if (!row) fail('NO_PAGE')
-    if (!row.candidate || row.reason) fail(row.reason ?? 'RESTRICTED_TARGET')
-    return this.register(profile, row.candidate)
-  }
-  private cursor(id: string, tab?: string) {
-    const c = this.cursors.get(id)
-    if (!c || c.expires < Date.now() || tab !== c.tab) fail('STALE_CURSOR')
-    return c.result
-  }
-  private paginate<T extends Reading | Scan>(parts: T[], tab?: string): T {
-    if (Buffer.byteLength(JSON.stringify(parts)) > 8 * 1024 * 1024) fail('CAPACITY')
-    const scan = token('scan')
-    const groups = new Set([...this.cursors.values()].map((s) => s.scan))
-    let size =
-      Buffer.byteLength(JSON.stringify([...this.cursors.values()])) + Buffer.byteLength(JSON.stringify(parts))
-    for (const old of groups) {
-      if (groups.size < 8 && size <= 8 * 1024 * 1024) break
-      for (const [id, c] of this.cursors)
-        if (c.scan === old) {
-          this.cursors.delete(id)
-          size -= Buffer.byteLength(JSON.stringify(c))
-        }
-      groups.delete(old)
-    }
-    for (let i = parts.length - 1; i > 0; --i) {
-      const id = token('cursor')
-      this.cursors.set(id, { tab, scan, expires: Date.now() + 60000, result: parts[i] })
-      parts[i - 1].next = id
-    }
-    return parts[0]
-  }
-  async read({ tab, cursor }: Input<'read'>) {
-    if (cursor) return this.cursor(cursor, tab) as Reading
-    const { profile, key } = this.resolve(tab)
-    const data = await (await this.connection(profile)).request<Reading>('read', { candidate: key })
-    const text = clean(data.text, 8 * 1024 * 1024)
-    const parts: Reading[] = []
-    // Keep escaped JSON within the wire budget, including non-ASCII text.
-    let part = '',
-      size = 0
-    for (const character of text) {
-      const bytes = Buffer.byteLength(JSON.stringify(character)) - 2
-      if (size + bytes > 26000 || part.length + character.length > 16000) {
-        parts.push({ ...data, tab, text: part })
-        part = ''
-        size = 0
-      }
-      part += character
-      size += bytes
-    }
-    parts.push({ ...data, tab, text: part })
-    return this.paginate(parts, tab)
-  }
-  async tabs(a: Input<'tabs'>): Promise<Scan> {
-    if (a.cursor) {
-      if (a.query || a.limit) fail('INVALID_ARGUMENT')
-      return this.cursor(a.cursor) as Scan
-    }
-    const { profiles, preferred } = this.state()
-    const windows: Scan['windows'] = [],
-      groups: Scan['groups'] = [],
-      rows: Tab[] = []
-    let active: string | undefined
     const coverage = await Promise.all(
-      profiles.sort().map(async (profile) => {
+      [...profiles].sort().map(async (profile): Promise<CoverageEntry> => {
         try {
-          const data = await (await this.connection(profile)).request<Listing>('find', {})
-          const current =
-            profile === (preferred ?? (profiles.length === 1 ? profiles[0] : undefined))
-              ? currentWindow(data.windows)
-              : undefined
-          for (const row of data.rows) {
-            const tab = row.candidate
-              ? this.register(profile, row.candidate, { private: row.incognito })
-              : undefined
-            if (current && row.active && current.id === row.windowId) active = tab
-            rows.push({
-              profile,
-              tab,
-              tabId: row.tabId,
-              window: row.windowId,
-              index: row.index,
-              group: row.groupId,
-              title: clean(row.title ?? ''),
-              url: safeURL(row.url ?? ''),
-              pendingUrl: row.pendingUrl && safeURL(row.pendingUrl),
-              active: row.active,
-              opener: row.openerTabId,
-              split: row.splitViewId,
-              pinned: row.pinned,
-              discarded: !!row.discarded,
-              frozen: row.frozen,
-              incognito: row.incognito,
-              status: row.status ?? 'unknown',
-              owner: row.owner,
-              read: !!row.read,
-              control: !!row.control,
-              layout: !!row.layout,
-              reason: row.reason,
-            })
+          const bridge = await this.connection(profile)
+          const feat = await bridge.request<{ online?: boolean; incognito?: boolean }>('features', {}, signal)
+          return {
+            profile,
+            online: feat.online !== false,
+            ...(feat.incognito !== undefined ? { incognito: feat.incognito } : {}),
           }
-          windows.push(...data.windows.map((w) => ({ ...w, profile })))
-          for (const g of data.groups)
-            groups.push({
-              profile,
-              id: g.id,
-              window: g.windowId,
-              ref: this.register(profile, g.groupRef),
-              title: g.title && clean(g.title, 100),
-              color: g.color,
-              collapsed: g.collapsed,
-              shared: g.shared,
-            })
-          return { profile, online: true, incognito: data.incognito, unstable: data.unstable }
         } catch (e) {
+          if (signal?.aborted) fail('CANCELLED', 'cancel', 'none', 'status')
+          const msg = e instanceof Error ? e.message : 'OFFLINE'
           return {
             profile,
             online: false,
-            reason:
-              e instanceof Error && ['PAUSED', 'UPGRADE_REQUIRED'].includes(e.message)
-                ? e.message
-                : 'PROFILE_OFFLINE',
+            reason: msg === 'PAUSED' || msg === 'UPGRADE_REQUIRED' ? msg : 'OFFLINE',
           }
         }
       }),
     )
-    const query = a.query?.toLowerCase()
+    return { protocol: 4, install, preferred, coverage }
+  }
+
+  registerTab(input: RegisterTabInput): string {
+    const now = Date.now()
+    const id = mintToken('tab', input.profile, input.key)
+    const generation = this.tabGenerations.get(tabGenKey(input.profile, input.tabId)) ?? 0
+    this.tabCandidates.set(id, {
+      kind: 'tab',
+      token: id,
+      profile: input.profile,
+      key: input.key,
+      tabId: input.tabId,
+      windowId: input.windowId,
+      url: input.url,
+      ...(input.documentId ? { documentId: input.documentId } : {}),
+      generation,
+      incognito: Boolean(input.incognito),
+      ...(input.opener !== undefined ? { opener: input.opener } : {}),
+      ...(input.discarded !== undefined ? { discarded: input.discarded } : {}),
+      ...(input.frozen !== undefined ? { frozen: input.frozen } : {}),
+      ...(input.task ? { task: input.task } : {}),
+      expiresAt: now + this.candidateTtlMs,
+    })
+    return id
+  }
+
+  registerGroup(input: RegisterGroupInput): string {
+    const now = Date.now()
+    const id = mintToken('group', input.profile, input.key)
+    this.groupCandidates.set(id, {
+      kind: 'group',
+      token: id,
+      profile: input.profile,
+      key: input.key,
+      groupId: input.groupId,
+      windowId: input.windowId,
+      title: clean(input.title ?? '', 100),
+      color: normalizeColor(input.color),
+      ...(input.incognito !== undefined ? { incognito: input.incognito } : {}),
+      generation: 0,
+      expiresAt: now + this.candidateTtlMs,
+    })
+    return id
+  }
+
+  resolveTab(tabToken: string): TabCandidate {
+    const now = Date.now()
+    const candidate = this.tabCandidates.get(tabToken)
+    if (!candidate || candidate.expiresAt <= now) {
+      if (candidate) this.tabCandidates.delete(tabToken)
+      fail('STALE_TAB', 'locate', 'none', 'status')
+    }
+    const currentGen = this.tabGenerations.get(tabGenKey(candidate.profile, candidate.tabId)) ?? 0
+    if (candidate.generation !== currentGen) {
+      this.tabCandidates.delete(tabToken)
+      fail('STALE_TAB', 'locate', 'none', 'status')
+    }
+    return candidate
+  }
+
+  resolveGroup(groupToken: string): GroupCandidate {
+    const now = Date.now()
+    const candidate = this.groupCandidates.get(groupToken)
+    if (!candidate || candidate.expiresAt <= now) {
+      if (candidate) this.groupCandidates.delete(groupToken)
+      fail('STALE_GROUP', 'locate', 'none', 'status')
+    }
+    return candidate
+  }
+
+  invalidateTab(profile: string, tabId: number): void {
+    const gKey = tabGenKey(profile, tabId)
+    const nextGen = (this.tabGenerations.get(gKey) ?? 0) + 1
+    this.tabGenerations.set(gKey, nextGen)
+    for (const [id, c] of this.tabCandidates) {
+      if (c.profile === profile && c.tabId === tabId) {
+        this.tabCandidates.delete(id)
+        for (const [cid, slice] of this.readCursors) {
+          if (slice.tab === id) {
+            this.readCursors.delete(cid)
+            this.cursorBytes -= slice.bytes
+          }
+        }
+      }
+    }
+  }
+
+  invalidateProfile(profile: string): void {
+    for (const [id, c] of this.tabCandidates) {
+      if (c.profile === profile) this.tabCandidates.delete(id)
+    }
+    for (const [id, c] of this.groupCandidates) {
+      if (c.profile === profile) this.groupCandidates.delete(id)
+    }
+    for (const [cid, slice] of this.tabsCursors) {
+      if (slice.page.coverage.some((entry) => entry.profile === profile)) {
+        this.tabsCursors.delete(cid)
+        this.cursorBytes -= slice.bytes
+      }
+    }
+    for (const [cid, slice] of this.readCursors) {
+      if (!this.tabCandidates.has(slice.tab)) {
+        this.readCursors.delete(cid)
+        this.cursorBytes -= slice.bytes
+      }
+    }
+  }
+
+  async active(profile: string, signal?: AbortSignal): Promise<string> {
+    if (signal) guard(signal)
+    const data = await (await this.connection(profile)).request<RawListing>('find', {}, signal)
+    const normal = data.windows.filter((w) => w.type === 'normal' && !w.incognito)
+    const win = normal.find((w) => w.focused) ?? normal.find((w) => w.lastFocused)
+    if (!win) fail('NOT_FOUND', 'locate', 'none', 'status')
+    const row = data.rows.find((r) => r.windowId === win.id && r.active)
+    if (!row) fail('NOT_FOUND', 'locate', 'none', 'status')
+    if (!row.candidate || row.reason) fail(row.reason ?? 'RESTRICTED_TARGET', 'authorize', 'none', 'allow')
+    return this.registerTab({
+      profile,
+      key: row.candidate,
+      tabId: row.tabId,
+      windowId: row.windowId,
+      url: safeURL(row.url ?? ''),
+      documentId: row.documentId,
+      incognito: row.incognito,
+      opener: row.openerTabId,
+      discarded: row.discarded,
+      frozen: row.frozen,
+    })
+  }
+
+  private evictCursorsIfNeeded(incomingBytes: number): void {
+    if (incomingBytes > MAX_CURSOR_BYTES) {
+      fail('OVER_BUDGET', 'observe', 'none', 'stop')
+    }
+    const scanOrder: string[] = []
+    const seen = new Set<string>()
+    for (const s of this.tabsCursors.values()) {
+      if (!seen.has(s.scan)) {
+        seen.add(s.scan)
+        scanOrder.push(s.scan)
+      }
+    }
+    for (const s of this.readCursors.values()) {
+      if (!seen.has(s.scan)) {
+        seen.add(s.scan)
+        scanOrder.push(s.scan)
+      }
+    }
+    for (const scan of scanOrder) {
+      if (seen.size < MAX_SCANS_CACHED && this.cursorBytes + incomingBytes <= MAX_CURSOR_BYTES) break
+      for (const [id, s] of this.tabsCursors) {
+        if (s.scan === scan) {
+          this.tabsCursors.delete(id)
+          this.cursorBytes -= s.bytes
+        }
+      }
+      for (const [id, s] of this.readCursors) {
+        if (s.scan === scan) {
+          this.readCursors.delete(id)
+          this.cursorBytes -= s.bytes
+        }
+      }
+      seen.delete(scan)
+    }
+  }
+
+  private storeTabsPages(scan: string, pages: TabsOutput[]): TabsOutput {
+    if (pages.length > 1) {
+      const expiresAt = Date.now() + this.cursorTtlMs
+      const sizes = pages.slice(1).map((p) => jsonBytes(p))
+      const incomingBytes = sizes.reduce((sum, n) => sum + n, 0)
+      this.evictCursorsIfNeeded(incomingBytes)
+      for (let i = pages.length - 1; i > 0; i--) {
+        const cursorId = token('tcur')
+        const page = pages[i]
+        const bytes = jsonBytes(page)
+        this.tabsCursors.set(cursorId, { scan, expiresAt, bytes, page })
+        this.cursorBytes += bytes
+        pages[i - 1].more = cursorId
+      }
+    }
+    return structuredClone(pages[0])
+  }
+
+  private storeReadPages(tab: string, pages: ReadOutput[]): ReadOutput {
+    if (pages.length > 1) {
+      const scan = token('rscan')
+      const expiresAt = Date.now() + this.cursorTtlMs
+      const sizes = pages.slice(1).map((p) => jsonBytes(p))
+      const incomingBytes = sizes.reduce((sum, n) => sum + n, 0)
+      this.evictCursorsIfNeeded(incomingBytes)
+      for (let i = pages.length - 1; i > 0; i--) {
+        const cursorId = token('rcur')
+        const page = pages[i]
+        const bytes = jsonBytes(page)
+        this.readCursors.set(cursorId, { scan, tab, expiresAt, bytes, page })
+        this.cursorBytes += bytes
+        pages[i - 1].more = cursorId
+      }
+    }
+    return structuredClone(pages[0])
+  }
+
+  async tabs(
+    args: TabsInput = {},
+    profiles?: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<TabsOutput> {
+    if (signal) guard(signal)
+    const now = Date.now()
+    this.prune(now)
+
+    if (args.cursor !== undefined) {
+      if (args.query !== undefined || args.profile !== undefined || args.limit !== undefined) {
+        fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
+      }
+      const saved = this.tabsCursors.get(args.cursor)
+      if (!saved || saved.expiresAt <= now) {
+        if (saved) {
+          this.tabsCursors.delete(args.cursor)
+          this.cursorBytes -= saved.bytes
+        }
+        fail('EXPIRED', 'locate', 'none', 'status')
+      }
+      return structuredClone(saved.page)
+    }
+
+    const availableProfiles = profiles !== undefined ? [...new Set(profiles)] : this.state().profiles
+    if (availableProfiles.length > MAX_PROFILES) {
+      fail('OVER_BUDGET', 'observe', 'none', 'stop')
+    }
+
+    let targetProfiles: string[]
+    if (args.profile !== undefined) {
+      if (!availableProfiles.includes(args.profile)) {
+        fail('NO_PROFILE', 'authorize', 'none', 'status')
+      }
+      targetProfiles = [args.profile]
+    } else {
+      targetProfiles = [...availableProfiles].sort()
+    }
+
+    const windows: WindowEntry[] = []
+    const groups: GroupEntry[] = []
+    const rows: TabEntry[] = []
+    const focusedActiveTabs: string[] = []
+    const lastFocusedActiveTabs: string[] = []
+    let anyUnstable = false
+    let offlineCount = 0
+
+    const coverage = await Promise.all(
+      targetProfiles.map(async (profile): Promise<CoverageEntry> => {
+        try {
+          const bridge = await this.connection(profile)
+          const data = await bridge.request<RawListing>('find', {}, signal)
+          if (data.unstable) anyUnstable = true
+
+          const focusedNormalIds = new Set(
+            data.windows.filter((w) => w.type === 'normal' && !w.incognito && w.focused).map((w) => w.id),
+          )
+          const lastFocusedNormalIds = new Set(
+            data.windows.filter((w) => w.type === 'normal' && !w.incognito && w.lastFocused).map((w) => w.id),
+          )
+          const windowIncognito = new Map(data.windows.map((w) => [w.id, w.incognito]))
+
+          for (const row of data.rows) {
+            const cleanedUrl = safeURL(row.url ?? '')
+            const pendingUrl = row.pendingUrl ? safeURL(row.pendingUrl) : ''
+            const tabToken = row.candidate
+              ? this.registerTab({
+                  profile,
+                  key: row.candidate,
+                  tabId: row.tabId,
+                  windowId: row.windowId,
+                  url: cleanedUrl,
+                  documentId: row.documentId,
+                  incognito: row.incognito,
+                  opener: row.openerTabId,
+                  discarded: row.discarded,
+                  frozen: row.frozen,
+                })
+              : undefined
+
+            if (row.active && tabToken) {
+              if (focusedNormalIds.has(row.windowId)) focusedActiveTabs.push(tabToken)
+              if (lastFocusedNormalIds.has(row.windowId)) lastFocusedActiveTabs.push(tabToken)
+            }
+
+            const entry: TabEntry = {
+              profile,
+              tabId: row.tabId,
+              ...(tabToken ? { tab: tabToken } : {}),
+              window: row.windowId,
+              index: row.index,
+              group: row.groupId,
+              title: clean(row.title ?? ''),
+              url: cleanedUrl,
+              ...(pendingUrl ? { pendingUrl } : {}),
+              active: Boolean(row.active),
+              incognito: Boolean(row.incognito),
+              pinned: Boolean(row.pinned),
+              discarded: Boolean(row.discarded),
+              ...(row.frozen !== undefined ? { frozen: Boolean(row.frozen) } : {}),
+              status: row.status ?? 'unknown',
+              ...(typeof row.openerTabId === 'number' && row.openerTabId >= 0 ? { opener: row.openerTabId } : {}),
+              ...(typeof row.splitViewId === 'number' && row.splitViewId >= -1 ? { split: row.splitViewId } : {}),
+              read: Boolean(row.read),
+              control: Boolean(row.control),
+              layout: Boolean(row.layout),
+              ...(row.reason ? { reason: row.reason } : {}),
+              ...(row.owner
+                ? {
+                    owner: {
+                      id: row.owner.id,
+                      own: Boolean(row.owner.own),
+                      access: row.owner.access,
+                      ...(row.owner.name ? { name: clean(row.owner.name, 100) } : {}),
+                    },
+                  }
+                : {}),
+            }
+            rows.push(entry)
+          }
+
+          for (const w of data.windows) {
+            windows.push({
+              profile,
+              id: w.id,
+              focused: Boolean(w.focused),
+              lastFocused: Boolean(w.lastFocused),
+              state: w.state,
+              type: w.type,
+              incognito: Boolean(w.incognito),
+            })
+          }
+
+          for (const g of data.groups) {
+            const color = normalizeColor(g.color)
+            const title = clean(g.title ?? '', 100)
+            const ref = this.registerGroup({
+              profile,
+              key: g.groupRef,
+              groupId: g.id,
+              windowId: g.windowId,
+              title,
+              color,
+              incognito: windowIncognito.get(g.windowId),
+            })
+            groups.push({
+              ref,
+              profile,
+              id: g.id,
+              window: g.windowId,
+              title,
+              color,
+              collapsed: Boolean(g.collapsed),
+              ...(g.shared !== undefined ? { shared: Boolean(g.shared) } : {}),
+            })
+          }
+
+          return {
+            profile,
+            online: true,
+            incognito: Boolean(data.incognito),
+            unstable: Boolean(data.unstable),
+          }
+        } catch (e) {
+          if (signal?.aborted) fail('CANCELLED', 'cancel', 'none', 'status')
+          offlineCount++
+          const msg = e instanceof Error ? e.message : 'OFFLINE'
+          return {
+            profile,
+            online: false,
+            reason: msg === 'PAUSED' || msg === 'UPGRADE_REQUIRED' ? msg : 'OFFLINE',
+          }
+        }
+      }),
+    )
+
+    // `current` is ONLY set when there is a single uniquely determinable focused active tab across online profiles.
+    let current: string | undefined
+    if (offlineCount === 0) {
+      if (focusedActiveTabs.length === 1) {
+        current = focusedActiveTabs[0]
+      } else if (
+        focusedActiveTabs.length === 0 &&
+        targetProfiles.length === 1 &&
+        lastFocusedActiveTabs.length === 1
+      ) {
+        current = lastFocusedActiveTabs[0]
+      }
+    }
+
+    const query = args.query?.toLowerCase()
     const selected = rows.filter(
-      (r) => !query || [r.title, r.url].some((v) => v.toLowerCase().includes(query)),
+      (r) => !query || r.title.toLowerCase().includes(query) || r.url.toLowerCase().includes(query),
     )
     selected.sort(
       (a, b) =>
         a.profile.localeCompare(b.profile) || a.window - b.window || a.index - b.index || a.tabId - b.tabId,
     )
+    windows.sort((a, b) => a.profile.localeCompare(b.profile) || a.id - b.id)
+    groups.sort((a, b) => a.profile.localeCompare(b.profile) || a.window - b.window || a.id - b.id)
+
     const counts = {
       tabs: rows.length,
       windows: windows.length,
       groups: groups.length,
       matched: selected.length,
     }
+    const gaps: string[] = []
+    if (offlineCount > 0) gaps.push('PARTIAL_COVERAGE')
+    if (anyUnstable) gaps.push('UNSTABLE_SCAN')
+
     const scan = token('scan')
-    const parts: Scan[] = []
-    const part = (): Scan => ({ scan, counts, coverage, windows: [], groups: [], tabs: [], next: null })
-    let page = part(),
-      size = Buffer.byteLength(JSON.stringify(page))
-    const add = (row: object, insert: () => void) => {
-      const bytes = Buffer.byteLength(JSON.stringify(row)) + 1
-      if (size + bytes > 62000 || page.tabs.length >= (a.limit ?? 100)) {
-        parts.push(page)
-        page = part()
-        size = Buffer.byteLength(JSON.stringify(page))
+    const maxTabsPerPage = args.limit ?? 100
+    const pageBudget = Math.max(4096, this.outputBytes - 256)
+
+    const makePage = (): TabsOutput => ({
+      ok: true,
+      scan,
+      counts,
+      coverage,
+      windows: [],
+      groups: [],
+      tabs: [],
+      ...(gaps.length ? { gaps } : {}),
+    })
+
+    const pages: TabsOutput[] = []
+    let page = makePage()
+    let size = jsonBytes(page)
+    let pageItems = 0
+
+    const pushRow = (row: object, insert: () => void, isTab = false): void => {
+      const rowBytes = jsonBytes(row) + 1
+      if (
+        pageItems > 0 &&
+        (size + rowBytes > pageBudget || (isTab && page.tabs.length >= maxTabsPerPage))
+      ) {
+        pages.push(page)
+        page = makePage()
+        size = jsonBytes(page)
+        pageItems = 0
       }
-      size += bytes
       insert()
+      size += rowBytes
+      pageItems++
     }
-    for (const w of windows) add(w, () => page.windows.push(w))
-    for (const g of groups) add(g, () => page.groups.push(g))
-    for (const row of selected)
-      add(row, () => {
-        page.tabs.push(row)
-        if (active && row.tab === active) page.current = active
-      })
-    parts.push(page)
-    return this.paginate(parts)
+
+    for (const w of windows) pushRow(w, () => page.windows.push(w))
+    for (const g of groups) pushRow(g, () => page.groups.push(g))
+    for (const row of selected) pushRow(row, () => page.tabs.push(row), true)
+    pages.push(page)
+
+    // Emit `current` at most once across all pages — solely on the page containing that tab.
+    if (current) {
+      const ownerPage = pages.find((p) => p.tabs.some((t) => t.tab === current))
+      if (ownerPage) ownerPage.current = current
+    }
+
+    return this.storeTabsPages(scan, pages)
   }
-}
-function currentWindow(windows: Scan['windows']) {
-  const normal = windows.filter((w) => w.type === 'normal' && !w.incognito)
-  return normal.find((w) => w.focused) ?? normal.find((w) => w.lastFocused)
+
+  async read(args: ReadInput, signal?: AbortSignal): Promise<ReadOutput> {
+    if (signal) guard(signal)
+    const now = Date.now()
+    this.prune(now)
+
+    // Always validate candidate tab token; never substitute current tab.
+    const candidate = this.resolveTab(args.tab)
+
+    if (args.cursor !== undefined) {
+      const saved = this.readCursors.get(args.cursor)
+      if (!saved || saved.expiresAt <= now) {
+        if (saved) {
+          this.readCursors.delete(args.cursor)
+          this.cursorBytes -= saved.bytes
+        }
+        fail('EXPIRED', 'locate', 'none', 'status')
+      }
+      if (saved.tab !== args.tab) {
+        fail('STALE_TAB', 'locate', 'none', 'status')
+      }
+      return structuredClone(saved.page)
+    }
+
+    if (candidate.discarded || candidate.frozen) {
+      fail('TAB_SUSPENDED', 'authorize', 'none', 'stop')
+    }
+
+    let raw: RawRead
+    try {
+      const bridge = await this.connection(candidate.profile)
+      raw = await bridge.request<RawRead>('read', { candidate: candidate.key }, signal)
+    } catch (e) {
+      if (e instanceof Error && ['STALE_CANDIDATE', 'STALE', 'TARGET_CHANGED', 'TARGET_CLOSED'].includes(e.message)) {
+        this.invalidateTab(candidate.profile, candidate.tabId)
+      }
+      mapReadError(e)
+    }
+
+    if (candidate.documentId && raw.document && candidate.documentId !== raw.document) {
+      this.invalidateTab(candidate.profile, candidate.tabId)
+      fail('STALE_TAB', 'locate', 'none', 'status')
+    }
+    if (raw.document) candidate.documentId = raw.document
+
+    const documentId = raw.document || token('doc')
+    const text = clean(raw.text ?? '', 8 * 1024 * 1024)
+    const signals = Array.isArray(raw.signals)
+      ? raw.signals.filter((v): v is string => typeof v === 'string')
+      : []
+    const gaps = Array.isArray(raw.gaps)
+      ? raw.gaps.filter((v): v is string => typeof v === 'string')
+      : []
+
+    const envelopeSample: ReadOutput = {
+      ok: true,
+      tab: args.tab,
+      document: documentId,
+      text: '',
+      signals,
+      more: 'rcur_' + 'x'.repeat(24),
+      ...(gaps.length ? { gaps } : {}),
+    }
+    const textBudget = Math.max(256, this.outputBytes - jsonBytes(envelopeSample))
+
+    const pages: ReadOutput[] = []
+    let chunk = ''
+    let chunkBytes = 0
+    for (const ch of text) {
+      const chBytes = Buffer.byteLength(JSON.stringify(ch)) - 2
+      if (chunk.length > 0 && chunkBytes + chBytes > textBudget) {
+        pages.push({
+          ok: true,
+          tab: args.tab,
+          document: documentId,
+          text: chunk,
+          signals,
+          ...(gaps.length ? { gaps } : {}),
+        })
+        chunk = ''
+        chunkBytes = 0
+      }
+      chunk += ch
+      chunkBytes += chBytes
+    }
+    pages.push({
+      ok: true,
+      tab: args.tab,
+      document: documentId,
+      text: chunk,
+      signals,
+      ...(gaps.length ? { gaps } : {}),
+    })
+
+    return this.storeReadPages(args.tab, pages)
+  }
 }

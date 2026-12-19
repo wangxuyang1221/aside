@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { labRequirements, matrix, suitesFor } from "./matrix.mjs";
+import { contractVersion, labRequirements, matrix, suitesFor } from "./matrix.mjs";
 import { locked, sha256 } from "./browser.mjs";
 
 const digest = /^[a-f0-9]{64}$/;
@@ -21,7 +21,7 @@ function passed(result) {
 function measurements(row) {
   const positive = value => Number.isFinite(value) && value > 0;
   switch (row.variant) {
-    case "v4-upgrade-rollback":
+    case "alpha-upgrade-rollback":
       assert.match(row.baseline, digest);
       return assert.notEqual(row.baseline, row.artifact);
     case "second-account":
@@ -75,6 +75,7 @@ export function checkRelease(candidate, reports, lab) {
     assert.equal(report.core, candidate.core);
     assert.ok(report.image && report.os);
     assert.equal(report.phase, "complete");
+    assert.equal(report.contractVersion, contractVersion);
     assert.equal(report.result, "pass");
     assert.deepEqual(report.expected, ids);
     const suites = suitesFor(platform, true);

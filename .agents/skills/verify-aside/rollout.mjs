@@ -1,3 +1,4 @@
+import { sameResponse } from "./oracle/lifecycle.mjs";
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -135,11 +136,11 @@ export async function runRollout(h) {
   const row = async c => (await find(c)).tabs.find(r => r.tabId === tab.tabId && r.profile === profile);
   const bind = async c => {
     const candidate = (await row(c)).tab;
-    const lease = await c.callToolOk("bind", { source: { kind: "tab", tab: candidate }, op: nextOp() });
+    const lease = await c.callToolOk("attach", { tab: candidate, key: nextOp() });
     assert.equal(lease.tabId, tab.tabId);
-    const snapshot = await c.callToolOk("snapshot", { tab: lease.tab });
-    const at = { by: "ref", value: h.extractRef(snapshot, "button", "Record check") };
-    return { ...lease, args: { view: snapshot.view, at, gesture: { kind: "click" }, op: nextOp() } };
+    const snapshot = await c.callToolOk("inspect", { page: lease.page });
+    const target = { ref: h.extractRef(snapshot, "button", "Record check") };
+    return { ...lease, args: { page: snapshot.page, target, key: nextOp() } };
   };
   const bindLegacy = async c => {
     const candidate = (await legacy(c)).rows.find(r => r.tabId === tab.tabId && r.profile === profile).candidate;
@@ -169,10 +170,10 @@ export async function runRollout(h) {
   await pause.getByRole("switch", { checked: false }).waitFor({ timeout: 5000 });
   await pause.close();
   const current = await connect(cliPath);
-  assert.equal((await current.listTools()).length, 20);
+  assert.equal((await current.listTools()).length, 31);
   const mismatch = await find(current);
   verify(!mismatch.tabs.length && mismatch.coverage.some(p => p.profile === profile && p.reason === "UPGRADE_REQUIRED"),
-    "v4 CLI did not explicitly reject the old host.");
+    "0.6.0-alpha CLI did not explicitly reject the old host.");
   await reload(extensionDir);
   const upgradePanel = await context.newPage();
   await upgradePanel.goto("chrome-extension://" + extId + "/popup.html");
@@ -209,28 +210,28 @@ export async function runRollout(h) {
   verify(!(await legacy(old)).rows.length, "Old MCP still sees tabs through the new host.");
   await rejectLegacy(current, before.args);
   await old.callToolError("browser_click", before.args);
-  console.log("v3 to v4: mismatched host rejected, verified grant migrated, old handles rejected");
+  console.log("v3 to 0.6.0-alpha: mismatched host rejected, verified grant migrated, old handles rejected");
 
   const original = await bind(current);
   const originalCandidate = (await row(current)).tab;
   await reload();
   const peer = await connect(cliPath);
   await online(peer);
-  await current.callToolError("pointer", original.args);
-  const task = (await current.callToolOk("begin")).task;
-  await current.callToolError("bind", { op: nextOp(), source: { kind: "tab", task, tab: originalCandidate } });
-  await current.callToolOk("end", { task, op: nextOp(), action: { kind: "finish" } });
+  await current.callToolError("click", original.args);
+  const task = (await current.callToolOk("begin", { key: nextOp() })).task;
+  await current.callToolError("attach", { key: nextOp(), task, tab: originalCandidate });
+  await current.callToolOk("finish", { task, key: nextOp() });
   const active = await bind(peer);
-  const result = await peer.callToolOk("pointer", active.args);
-  assert.deepEqual(await peer.callToolOk("pointer", active.args), result);
+  const result = await peer.callToolOk("click", active.args);
+  sameResponse(result, await peer.callToolOk("click", active.args));
   assert.equal((await h.readPageState(tab.page)).clickCount, 1);
-  const stopped = await peer.callToolOk("end", { task: active.task, op: nextOp(), action: { kind: "stop" } });
-  verify(stopped.pages.some(p => p.retained && p.detached && p.tabId === tab.tabId), "Stop omitted retained page.");
+  const stopped = await peer.callToolOk("stop", { task: active.task });
+  verify(stopped.report.pages.some(p => p.retained && p.detached && p.tabId === tab.tabId), "Stop omitted retained page.");
   const revoke = spawnSync(process.execPath, [cliPath, "revoke"], {
     env: { ...process.env, ASIDE_HOME: asideHome }, timeout: 10_000,
   });
   assert.equal(revoke.status, 0);
-  await waitUntil(async () => (await find(peer)).tabs.length === 0, 8000, 100, "Revocation left v4 access.");
+  await waitUntil(async () => (await find(peer)).tabs.length === 0, 8000, 100, "Revocation left 0.6.0-alpha access.");
   console.log("worker restart: old page and candidate denied, original rebound, replay clicks=1, access revoked");
   const rollback = setupProfile(userDataDir, asideHome, oldCli);
   assert.deepEqual(rollback.hostManifest, initial.hostManifest);
@@ -243,9 +244,9 @@ export async function runRollout(h) {
   const status = await restored.callToolOk("aside_status");
   verify(status.protocol === 3 && status.tasks.length === 0 && status.profiles.filter(p => p.online).length === 1,
     "Unexpected status after rollback.");
-  await peer.callToolError("pointer", { ...active.args, op: nextOp() });
-  const reverse = await restored.request("tools/call", { name: "pointer", arguments: active.args });
-  assert.ok(reverse.error || reverse.result?.isError, "Legacy server accepted a v4 command");
+  await peer.callToolError("click", { ...active.args, key: nextOp() });
+  const reverse = await restored.request("tools/call", { name: "click", arguments: active.args });
+  assert.ok(reverse.error || reverse.result?.isError, "Legacy server accepted a 0.6.0-alpha command");
   const final = await h.readPageState(tab.page);
   assert.equal(final.docToken, state.docToken);
   assert.equal(final.draft, state.draft);
@@ -296,7 +297,7 @@ function residentMiB() {
 }
 
 async function measure(h, old, { arm, batch, rounds, connections }) {
-  const v = arm === "baseline" && !windows ? 3 : 4;
+  const v = arm === "baseline" && !windows ? 3 : 6;
   const root = join(h.scratch, "batch-" + batch + "-" + arm + "-" + connections);
   const asideHome = join(root, "home");
   const userDataDir = join(root, "profile");
@@ -315,7 +316,7 @@ async function measure(h, old, { arm, batch, rounds, connections }) {
     const tabs = [];
     for (let i = 0; i < 3; i++) tabs.push(await h.openTrackedTab(context, sw,
       h.fixture.baseUrl + "/same?bench=" + i, { activateDeskId: deskTabId }));
-    const jobs = await parallel(c => v === 3 ? c.callToolOk("aside_begin", { v }) : c.callToolOk("begin"));
+    const jobs = await parallel((c, j) => v === 3 ? c.callToolOk("aside_begin", { v }) : c.callToolOk("begin", { key: "begin-" + j }));
     const idle = residentMiB(), durations = [], memoryMiB = [];
     for (let i = 0; i < rounds; ++i) {
       const lists = await all(c => v === 3 ? c.callToolOk("aside_find", { v }) : c.callToolOk("tabs"));
@@ -331,14 +332,14 @@ async function measure(h, old, { arm, batch, rounds, connections }) {
         const task = jobs[j].task;
         const lease = v === 3
           ? await c.callToolOk("aside_claim", { task, op, candidate: refs[j] })
-          : await c.callToolOk("bind", { op, source: { kind: "tab", task, tab: refs[j] } });
+          : await c.callToolOk("attach", { key: op, task, tab: refs[j] });
         assert.equal(lease.tabId, tabs[j].tabId);
         if (v === 3) {
           const snapshot = await c.callToolOk("browser_snapshot", { page: lease.page });
           assert.match(snapshot.snapshot, /Shared Project Board/);
         } else {
-          const snapshot = await c.callToolOk("snapshot", { tab: lease.tab });
-          assert.equal(snapshot.tab, lease.tab);
+          const snapshot = await c.callToolOk("inspect", { page: lease.page });
+          assert.equal(snapshot.page, lease.page);
           assert.ok(snapshot.nodes.some(n => n.name === "Shared Project Board"));
         }
         return lease;
@@ -349,12 +350,12 @@ async function measure(h, old, { arm, batch, rounds, connections }) {
         const op = "release-" + i + "-" + j;
         const task = jobs[j].task;
         return v === 3 ? c.callToolOk("aside_release", { task, member: leases[j].member, op })
-          : c.callToolOk("end", { task, op, action: { kind: "release", tab: leases[j].tab } });
+          : c.callToolOk("release", { task, key: op, item: leases[j].item });
       });
     }
     await parallel((c, j) => v === 3
       ? c.callToolOk("aside_finish", { task: jobs[j].task, op: "done-" + j })
-      : c.callToolOk("end", { task: jobs[j].task, op: "done-" + j, action: { kind: "finish" } }));
+      : c.callToolOk("finish", { task: jobs[j].task, key: "done-" + j }));
     const stats = { v, arm, batch, connections, durations, memoryMiB, peakMiB: Math.max(...memoryMiB),
       p95ms: [...durations].sort((a, b) => a - b)[Math.ceil(rounds * 0.95) - 1] };
     console.log("benchmark", JSON.stringify(stats));
