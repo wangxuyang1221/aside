@@ -289,6 +289,7 @@ export const SECRET_FIELDS =
   'input[type=password],input[autocomplete*=password],input[autocomplete=one-time-code],input[autocomplete^=cc-]'
 
 const MAX_REFS = 4096
+const WITNESS_CONCURRENCY = 16
 const MAX_REPLACE_REFS = 1024
 const MAX_SNAPSHOTS = 16
 const SNAPSHOT_TTL_MS = 120_000
@@ -460,8 +461,16 @@ const EDIT_OBSERVER_SCRIPT = `(() => {
     const val = readVal(el);
     const digest = hashText(val);
     const marker = writes.get(el);
-    if (marker && marker.epoch === rec.lastEditEpoch && performance.now() < marker.expires &&
-        !['compositionstart','paste','cut','drop'].includes(ev.type)) return;
+    if (marker && marker.epoch === rec.lastEditEpoch && performance.now() < marker.expires) {
+      if (marker.toggle) {
+        // A background tab can take seconds to become stable before setChecked clicks.
+        // Only the expected native input/change pair belongs to this toggle.
+        if (ev.isTrusted && ev.type === marker.next && el.checked === marker.toggle.checked) {
+          marker.next = ev.type === 'input' ? 'change' : undefined;
+          return;
+        }
+      } else if (!['compositionstart','paste','cut','drop'].includes(ev.type)) return;
+    }
     // A browser can defer the change event until a subsequent blur.
     if (ev.type === 'change' && rec.agentWritten && digest === rec.agentLastHash) return;
     if (ev.type === 'keydown') {
@@ -498,11 +507,12 @@ const EDIT_OBSERVER_SCRIPT = `(() => {
     protect(el) { protectedFields.add(el); },
     markGrant(el) { protectedFields.add(el); granted.add(el); },
     isGranted(el) { return granted.has(el); },
-    startAgentWrite(el, epoch, digest, focused) {
+    startAgentWrite(el, epoch, digest, focused, toggle) {
       if (focused && (document.activeElement !== el || window.__aside_ime_composing)) return false;
       const rec = ensureRecord(el);
       if (!el.isConnected || rec.lastEditEpoch !== epoch || (digest && digest !== hashText(readVal(el)))) return false;
-      writes.set(el, { epoch, expires: performance.now() + 1000 });
+      if (toggle && !el.matches('input[type=checkbox],input[type=radio]')) toggle = undefined;
+      writes.set(el, { epoch, toggle, next: 'input', expires: performance.now() + (toggle?.timeoutMs ?? 1000) });
       return true;
     },
     endAgentWrite(el, success) {
@@ -641,12 +651,13 @@ export function origins(frame: Frame): string[] {
   return frameOriginChain(frame)
 }
 
+type ToggleWrite = { checked: boolean; timeoutMs: number }
 type EditApi = {
   inspect(el: Element, keys: string[]): ElementWitness
   protect(el: Element): void
   markGrant(el: Element): void
   isGranted(el: Element): boolean
-  startAgentWrite(el: Element, epoch: number, digest: string, focused: boolean): boolean
+  startAgentWrite(el: Element, epoch: number, digest: string, focused: boolean, toggle?: ToggleWrite): boolean
   endAgentWrite(el: Element, success: boolean): boolean
 }
 
@@ -1075,10 +1086,11 @@ export class Observations {
     await handle.evaluate(el => (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')].markGrant(el))
   }
 
-  async writePrimitive(handle: Receiver, witness: ElementWitness, run: () => Promise<unknown>, focused = false): Promise<void> {
-    const ready = await handle.evaluate((el, { epoch, digest, focused }) =>
-      (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')].startAgentWrite(el, epoch, digest, focused),
-      { epoch: witness.elementEditEpoch, digest: witness.valueDigest, focused })
+  async writePrimitive(handle: Receiver, witness: ElementWitness, run: () => Promise<unknown>,
+    focused = false, toggle?: ToggleWrite): Promise<void> {
+    const ready = await handle.evaluate((el, { epoch, digest, focused, toggle }) =>
+      (window as unknown as EditWindow)[Symbol.for('__aside_edit_observer_v6__')].startAgentWrite(el, epoch, digest, focused, toggle),
+      { epoch: witness.elementEditEpoch, digest: witness.valueDigest, focused, toggle })
     if (!ready) fail('USER_EDITED', 'locate', 'none', 'review')
     let success = false
     try {
@@ -1617,7 +1629,7 @@ export class Observations {
     const after = options.after()
     const budget = { limit: this.settings.outputBytes, after, more: token('cur'), artifact: options.artifact }
     let packed = packInspect(frozen.source, budget, position)
-    if (ariaYaml && Buffer.byteLength(ariaYaml) + jsonBytes(packed.wire) > this.settings.cacheBytes) {
+    if (ariaYaml && Buffer.byteLength(ariaYaml) + jsonBytes({ ...packed.wire, after }) > this.settings.cacheBytes) {
       ariaYaml = undefined
       frozen.source.gaps = [...(frozen.source.gaps ?? []), 'ARIA_YAML_UNAVAILABLE']
       packed = packInspect(frozen.source, budget, position)
@@ -2065,7 +2077,7 @@ export class Observations {
       const signals = new Set<string>(frameSnap.signals)
       const gaps: string[] = [...frameSnap.gaps]
       const nodes: NodeInfo[] = []
-      const fieldTasks: Promise<void>[] = []
+      const fieldTasks: Array<() => Promise<void>> = []
       const redactPatterns = redactPatternList(this.policy.settings)
 
       const render = async (list: (RawAriaTree | string)[], depth: number, frame: Frame) => {
@@ -2122,7 +2134,7 @@ export class Observations {
             const ruleSelectors = editable ? rules.map((r) => r.selector) : []
 
             fieldTasks.push(
-              (async () => {
+              async () => {
                 const witness = await this.captureElementWitness(locator, frame).catch(() => null)
                 if (!witness) {
                   delete row.ref
@@ -2211,7 +2223,7 @@ export class Observations {
                   linkIndex,
                   name: linkName,
                 })
-              })(),
+              },
             )
           }
 
@@ -2223,7 +2235,16 @@ export class Observations {
       }
 
       await render(rawTree, 0, resolvedUnder?.frame ?? this.page.mainFrame())
-      await Promise.all(fieldTasks)
+      // Start locator timeouts only when a worker is ready. Hundreds of simultaneous
+      // lookups can exhaust their deadlines waiting for the native bridge.
+      const pending = fieldTasks.values()
+      const collect = async () => {
+        for (const task of pending) {
+          if (signal?.aborted) return
+          await task()
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(fieldTasks.length, WITNESS_CONCURRENCY) }, collect))
 
       if (signal) guard(signal)
       if (stamp !== this.stamp) {

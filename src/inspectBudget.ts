@@ -15,11 +15,12 @@ export type Position = { offset: number; metadata: number; tail?: number; fragme
 type Budget = { limit: number; after: string; more: string; artifact?: Reservation }
 
 export function envelopeBytes(wire: object, reservation?: Reservation, after?: string, body?: string) {
+  const data = after === undefined ? wire : { ...wire, after }
   const artifact = reservation && {
-    ...reservation, bytes: body === undefined ? jsonBytes(wire) : Buffer.byteLength(body),
+    ...reservation, bytes: body === undefined ? jsonBytes(data) : Buffer.byteLength(body),
     mime: body === undefined ? 'application/json' : 'text/plain', sha256: '0'.repeat(64),
   }
-  return jsonBytes({ ok: true, ...wire, after, artifact })
+  return jsonBytes({ ok: true, ...data, artifact })
 }
 
 function largest(max: number, fits: (n: number) => boolean): number {
@@ -123,7 +124,8 @@ export function packInspect(source: InspectResult, budget: Budget, position: Pos
         fits({ ...wire, changes: [splice(change, count)] }, final && count === end))
       if (end && (!n || pos.fragment)) {
         if (!pos.fragment) rows.push(splice(change, 1, true))
-        if (!fragment('insert', change.index + end - 1, change.insert[end - 1], final && end === 1)) return
+        // The skeleton stays at the splice index until its last fragment is applied.
+        if (!fragment('insert', change.index, change.insert[end - 1], final && end === 1)) return
         pos.tail = end - 1
       } else {
         rows.push(splice(change, n))

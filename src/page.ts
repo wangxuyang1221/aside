@@ -1603,7 +1603,7 @@ export class PageEngine {
           await this.obs.writePrimitive(handle, witness, async () => {
             action.checkPostDispatch()
             await run()
-          }, focused)
+          }, focused, typeof val === 'object' && 'checked' in val ? { checked: val.checked, timeoutMs } : undefined)
         }
         const refresh = async () => {
           witness = await this.obs.verifyElementWitness(handle, witness, { frame: resolved.frame, checkEditEpoch: true })
@@ -1802,7 +1802,7 @@ export class PageEngine {
     const data: Record<string, unknown> = { ...wire, after }
     let artifactData: ArtifactData | undefined
     if (args.cache === true) {
-      const jsonBuf = Buffer.from(JSON.stringify(wire), 'utf8')
+      const jsonBuf = Buffer.from(JSON.stringify(data), 'utf8')
       artifactData = {
         data: jsonBuf,
         mime: 'application/json',

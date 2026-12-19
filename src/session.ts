@@ -3248,10 +3248,15 @@ export class Session {
           })
         } finally {
           if (bridge && auth) {
-            const done = await bridge.request<{ generation: string }>('complete', {
-              page: m.tabHandle, task: t.id, key: auth.key, effect: reply ? 'done' : 'none',
-            })
-            if (done.generation) m.extensionGen = done.generation
+            try {
+              const done = await bridge.request<{ generation: string }>('complete', {
+                page: m.tabHandle, task: t.id, key: auth.key, effect: reply ? 'done' : 'none',
+              })
+              if (done.generation) m.extensionGen = done.generation
+            } catch (error) {
+              // A cancelled read may already have released its bridge action.
+              if (reply) throw error
+            }
           }
         }
         check()

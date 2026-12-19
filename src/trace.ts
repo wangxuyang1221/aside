@@ -522,13 +522,13 @@ export class Trace {
 
     page.on('download', (dl: Download) => {
       if (this.hidden) return
+      // PageEngine publishes the action event once it has allocated the download ID.
       const url = safeURL(dl.url())
       this.pushRing({
         kind: 'download',
         url,
         text: clean(dl.suggestedFilename(), 256),
       })
-      this.recordActionEvent({ kind: 'download', url })
     })
 
     page.on('crash', () => {

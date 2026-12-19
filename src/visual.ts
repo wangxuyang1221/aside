@@ -466,6 +466,7 @@ export class Visual {
     const target = typeof area === 'object' && 'target' in area
       ? await this.obs.resolveTarget(area.target, { signal }) : undefined
     const handle = await target?.locator.elementHandle({ timeout: 2000 })
+    if (target && !handle) fail('STALE_TARGET', 'locate', 'none', 'inspect')
     try {
       const geometry = await this.readGeometry()
       const { viewportW, viewportH, dpr } = geometry

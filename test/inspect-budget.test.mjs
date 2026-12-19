@@ -22,7 +22,7 @@ function collect(source, limit, cache = false) {
     const more = 'cur_' + String(pages.length).padStart(24, '0')
     const { wire, next } = packInspect(source, { limit, after, more, artifact }, position)
     const envelope = { ok: true, ...wire, after, ...(artifact && {
-      artifact: { ...artifact, sha256: 'b'.repeat(64), mime: 'application/json', bytes: bytes(wire) },
+      artifact: { ...artifact, sha256: 'b'.repeat(64), mime: 'application/json', bytes: bytes({ ...wire, after }) },
     }) }
     assert.ok(bytes(envelope) <= limit)
     validateReply('inspect', position ? { page: base.page, cursor: pages.at(-1).more } :
@@ -68,6 +68,49 @@ test('the final unit fits without a cursor, even at an exact single-byte boundar
   const exact = bytes({ ok: true, ...source, after })
   assert.equal(collect(source, exact).length, 1)
   assert.equal(collect(source, exact - 1).length, 2)
+})
+
+test('cached inspect includes the watermark across decimal byte-count boundaries', () => {
+  const source = { ...base, kind: 'text', text: 'x'.repeat(12000) }
+  for (const start of [1205, 10205]) {
+    for (let limit = start; limit < start + 30; limit++) {
+      const pages = collect(source, limit, true)
+      assert.equal(pages.map(p => p.text).join(''), source.text)
+    }
+  }
+})
+
+test('oversized insert fragments replace their live splice slot before the next insertion', () => {
+  const big = i => ({ ...node(i), name: unusual.repeat(130) + i })
+  const changes = [
+    { index: 3, remove: 2, insert: [big(1), node(2), big(3), big(4)] },
+    { index: 1, remove: 1, insert: [big(5), big(6), big(7), node(8)] },
+  ]
+  const pages = collect({ ...base, kind: 'diff', base: 'old', changes }, 1024, true)
+  const restored = ['a', 'b', 'c', 'd', 'e', 'f']
+  const fragments = new Map()
+  const completed = []
+  for (const p of pages) {
+    for (const h of p.changes) {
+      assert.equal(fragments.size, 0)
+      restored.splice(h.index, h.remove, ...h.insert)
+    }
+    for (const f of p.fragments ?? []) {
+      assert.equal(f.part, 'insert')
+      const prior = fragments.get(f.index) ?? ''
+      assert.equal(f.offset, prior.length)
+      if (f.last) {
+        const full = JSON.parse(prior + f.data)
+        assert.equal(restored[f.index]?.ref, full.ref)
+        restored[f.index] = full
+        fragments.delete(f.index)
+        completed.push(f.index)
+      } else fragments.set(f.index, prior + f.data)
+    }
+  }
+  assert.deepEqual(completed, [3, 3, 3, 1, 1, 1])
+  assert.equal(fragments.size, 0)
+  assert.deepEqual(restored, ['a', ...changes[1].insert, 'c', ...changes[0].insert, 'f'])
 })
 
 test('fragment offsets, identities and JSON round-trip are lossless for each oversized part', () => {

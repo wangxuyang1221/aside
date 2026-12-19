@@ -5,6 +5,40 @@ import { defaultSettings } from '../dist/policy.js'
 import { validateReply } from '../dist/server.js'
 import { Session } from '../dist/session.js'
 import { Visual } from '../dist/visual.js'
+import { guard } from '../dist/errors.js'
+
+test('daily read cleanup preserves cancellation but still rejects an unconfirmed success', async () => {
+  const session = new Session({ settings: defaultSettings, grants: [], replace: [] }, async () => [], validateReply)
+  try {
+    for (const cancel of [true, false]) {
+      const controller = new AbortController()
+      const calls = []
+      const bridge = {
+        async request(op, args) {
+          calls.push([op, args.effect])
+          if (op === 'action') return { key: 'auth' }
+          throw new Error('STALE_REF')
+        },
+      }
+      const worker = {
+        async run() {
+          if (cancel) controller.abort()
+          guard(controller.signal)
+          return { data: {} }
+        },
+      }
+      session.byPage.set('P', {
+        mode: 'daily', page: 'P', waiting: 0, queue: Promise.resolve(), worker,
+        task: { id: 'T', bridge, inflight: new Set() },
+      })
+      await assert.rejects(session.call({ name: 'inspect', args: { page: 'P' } }, controller.signal),
+        { message: cancel ? 'CANCELLED' : 'STALE_REF' })
+      assert.deepEqual(calls, [['action', undefined], ['complete', cancel ? 'none' : 'done']])
+    }
+  } finally {
+    await session.close()
+  }
+})
 
 test('attach replays a confirmed reservation refusal but keeps a lost claim reply uncertain', async () => {
   for (const [code, claimRejected, effect] of [['BUSY', true, 'none'], ['CONNECTION_LOST', false, 'unknown']]) {
@@ -56,6 +90,14 @@ function popup() {
   const obs = { page, stamp: 'D', document: () => 'D', focus: async () => undefined }
   return { visual: new Visual(obs), captures, viewport, obs }
 }
+
+test('a missing screenshot target handle fails before dispatch', async () => {
+  const { visual, captures, obs } = popup()
+  obs.resolveTarget = async () => ({ locator: { elementHandle: async () => null } })
+  await assert.rejects(visual.prepareScreenshot({ area: { target: '#gone' } }), e =>
+    e.fault.code === 'STALE_TARGET' && e.fault.stage === 'locate' && e.fault.effect === 'none')
+  assert.deepEqual(captures, [])
+})
 
 test('a fresh viewport resamples a resize once and exposes only the stable image for pointing', async () => {
   const { visual, captures } = popup()
