@@ -1036,7 +1036,7 @@ export class PageEngine {
 
   private async resolvePointerAim(
     aim: AnyTarget,
-    opts: { timeoutMs: number; signal: AbortSignal; wheel?: boolean },
+    opts: { timeoutMs: number; signal: AbortSignal; wheel?: boolean; hitTest?: boolean },
   ): Promise<{
     x: number
     y: number
@@ -1065,13 +1065,28 @@ export class PageEngine {
       signal: opts.signal,
     })
     await resolved.locator.scrollIntoViewIfNeeded({ timeout: Math.min(2000, opts.timeoutMs) }).catch(() => {})
+    if (!(await resolved.locator.isVisible().catch(() => false))) {
+      fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect', {
+        reason: 'pointer target is not visible before dispatch',
+      })
+    }
     const box = await resolved.locator.boundingBox({ timeout: Math.min(2000, opts.timeoutMs) }).catch(() => null)
     if (!box || box.width <= 0 || box.height <= 0) {
       fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect', { reason: 'target element has no visible box' })
     }
+    const x = box.x + box.width / 2
+    const y = box.y + box.height / 2
+    if (opts.hitTest) {
+      const hitOk = await this.hitTestMatchesLocator(resolved.locator, resolved.frame, x, y)
+      if (!hitOk) {
+        fail('GEOMETRY_CHANGED', 'locate', 'none', 'inspect', {
+          reason: 'pointer target is occluded before dispatch',
+        })
+      }
+    }
     return {
-      x: box.x + box.width / 2,
-      y: box.y + box.height / 2,
+      x,
+      y,
       locator: resolved.locator,
       resolved,
       dispose: async () => {},
@@ -2144,10 +2159,18 @@ export class PageEngine {
     }
 
     if ('drag' in gesture && 'to' in gesture) {
-      const from = await this.resolvePointerAim(gesture.drag as AnyTarget, { timeoutMs, signal: action.signal })
+      const from = await this.resolvePointerAim(gesture.drag as AnyTarget, {
+        timeoutMs,
+        signal: action.signal,
+        hitTest: true,
+      })
       let to: Awaited<ReturnType<PageEngine['resolvePointerAim']>> | undefined
       try {
-        to = await this.resolvePointerAim(gesture.to as AnyTarget, { timeoutMs, signal: action.signal })
+        to = await this.resolvePointerAim(gesture.to as AnyTarget, {
+          timeoutMs,
+          signal: action.signal,
+          hitTest: true,
+        })
         const steps = (gesture.steps as number | undefined) ?? 8
         await action.dispatch()
         // Use Playwright native dragTo when both ends are DOM locators in the SAME frame
