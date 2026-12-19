@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { inflateRawSync } from "node:zlib";
+import { join } from "node:path";
 import { key } from "./session.mjs";
 import { optional } from "./oracle/source.mjs";
 
@@ -78,10 +79,11 @@ async function network(s, h) {
     assert.ok(!(await p.read("routes")).rules.some(r => r.id === rule));
     assert.equal(await load(p), "Released");
   }
-  const hold = h.fixture.holdResponse("/parity-gate");
+  const before = h.fixture.gateHits();
   const active = await p.act("route", {
     rule: { glob: "**/parity-gate", response: { forward: true } },
   });
+  const hold = h.fixture.holdResponse("/parity-gate");
   let drain;
   try {
     await p.evaluate("() => { window.requestDone = fetch('/parity-gate').then(r => r.text()); return true }");
@@ -90,13 +92,74 @@ async function network(s, h) {
     const result = await Promise.race([drain.then(() => "early"), h.sleep(150).then(() => "blocked")]);
     assert.equal(result, "blocked", "Unroute returned before the forwarded response");
   } finally { hold.resume(); }
-  assert.equal((await drain).drained, 1);
+  const drained = await drain.finally(() => {
+    assert.equal(h.fixture.gateHits() - before, 1, "Duplicate forwarded request");
+  });
+  assert.equal(drained.drained, 1);
   assert.equal(await p.evaluate("() => window.requestDone"), "Released");
   for (const offline of [true, false]) {
     await p.act("offline", { offline });
     for (const page of [p, await peer()]) assert.equal(await load(page), offline ? "offline" : "Released");
   }
   await s.finish(a.task);
+}
+
+// Read element boundaries, so tags inside compressed frame bytes cannot stand
+// in for a Tracks entry, a Cluster or an actual block on the video track.
+function checkWebM(bytes) {
+  const vint = (at, id = false) => {
+    const width = Math.clz32(bytes[at]) - 23;
+    assert.ok(width <= (id ? 4 : 8) && at + width <= bytes.length, "Invalid EBML integer");
+    let value = id ? bytes[at] : bytes[at] & (255 >> width);
+    for (let i = 1; i < width; i++) value = value * 256 + bytes[at + i];
+    return { value, width };
+  };
+  function* elements(data) {
+    let pos = data.start;
+    while (pos < data.end) {
+      const id = vint(pos, true);
+      pos += id.width;
+      const size = vint(pos);
+      const start = pos + size.width;
+      const unknown = size.value === 2 ** (7 * size.width) - 1;
+      const end = unknown && id.value === 0x18538067 ? data.end : start + size.value;
+      assert.ok(start <= end && end <= data.end, "EBML element exceeds parent");
+      yield { id: id.value, start, end };
+      pos = end;
+    }
+  }
+  const child = (node, id) => {
+    const item = [...elements(node)].find(e => e.id === id);
+    assert.ok(item, "Missing WebM element " + id.toString(16));
+    return item;
+  };
+  const string = node => bytes.toString("ascii", node.start, node.end);
+  const uint = node => bytes.readUIntBE(node.start, node.end - node.start);
+  const file = { start: 0, end: bytes.length };
+  assert.equal(bytes.readUInt32BE(0), 0x1a45dfa3);
+  assert.equal(string(child(child(file, 0x1a45dfa3), 0x4282)), "webm");
+  const segment = child(file, 0x18538067);
+  const tracks = new Set();
+  for (const entry of elements(child(segment, 0x1654ae6b))) {
+    if (entry.id !== 0xae || uint(child(entry, 0x83)) !== 1) continue;
+    assert.match(string(child(entry, 0x86)), /^V_(VP8|VP9|AV1)$/);
+    const number = uint(child(entry, 0xd7));
+    assert.ok(number > 0);
+    tracks.add(number);
+  }
+  assert.ok(tracks.size, "No WebM video track");
+  let frames = 0;
+  for (const cluster of elements(segment)) {
+    if (cluster.id !== 0x1f43b675) continue;
+    for (const entry of elements(cluster)) {
+      if (entry.id !== 0xa3 && entry.id !== 0xa0) continue;
+      const block = entry.id === 0xa3 ? entry : child(entry, 0xa1);
+      const track = vint(block.start);
+      assert.ok(block.start + track.width + 3 < block.end, "Empty video block");
+      if (tracks.has(track.value)) frames++;
+    }
+  }
+  assert.ok(frames > 0, "No clustered WebM video frame");
 }
 
 export function checkRecording(tool, bytes) {
@@ -113,6 +176,7 @@ export function checkRecording(tool, bytes) {
       assert.equal(bytes.readUInt32LE(bytes.readUInt32LE(cursor + 42)), 0x04034b50);
       const len = bytes.readUInt16LE(cursor + 28);
       const name = bytes.toString("utf8", cursor + 46, cursor + 46 + len);
+      assert.doesNotMatch(name, /(?:^|\/)(?:screenshots?|snapshots?)(?:\/|\.)|\.(?:jpe?g|png|webp)$/i);
       if (name.endsWith(".trace")) {
         const header = bytes.readUInt32LE(cursor + 42);
         const start = header + 30 + bytes.readUInt16LE(header + 26) + bytes.readUInt16LE(header + 28);
@@ -120,7 +184,11 @@ export function checkRecording(tool, bytes) {
         const data = bytes.readUInt16LE(cursor + 10) === 0 ? stored : inflateRawSync(stored, { maxOutputLength: 16 << 20 });
         assert.equal(data.length, bytes.readUInt32LE(cursor + 24));
         for (const line of data.toString().split("\n").filter(Boolean)) {
-          assert.equal(typeof JSON.parse(line).type, "string");
+          const event = JSON.parse(line);
+          assert.equal(typeof event.type, "string");
+          assert.ok(!["screencast-frame", "frame-snapshot", "resource-snapshot"].includes(event.type),
+            "Default trace captured a screenshot or snapshot");
+          assert.ok(!event.options?.screenshots && !event.options?.snapshots);
           traceEvents++;
         }
       }
@@ -128,24 +196,39 @@ export function checkRecording(tool, bytes) {
     }
     assert.equal(cursor, end);
     assert.ok(traceEvents > 1, "Missing trace events");
-  } else {
-    assert.equal(bytes.readUInt32BE(0), 0x1a45dfa3);
-    assert.ok(bytes.subarray(0, 128).includes("webm"));
-    assert.ok(bytes.includes(Buffer.from("1f43b675", "hex")), "Missing video cluster");
-    assert.match(bytes.toString("latin1"), /V_(VP8|VP9|AV1)/);
-  }
+  } else checkWebM(bytes);
+}
+
+// Probe the same Playwright installation outside Aside. An arbitrary startup
+// error or a working encoder invalidates an UNSUPPORTED result.
+async function verifyUnavailable(h) {
+  const browser = await h.resolvePlaywright().chromium.launch({
+    executablePath: h.chromiumExecutable || undefined, chromiumSandbox: true,
+  });
+  try {
+    const page = await browser.newPage();
+    if (!page.screencast?.start) return;
+    await assert.rejects(page.screencast.start({ path: join(h.scratch, "encoder.webm") }),
+      /(?:executable (?:doesn't exist|not found)|ENOENT|EACCES).*ffmpeg|ffmpeg.*(?:ENOENT|EACCES|not found)/i);
+  } finally { await browser.close(); }
 }
 
 const capture = tool => async (s, h) => {
   const lease = await s.open({ url: url(h) });
   const p = s.member(lease);
   const action = tool === "video" ? { start: true, format: "webm" } : { start: true };
+  const confidential = await s.open({ url: { grant: "private-page" } });
+  const denied = await s.error(tool, { key: key(), page: confidential.page, action }, "CONFIDENTIAL");
+  assert.equal(denied.effect, "none");
+  assert.ok(!denied.artifact && !denied.recording);
+  await s.finish(confidential.task);
   const start = await s.raw(tool, { key: key(), page: lease.page, action });
   if (!start.ok) {
     assert.equal(tool, "video");
-    assert.equal(start.code, "UNSUPPORTED");
+    assert.equal(start.code, "UNSUPPORTED", JSON.stringify({ code: start.code, stage: start.stage }));
     assert.equal(start.effect, "none");
-    assert.ok(!start.artifact);
+    assert.ok(!start.artifact && !start.recording);
+    await verifyUnavailable(h);
     await s.finish(lease.task);
     return "WebM encoder unavailable, UNSUPPORTED";
   }

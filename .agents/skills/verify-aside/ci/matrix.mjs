@@ -22,6 +22,18 @@ export function validate(plan) {
     for (const name of row.cases) assert.ok(names.includes(name), row.id + " has an unknown case");
   }
   for (const name of names) assert.ok(plan.rows.some(row => row.cases.includes(name)), "Unmapped case " + name);
+  const mandatory = {
+    R5: ["isolated-race-replay", "isolated-stop-fence", "attached-stop-in-flight",
+      "attached-cross-connection-and-review", "attached-two-profiles-and-revoke"],
+    G4: ["attached-stop-in-flight", "attached-cross-connection-and-review"],
+    V1: ["optional-trace", "optional-video"],
+    C2: ["optional-network-scopes"],
+  };
+  const all = plan.suites.find(s => s.mode === "all").cases;
+  for (const [id, cases] of Object.entries(mandatory)) {
+    const row = plan.rows.find(r => r.id === id);
+    for (const name of cases) assert.ok(all.includes(name) && row.cases.includes(name), id + " missing " + name);
+  }
   for (const group of plan.lab) {
     assert.ok(expected.includes(group.id) && plan.platforms.includes(group.platform));
     assert.ok(["stable", "cft"].includes(group.browser) && ["preview", "supported"].includes(group.tier));
@@ -45,7 +57,7 @@ const { aside, playwright } = JSON.parse(readFileSync(new URL("../contracts.json
 assert.equal(aside.version, contractVersion);
 const tools = new Set([...Object.values(aside.packages).flat(), ...Object.keys(playwright)]);
 const faults = new Set(`
-KEY_CONFLICT STALE_PAGE STALE_TAB IMAGE_CHANGED STALE_TARGET STALE_PROOF PROTECTED HUMAN_ACTIVE
+CRASHED CONFIDENTIAL KEY_CONFLICT STALE_PAGE STALE_TAB IMAGE_CHANGED STALE_TARGET STALE_PROOF PROTECTED HUMAN_ACTIVE
 NOT_RETURNED UNRESOLVED PROMPT STALE_PROMPT STOPPED INVALID_EXPECT UNBALANCED SCRIPT_ERROR ENCODE_FAILED
 ORIGIN_UNCONFIRMED UNSUPPORTED NO_PROFILE OFFLINE TIMEOUT SCOPE_UNAVAILABLE REVOKED DOCUMENT_CHANGED
 ATTACH_FAILED BRIDGE_BUSY BRIDGE_ERROR BROWSER_UNAVAILABLE BUSY CANCELLED CAPACITY COLLAPSED
@@ -166,7 +178,7 @@ export function parseSuite(suite, output, exitCode) {
   const clean = doctor ? lines.includes("doctor cleanup lingering=0") :
     lines.some(line => /^cleanup ok \(tracked_pids=\d+, lingering=0\)/.test(line));
   const race = suite.mode !== "all" || lines.some(line =>
-    /^ok isolated-race-replay .*schedules=100 observed_clicks=100/.test(line));
+    /^ok isolated-race-replay \(\d+ms\) \[schedules=100 observed_clicks=100 interrupted=20\]$/.test(line));
   const complete = cases.length === suite.cases.length && suite.cases.every(name => cases.includes(name));
   const passed = exitCode === 0 && clean && complete && portsReleased && race && !failures.length;
   if (!passed && !errors.length) {

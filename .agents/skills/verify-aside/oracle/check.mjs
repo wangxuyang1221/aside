@@ -297,4 +297,3 @@ export function check(){
  return {...stats,paired:casesAfter.length,violations:casesAfter.filter(t=>t[3]).length}
 }
 if(process.argv[1]&&fs.realpathSync(process.argv[1])===fileURLToPath(import.meta.url))console.log(check())
-

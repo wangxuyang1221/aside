@@ -162,6 +162,9 @@ test("the reviewed ledger binds all 71 promises to known cases", () => {
   changed.rows.pop();
   assert.throws(() => validate(changed));
   assert.equal(matrix.rows.length, 71);
+  const incomplete = structuredClone(matrix);
+  incomplete.rows.find(r => r.id === "R5").cases = ["isolated-race-replay"];
+  assert.throws(() => validate(incomplete), /R5 missing/);
   const supported = labRequirements("supported");
   assert.equal(supported.filter(row => row.platform === "windows" && row.variant.startsWith("dpi-")).length, 8);
 });
@@ -338,7 +341,7 @@ test("all CI modes require exactly their own case set and cleanup evidence", () 
     const doctor = suite.mode === "doctor";
     const lines = doctor ? ["ok stdio: 0.6.0-alpha discovery pid=42", "doctor cleanup lingering=0"] : [
       ...suite.cases.map(name => "ok " + name + " (1ms)" +
-        (name === "isolated-race-replay" ? " [schedules=100 observed_clicks=100]" : "")),
+        (name === "isolated-race-replay" ? " [schedules=100 observed_clicks=100 interrupted=20]" : "")),
       "fixture pid=42 loopback port=2222", "fixture released port=2222", "cleanup ok (tracked_pids=8, lingering=0)",
     ];
     const log = lines.join("\r\n");
@@ -346,7 +349,9 @@ test("all CI modes require exactly their own case set and cleanup evidence", () 
     for (const broken of [lines.slice(1), lines.slice(0, -1), [...lines, lines[0]]])
       assert.equal(parseSuite(suite, broken.join("\n"), 0).result, "fail");
     if (!doctor) assert.equal(parseSuite(suite, log + "\nok extra (1ms)", 0).result, "fail");
-    if (suite.mode === "all")
+    if (suite.mode === "all") {
       assert.equal(parseSuite(suite, log.replace("observed_clicks=100", "observed_clicks=99"), 0).result, "fail");
+      assert.equal(parseSuite(suite, log.replace(" interrupted=20", ""), 0).result, "fail");
+    }
   }
 });

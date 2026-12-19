@@ -41,12 +41,12 @@ export function session(client, root) {
   return { client, root, ok, error, raw, write, open, member, finish, bytes, publish };
 }
 
-export async function isolated(h, test, env = {}) {
+export async function isolated(h, test, env = {}, grants = []) {
   const home = h.makeAsideHome(h.scratch, key().slice(0, 8));
   const workspace = join(home, "files");
   mkdirSync(workspace);
   const root = realpathSync(workspace);
-  const client = new h.McpClient(home, h.tracker, h.cliPath, { root, cwd: root, env, policy: { roots: [root] } });
+  const client = new h.McpClient(home, h.tracker, h.cliPath, { root, cwd: root, env, policy: { roots: [root], grants } });
   try {
     await client.initialize();
     return await test(session(client, root), h);

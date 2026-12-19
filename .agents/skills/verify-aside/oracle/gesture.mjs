@@ -66,4 +66,3 @@ export function step(previous,input,defect=''){
  }
  return finish()
 }
-

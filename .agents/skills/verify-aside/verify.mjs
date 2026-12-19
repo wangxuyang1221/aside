@@ -7,7 +7,7 @@ import { grantFixture, runReliability, sentinel, gatePage } from "./reliability.
 import { parityPage } from "./parity.mjs";
 import { runScenarios, favoritesList, videoFixture } from "./attached.mjs";
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { checkWire } from "./native-wire.mjs";
 import { tmpdir } from "node:os";
 import { aliveWindows, checkListeners, checkSetupRejection, checkNativeBuild, desktopEvents, compileObserver, installWindows, nativeHosts, observeChild, stateHome,
@@ -439,16 +439,20 @@ function renderCrossSiteFrameHtml() {
 </html>`;
 }
 
-async function startFixtureServer() {
+export async function startFixtureServer() {
   let port = 0;
   let crossSiteFrameHits = 0;
   let confirmations = 0;
-  let heldResponse, video;
+  let heldResponse, video, gateHits = 0;
+  const gestures = [];
   const staticRoutes = new Map([
     ["/desk", () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Aside Desk</title></head><body><h1>Aside Desk</h1><input aria-label="Desk note" value="desk"></body></html>`],
     ["/parity", () => parityPage],
     ["/grant", () => grantFixture],
     ["/gates", () => gatePage],
+    ["/pointermove", () => "ok"],
+    ["/pointerdown", () => "ok"],
+    ["/click", () => "ok"],
     ["/pages", () => "<title>Pagination</title>" + Array.from({ length: 1800 }, (_, n) => "<button>Row " + n + "</button>").join("")],
     ["/parity-gate", () => "Released"],
     ["/parity-receipt", () => "Shipment accepted"],
@@ -577,8 +581,10 @@ async function startFixtureServer() {
       return;
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    if (pathname === "/parity-gate") gateHits++;
+    if (["/pointermove", "/pointerdown", "/click"].includes(pathname)) gestures.push(pathname);
     if (heldResponse?.path === pathname) {
-      heldResponse.send = () => res.end(builder());
+      heldResponse.queue.push(() => res.end(builder()));
     } else res.end(builder());
   };
 
@@ -623,14 +629,17 @@ async function startFixtureServer() {
     getCrossSiteFrameHits: () => crossSiteFrameHits,
     confirmations: () => confirmations,
     setRecording(bytes) { video = bytes; },
+    gateHits: () => gateHits,
+    gestures: () => gestures.slice(),
     holdResponse(path) {
-      const held = heldResponse = { path };
+      assert.ok(!heldResponse, "A response gate is already active");
+      const held = heldResponse = { path, queue: [] };
       return {
-        pending: () => !!held.send,
+        pending: () => held.queue.length > 0,
         resume() {
           if (heldResponse !== held) return;
           heldResponse = undefined;
-          held.send?.();
+          for (const send of held.queue.splice(0)) send();
         },
       };
     },
@@ -1096,6 +1105,11 @@ function makeAsideHome(root, name) {
 
 const selectedCase = process.argv.slice(2).find(arg => arg.startsWith("--case="))?.slice(7);
 let matched = false;
+export function diagnosticText(error) {
+  return String(error?.message ?? error).replaceAll(repoRoot, "<repo>")
+    .replace(/(?:[A-Za-z]:[\\/]+Users[\\/]+|\/Users\/)[^\\/\r\n"']+/gi, "<home>");
+}
+
 async function runCase(name, fn) {
   if (selectedCase && name !== selectedCase) return true;
   matched = true;
@@ -1109,7 +1123,7 @@ async function runCase(name, fn) {
     const elapsed = Date.now() - startedAt;
     const detail = name === "parity-attached" && error?.drag ?
       (error.kind === "mcp-timeout" ? "P21 drag timed out" : "P21 drag failed") :
-      String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
+      diagnosticText(error);
     console.error(`DIAG ${JSON.stringify(caseDiagnostic(error))}\nFAIL ${name} (${elapsed}ms): ${detail}`);
     return false;
   }
@@ -1119,7 +1133,7 @@ async function runDefaultSuite(tracker, fixture) {
   const scratch = makeTempRoot(tracker);
   const home = makeAsideHome(scratch, "stdio");
   const h = { tracker, fixture, home, scratch, makeAsideHome, extractRef, nextOp, waitUntil, sleep, McpClient, cliPath,
-    runCase, listDescendantProcesses, isBrowserProcess, waitForPidsExit };
+    runCase, listDescendantProcesses, isBrowserProcess, waitForPidsExit, resolvePlaywright, chromiumExecutable };
   let passed = await runCase("stdio-tools-and-legacy-reject", () => verifyStdio(h));
   if (windows && (process.argv.includes("--all") || selectedCase === "windows-setup-guard")) {
     if (selectedCase) return runCase(selectedCase, () => checkSetupRejection(cliPath, scratch));
@@ -1441,7 +1455,7 @@ async function runAttachedSuite(tracker, fixture, { headed, watch, core, extra }
 
   const scenarios = {
     ...profile, headed, profileId, listDescendantProcesses, fixture, tracker, asideHome, scratch, watch,
-    launchProfile, setupProfile, pairViaPopup, capturePanel, McpClient,
+    launchProfile, setupProfile, pairViaPopup, capturePanel, McpClient, secondProfileDir: join(scratch, "chrome-peer"),
     runCase, verify, sleep, waitUntil, findAll, nextOp, extractRef, getTabInfo, getGroupInfo,
     getWindowInfo, openTrackedTab, readPageState,
   };
@@ -1604,7 +1618,7 @@ async function main() {
       ok = (await runAttachedSuite(tracker, fixture, { headed, watch })) && ok;
     }
   } catch (error) {
-    const detail = String(error?.message ?? error).replaceAll(repoRoot, "<repo>").replace(/\/Users\/[^/]+\//g, "<home>/");
+    const detail = diagnosticText(error);
     console.error(`FAIL setup: ${detail}`);
     ok = false;
   } finally {
@@ -1624,9 +1638,11 @@ async function main() {
   process.exit(ok ? 0 : 1);
 }
 
-if (windows) {
-  const observerDir = mkdtempSync(join(tempBase, "aside-observer-"));
-  process.once("exit", () => rmSync(observerDir, { recursive: true, force: true, maxRetries: 4 }));
-  compileObserver(observerDir);
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  if (windows) {
+    const observerDir = mkdtempSync(join(tempBase, "aside-observer-"));
+    process.once("exit", () => rmSync(observerDir, { recursive: true, force: true, maxRetries: 4 }));
+    compileObserver(observerDir);
+  }
+  await main();
 }
-await main();

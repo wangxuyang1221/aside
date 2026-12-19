@@ -7,7 +7,7 @@
 ## Ownership and stop
 
 - `isolated-intent-ownership` 使用 key 和 receipt 分别核查完整原调用、异参和无 expect 的结果。两个任务使用相同的操作键时，不带归属的查询必须拒绝歧义。
-- `isolated-race-replay` 在同一前驱票上争用两个键。用已确认的原请求重读结果，核对 100 轮页面处理器与窗口早期可信事件计数。
+- `isolated-race-replay` 在同一前驱票上排列第二次点击、填写、原键重放和异参冲突，改变成功回包前后的请求分布。100 种调度须恰好产生 100 对可信按下和点击，草稿保持为空。另在独立任务的移动和按下事件中各扣留 10 次响应，停止后不得派发下一步。
 - `isolated-fill-prefix` 在第一项输入后替换下一节点，核对成功前缀、失败位置、后缀和回执。离线控制同时核对 uncertainIndex 及其与 failedIndex 的互斥。
 - `isolated-prompt-identity` 连续应答两个提示并试用过期 ID。选择、取消和清空分别检查文件列表。
 - `isolated-context-boundaries` 核对同任务缺省共享、fresh、same 和命名 Context，终止该任务的浏览器后验证另一任务仍能点击。
@@ -16,4 +16,4 @@
 
 ## Optional packages
 
-`optional-config-verify-pdf` 核对包、真假断言、定位器及 PDF 页面。`optional-storage-restore` 向新空白 Context 恢复存储和 Cookie。`optional-network-scopes` 核对规则作用域、命中、撤销和离线恢复。`optional-trace` 与 `optional-video` 检查 ZIP 目录、解压追踪事件，并通过回环页解码 WebM 视频帧，重启录制后测试任务停止。视频编码不可用时只接受明确的 UNSUPPORTED 和无效果回包。完整解码质量另行验收。
+`optional-config-verify-pdf` 核对包、真假断言、定位器及 PDF 页面。`optional-storage-restore` 向新空白 Context 恢复存储和 Cookie。`optional-network-scopes` 核对规则作用域、命中、撤销和离线恢复。`optional-trace` 与 `optional-video` 先验证通过 URL 授权打开的保密页拒绝录制。默认追踪 ZIP 的目录与事件不得包含截图或快照。WebM 须具备视频轨和对应的非空帧块，并通过回环页解码，重启录制后测试任务停止。只有独立 Playwright 探测确认编码不可用时才接受无效果的 UNSUPPORTED 回包。

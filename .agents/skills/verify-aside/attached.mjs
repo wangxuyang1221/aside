@@ -176,14 +176,16 @@ async function edits(h, s) {
     assert.equal(failure.effect, "none");
     assert.equal(await value(), before);
     if (target === "erased") {
+      // Keep the empty-field guard independent of the subsequent foreground takeover.
+      await p.page.bringToFront();
       const row = (await s.ok("status", { task })).members.find(r => r.item === item);
       const review = failure.review ?? row.review;
       assert.ok(review);
-      await s.error("review", { task, item, key: key(), review: key() });
+      await s.error("review", { task, item, key: key(), review: key() }, "STALE_REF");
+      await h.sw.evaluate(id => chrome.tabs.update(id, { active: true }), h.deskTabId);
       await s.ok("inspect", { page: row.page ?? failure.page ?? page });
-      const result = await s.raw("review", { task, item, key: key(), review });
-      if (result.ok) assert.notEqual(result.page, page);
-      else assert.ok(["HUMAN_ACTIVE", "NOT_RETURNED", "UNRESOLVED"].includes(result.code));
+      const result = await s.write("review", { task, item, review });
+      assert.notEqual(result.page, page);
     }
     await s.ok("stop", { task });
     assert.equal(await value(), before);
@@ -345,6 +347,154 @@ async function popup(h, s) {
   await s.finish(task);
 }
 
+async function panelFor({ context, extId }) {
+  const panel = await context.newPage();
+  await panel.goto("chrome-extension://" + extId + "/popup.html");
+  await panel.locator("#controls").waitFor({ timeout: 5000 });
+  return panel;
+}
+
+async function stopInFlight(h, s) {
+  for (const extension of [false, true]) {
+    const p = await borrow(h, s);
+    const { task, page } = p.lease;
+    const original = await p.page.evaluate(() => documentToken);
+    const panel = extension && await panelFor(h);
+    const stop = panel && panel.getByRole("button", { name: "Stop Tab " + p.tabId, exact: true });
+    if (stop) await stop.waitFor({ timeout: 5000 });
+    // Hold only the reply to a real move. An independent stop must finish
+    // while the writer is still waiting, before any press reaches Chrome.
+    await h.sw.evaluate(id => {
+      const api = chrome.debugger;
+      const send = api.sendCommand;
+      const events = [];
+      globalThis.moveProbe = { events, restore() {
+        api.sendCommand = send;
+        this.resume?.();
+        delete globalThis.moveProbe;
+      } };
+      api.sendCommand = function(source, method, ...params) {
+        if (source.tabId !== id || !method.startsWith("Input.")) return send.call(api, source, method, ...params);
+        const kind = method === "Input.dispatchMouseEvent" ? params[0].type : method;
+        events.push(kind);
+        const result = send.call(api, source, method, ...params);
+        if (events.length !== 1 || kind !== "mouseMoved") return result;
+        return result.then(value => new Promise(resolve => { moveProbe.resume = () => resolve(value); }));
+      };
+    }, p.tabId);
+    const args = { key: key(), page, target: "#pay" };
+    const pending = s.raw("click", args);
+    pending.catch(() => {});
+    try {
+      await h.waitUntil(() => h.sw.evaluate(() => !!moveProbe.resume), 5000, 20, "No mouse move");
+      if (panel) {
+        await stop.click({ timeout: 3000 });
+        await panel.getByText("Stopped Tab " + p.tabId, { exact: true }).waitFor({ timeout: 3000 });
+      } else {
+        const halted = await s.ok("stop", { task }, 3000);
+        assert.ok(halted.report.pages.some(r => r.item === p.lease.item && r.retained && r.detached));
+      }
+      await h.sw.evaluate(() => moveProbe.resume());
+      const result = await pending;
+      assert.ok(!result.ok && result.effect === "unknown");
+      const outcome = await s.ok("outcome", { key: args.key, expect: { tool: "click", args } });
+      assert.equal(outcome.match, "same");
+      assert.equal(outcome.operation.effect, "unknown");
+      const refused = await s.error("click", { ...args, key: key() });
+      assert.equal(refused.effect, "none");
+      assert.deepEqual(await h.sw.evaluate(() => moveProbe.events), ["mouseMoved"]);
+      assert.deepEqual(await p.page.evaluate(() => [documentToken, early, saved]), [original, [], 0]);
+    } finally {
+      await h.sw.evaluate(() => moveProbe.restore());
+      if (panel) await panel.close();
+    }
+  }
+}
+
+async function crossConnection(h, s) {
+  const peer = new h.McpClient(h.asideHome, h.tracker);
+  try {
+    await peer.initialize();
+    const target = await h.openTrackedTab(h.context, h.sw, h.fixture.baseUrl + "/gates", { activateDeskId: h.deskTabId });
+    const clients = [s, session(peer)];
+    const tabs = await Promise.all(clients.map(async c => (await h.findAll(c.client)).tabs
+      .find(t => t.tabId === target.tabId && t.profile === h.profileId).tab));
+    const claims = await Promise.all(clients.map((c, i) => c.raw("attach", { key: key(), tab: tabs[i] })));
+    const win = claims.findIndex(r => r.ok);
+    assert.ok(win >= 0);
+    assert.equal(claims[1 - win].code, "BUSY");
+    const owner = clients[win];
+    const { task, item, page } = claims[win];
+    assert.equal(claims[win].tabId, target.tabId);
+    await target.page.bringToFront();
+    await target.page.locator("#draft").fill("human");
+    assert.ok(await target.page.evaluate(() => early.some(([type, id]) => type === "input" && id === "draft")));
+    const state = await owner.ok("status", { task });
+    const row = state.members.find(m => m.item === item);
+    assert.ok(row.review);
+    const blocked = await owner.error("click", { key: key(), page, target: "#pay" }, "HUMAN_ACTIVE");
+    assert.equal(blocked.effect, "none");
+    const review = () => ({ key: key(), task, item, review: row.review });
+    await owner.error("review", review(), "NOT_RETURNED");
+    // The human observer explicitly returns control by switching back to the desk.
+    await h.sw.evaluate(id => chrome.tabs.update(id, { active: true }), h.deskTabId);
+    assert.ok((await h.getTabInfo(h.sw, h.deskTabId)).active);
+    assert.ok(!(await h.getTabInfo(h.sw, target.tabId)).active);
+    await owner.error("review", review(), "NOT_RETURNED");
+    await owner.ok("inspect", { page: row.page });
+    const resumed = await owner.ok("review", review());
+    assert.notEqual(resumed.page, page);
+    const confirmed = await owner.write("click", { page: resumed.page, target: "#pay" });
+    assert.deepEqual(await target.page.evaluate(() => [draft.value, saved]), ["human", 1]);
+    const uncertain = await owner.error("click", { page: confirmed.page, key: key(), target: "#occlude" });
+    assert.equal(uncertain.effect, "unknown");
+    await owner.error("review", review(), "UNRESOLVED");
+    await owner.ok("stop", { task });
+    await owner.error("review", review(), "STOPPED");
+    assert.deepEqual(await target.page.evaluate(() => [draft.value, saved]), ["human", 1]);
+  } finally { await peer.close(); }
+}
+
+async function profiles(h, s) {
+  const userDataDir = h.secondProfileDir;
+  const { pairingCode } = h.setupProfile(userDataDir, h.asideHome);
+  const other = await h.launchProfile(h.tracker, h.fixture, { userDataDir, asideHome: h.asideHome, headed: false });
+  try {
+    const { deskRow } = await h.pairViaPopup(other.context, other.extId, pairingCode, s.client,
+      other.deskTabId, other.sw, 6, h.profileId);
+    const profileId = deskRow.profile;
+    assert.notEqual(profileId, h.profileId);
+    const inventory = await h.findAll(s.client);
+    assert.deepEqual(inventory.coverage.filter(p => p.online).map(p => p.profile).sort(), [profileId, h.profileId].sort());
+    if (windows) verifyDoctor([h.profileId, profileId]);
+    const a = await borrow(h, s);
+    const b = await borrow({ ...h, ...other, profileId }, s);
+    const panel = await panelFor(other);
+    // The access switch is per profile. Revoking the installation invalidates both pairings.
+    await panel.locator("#access").click();
+    await panel.locator("#pause").click({ timeout: 3000 });
+    await h.waitUntil(async () => (await h.findAll(s.client)).coverage.some(p =>
+      p.profile === profileId && p.reason === "PAUSED"), 6000, 100, "Profile access remained enabled");
+    const denied = async p => {
+      const fault = await s.error("click", { key: key(), page: p.current.page, target: "#pay" });
+      assert.equal(fault.effect, "none");
+    };
+    await denied(b);
+    await a.act("click", { target: "#pay" });
+    assert.equal(await a.page.evaluate(() => saved), 1);
+    assert.equal(await b.page.evaluate(() => saved), 0);
+    await panel.locator("#profileTab").click();
+    await panel.locator("#review").click();
+    assert.ok(await panel.locator("#revoke").isDisabled());
+    await panel.locator("#ack").check();
+    await panel.locator("#revoke").click();
+    await h.waitUntil(async () => !(await h.findAll(s.client)).tabs.length, 8000, 100, "Revoked inventory remained visible");
+    await denied(a);
+    assert.equal(await a.page.evaluate(() => saved), 1);
+    assert.equal(await b.page.evaluate(() => saved), 0);
+  } finally { await other.context.close(); }
+}
+
 async function watch(h, s) {
   const target = await h.openTrackedTab(h.context, h.sw, h.fixture.baseUrl + "/video/beta");
   const tab = (await h.findAll(s.client)).tabs.find(t => t.tabId === target.tabId).tab;
@@ -374,6 +524,9 @@ export const attachedCases = {
   "attached-beforeunload-late-close": lateClose,
   "attached-native-delivery": delivery,
   "attached-popup-origin": popup,
+  "attached-stop-in-flight": stopInFlight,
+  "attached-cross-connection-and-review": crossConnection,
+  "attached-two-profiles-and-revoke": profiles,
 };
 export async function runScenarios(h) {
   const s = session(h.client);

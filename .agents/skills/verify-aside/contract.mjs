@@ -62,7 +62,14 @@ export function checkResponse(name, args, result, version) {
   }
   postconditions(name, args, body);
   reviewResponse(name, args, body);
-  if (!body.ok || name !== "screenshot" || args.inline === false) assert.equal(blocks.length, 0);
+  if (version !== "2024-11-05" && ["export_file", "download"].includes(name) && body.ok && body.artifact?.uri) {
+    assert.ok(blocks.length <= 1);
+    for (const block of blocks) {
+      assert.equal(block.type, "resource_link");
+      assert.equal(block.uri, body.artifact.uri);
+      assert.ok(typeof block.name === "string" && block.name.length > 0);
+    }
+  } else if (!body.ok || name !== "screenshot" || args.inline === false) assert.equal(blocks.length, 0);
   else {
     if (args.inline) assert.equal(blocks.length, 1);
     assert.ok(blocks.length <= 1 && body.width && body.height);

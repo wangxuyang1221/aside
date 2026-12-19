@@ -104,6 +104,17 @@ for (const type of ['pointerdown','click','input'])
 <input id="files" type="file" hidden>
 <a href="/sample.txt" download id="file">Download sample</a><a href="/doc">Notes</a>
 <script>
+if (location.search === "?observe") {
+  for (const type of ["pointermove", "pointerdown", "click"]) {
+    pay.addEventListener(type, event => {
+      if (!event.isTrusted) return;
+      // The server can hold the event before Chrome acknowledges the CDP command.
+      const xhr = new XMLHttpRequest();
+      xhr.open("GET", "/" + type, false);
+      xhr.send();
+    });
+  }
+}
 occlude.addEventListener('pointermove', () => {
   const cover = document.createElement('div');
   cover.id = 'cover';
@@ -157,35 +168,91 @@ async function ownership(s, h) {
   await s.finish(task);
 }
 
+async function interruptClick(s, h, phase) {
+  const { page, task } = await s.open({ url: gates(h) + "?observe" });
+  const args = { key: key(), page, target: "#pay" };
+  const before = h.fixture.gestures().length;
+  const gate = h.fixture.holdResponse(phase);
+  const pending = s.raw("click", args);
+  pending.catch(() => {});
+  try {
+    await h.waitUntil(gate.pending, 5000, 10, "Missing gesture " + phase);
+    await s.ok("stop", { task }, 4000);
+  } finally { gate.resume(); }
+  const result = await pending;
+  assert.ok(!result.ok && result.effect === "unknown");
+  const lookup = await s.ok("outcome", { key: args.key, expect: { tool: "click", args } });
+  assert.equal(lookup.match, "same");
+  assert.equal(lookup.operation.effect, "unknown");
+  assert.equal((await s.error("click", { ...args, key: key() })).effect, "none");
+  assert.deepEqual(h.fixture.gestures().slice(before),
+    phase === "/pointermove" ? [phase] : ["/pointermove", phase]);
+}
+
+// 24 orderings x 5 boundaries. The first wave races the original, the
+// second observes the committed predecessor. The pair repeats after 120 seeds.
+export function schedule(n) {
+  const choices = ["rival", "fill", "replay", "conflict"];
+  const order = [];
+  let rank = (n - 1) % 24;
+  while (choices.length) {
+    const i = rank % choices.length;
+    rank = Math.floor(rank / choices.length);
+    order.push(choices.splice(i, 1)[0]);
+  }
+  const phase = n % 10 === 0 ? "/pointerdown" : n % 10 === 5 ? "/pointermove" : undefined;
+  return { order, split: n % 5, phase };
+}
+
 async function race(s, h) {
   const p = await s.open({ url: gates(h) });
-  const seed = Number(process.env.ASIDE_RACE_SEED);
-  const seeds = seed ? [seed] : Array.from({ length: 100 }, (_, i) => i + 1);
+  const seed = process.env.ASIDE_RACE_SEED;
+  if (seed !== undefined) assert.match(seed, /^(?:[1-9]\d?|100)$/);
+  const seeds = seed ? [Number(seed)] : Array.from({ length: 100 }, (_, i) => i + 1);
+  let stops = 0;
   for (const n of seeds) {
+    const { order, split, phase } = schedule(n);
     try {
-      const a = { page: p.page, target: "#pay", key: key() };
-      const b = { ...a, key: key() };
-      const calls = n % 2 ? [a, b] : [b, a];
-      const first = s.raw("click", calls[0]);
-      if (n % 5) await h.sleep(n % 5);
-      const results = await Promise.all([first, s.raw("click", calls[1])]);
-      assert.equal(results.filter(r => r.ok).length, 1);
-      const win = results.findIndex(r => r.ok);
-      const loser = results[1 - win];
-      assert.equal(loser.effect, "none");
-      assert.ok(["STALE_PAGE", "BUSY"].includes(loser.code));
-      sameResponse(results[win], await s.ok("click", calls[win]));
-      p.page = results[win].page;
+      const args = { page: p.page, target: "#pay", key: key() };
+      const calls = {
+        rival: ["click", { ...args, key: key() }],
+        fill: ["fill", { page: p.page, key: key(), target: "#draft", value: "wrong" }],
+        replay: ["click", args],
+        conflict: ["click", { ...args, target: "#other" }],
+      };
+      const issue = kind => s.raw(...calls[kind]);
+      const [original, ...early] = await Promise.all([s.ok("click", args), ...order.slice(0, split).map(issue)]);
+      const results = early.concat(await Promise.all(order.slice(split).map(issue)));
+      for (const [i, kind] of order.entries()) {
+        const r = results[i];
+        if (kind === "replay" && r.ok) sameResponse(original, r);
+        else {
+          assert.equal(r.effect, "none");
+          if (kind === "replay") {
+            assert.ok(i < split);
+            assert.equal(r.code, "BUSY");
+            assert.equal(r.receipt, original.receipt);
+          } else if (kind === "conflict") assert.equal(r.code, "KEY_CONFLICT");
+          else assert.ok(r.code === "STALE_PAGE" || (i < split && r.code === "BUSY"));
+        }
+      }
+      sameResponse(original, await s.ok("click", args));
+      p.page = original.page;
+      if (phase) {
+        await interruptClick(s, h, phase);
+        stops++;
+      }
     } catch (error) {
       console.error("ASIDE_RACE_SEED=" + n);
       throw error;
     }
   }
-  const [saved, observed] = await s.member(p).evaluate("() => [saved, early.filter(e => e[0] === 'click').length]");
-  assert.equal(observed, seeds.length);
+  const [saved, events, draft] = await s.member(p).evaluate("() => [saved, early, draft.value]");
+  assert.deepEqual(events, seeds.flatMap(() => [["pointerdown", "pay"], ["click", "pay"]]));
   assert.equal(saved, seeds.length);
+  assert.equal(draft, "");
   await s.finish(p.task);
-  return "schedules=" + seeds.length + " observed_clicks=" + observed;
+  return "schedules=" + seeds.length + " observed_clicks=" + saved + " interrupted=" + stops;
 }
 
 async function prefix(s, h) {
@@ -309,7 +376,11 @@ export async function runReliability(h) {
   let passed = await h.runCase("isolated-policy-and-files", () => policyBoundary(h));
   for (const [name, test] of Object.entries({ ...reliabilityCases, ...optionalCases })) {
     const env = name in optionalCases ? { ASIDE_ENABLE: packages } : {};
-    passed = await h.runCase(name, () => isolated(h, test, env)) && passed;
+    const grants = ["optional-trace", "optional-video"].includes(name) ? [{
+      alias: "private-page", kind: "url", origin: h.fixture.baseUrl, profile: "isolated",
+      value: gates(h), expires: Date.now() + 60000,
+    }] : [];
+    passed = await h.runCase(name, () => isolated(h, test, env, grants)) && passed;
   }
   return passed;
 }

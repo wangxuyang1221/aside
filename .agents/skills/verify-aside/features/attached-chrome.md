@@ -6,6 +6,12 @@
 
 `attached-edit-guards` 用 ref、CSS、role、label、testId 和可编辑文本分别验证输入保护，另测删除到空、过期 review 和人工归还限制。`attached-replace-and-focus` 检查授权后的 replaceRef 只能使用一次，焦点变化后不得向其他接收点输入。
 
+## Stop and review
+
+- `attached-stop-in-flight` 扣留已完成的鼠标移动回包，分别通过 MCP 和扩展面板停止。核对 Chrome 输入命令、原文档、页面事件和未决回执。
+- `attached-cross-connection-and-review` 让两个 stdio 客户端争用同一页。人工编辑后切回桌面标签，重新观察并复核，确认草稿保留。已停或结果未知时复核不得恢复写入。
+- `attached-two-profiles-and-revoke` 独立配对两个临时 Profile，关闭其中一个的访问开关，确认另一个仍可写入。最后从扩展面板撤销全部配对。
+
 ## Closure and delivery
 
 `attached-same-document-close` 先取 proof，再在同文档写入草稿，要求 close、finish、release 保留内容。`attached-beforeunload-late-close` 由独立观察者拒绝离开提示，再从浏览器关闭原页，要求原操作及回执保持 unknown。

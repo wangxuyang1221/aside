@@ -42,7 +42,10 @@
         "attached-same-document-close",
         "attached-beforeunload-late-close",
         "attached-native-delivery",
-        "attached-popup-origin"
+        "attached-popup-origin",
+        "attached-stop-in-flight",
+        "attached-cross-connection-and-review",
+        "attached-two-profiles-and-revoke"
       ]
     },
     {
@@ -376,10 +379,11 @@
     {
       "id": "A02",
       "promise": "aside_find → tabs",
-      "verdict": "跨 Profile、窗口、原生组、查询、分页、精确总数和覆盖状态，游标失效要显式",
+      "verdict": "按 Profile 和标签编号核对目录、分页总数、当前标签与在线覆盖状态",
       "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
       "cases": [
-        "attached-complete-discovery"
+        "attached-complete-discovery",
+        "attached-two-profiles-and-revoke"
       ]
     },
     {
@@ -413,10 +417,11 @@
     {
       "id": "A06",
       "promise": "aside_claim → attach",
-      "verdict": "候选原位控制、仅布局成员升级，前后台与用户切换保持正确页",
+      "verdict": "候选原位控制和两连接互斥，切换前后台后保持正确页",
       "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
       "cases": [
-        "attached-complete-discovery"
+        "attached-complete-discovery",
+        "attached-cross-connection-and-review"
       ]
     },
     {
@@ -459,10 +464,11 @@
     {
       "id": "A11",
       "promise": "aside_stop → stop",
-      "verdict": "单成员/整任务抢占，保留日用页与布局，禁止静默再借",
+      "verdict": "独立停止整任务和扩展停止单页，保留日用页并拒绝后续点击",
       "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
       "cases": [
-        "isolated-stop-fence"
+        "isolated-stop-fence",
+        "attached-stop-in-flight"
       ]
     },
     {
@@ -530,7 +536,8 @@
       "observe": "独立 Chrome API、原文档、MCP 回执和回环服务计数",
       "cases": [
         "attached-edit-guards",
-        "isolated-fill-prefix"
+        "isolated-fill-prefix",
+        "isolated-race-replay"
       ]
     },
     {
@@ -586,23 +593,25 @@
     {
       "id": "R2",
       "promise": "Catalog and focus",
-      "verdict": "同编号不同 Profile、隐身、默认离线、目录分页中插入/移走、过期和精确计数。先 active 后切窗、激活后被用户切走、最小化、系统拒绝、重放。核对前台 PID、实际窗口、激活次数和调试事件。后台非预期激活、组变动、改变窗口尺寸均为 0",
-      "observe": "系统前台、窗口、标签与激活事件",
+      "verdict": "分页核对当前标签和总数，后台点击不激活，显式展示后核对激活状态，有界面模式另查前台 PID。两 Profile 分开配对、暂停其中一个并撤销全部配对",
+      "observe": "Chrome 标签、扩展面板、Profile 覆盖状态与前台进程",
       "cases": [
-        "attached-complete-discovery"
+        "attached-complete-discovery",
+        "attached-two-profiles-and-revoke"
       ]
     },
     {
       "id": "R3",
       "promise": "Acquire and collaboration",
-      "verdict": "在 reserve 到 commit 的每个 await 前后注入终止、换页和失败。分别模拟可选子帧探测失败与必要根失败。原页文档、手工输入复读、无关字段草稿、表单控件、SPA/片段/同址重载/302、换位链接、跨源 iframe、popup、复用布局与迟到 attach。待处理 beforeunload 和兄弟页快照各 ≤5 秒，真实导航只一次",
+      "verdict": "两连接同时借页仅一个成功，人工编辑后暂停，归还并重新观察后复核继续，保护原文档和草稿，未确认弹窗不得写入",
       "observe": "原文档、输入事件、DOM 与服务端计数",
       "cases": [
         "attached-complete-discovery",
         "attached-edit-guards",
         "attached-replace-and-focus",
         "attached-popup-origin",
-        "journey-ssh"
+        "journey-ssh",
+        "attached-cross-connection-and-review"
       ]
     },
     {
@@ -621,12 +630,15 @@
     {
       "id": "R5",
       "promise": "Races and recovery",
-      "verdict": "两连接抢页、同页两写、异页并行、跨窗反向移动、seal 与新建、finish 与 attach、父停与子页发布、滚轮/点击的移动与按下之间停止。重复、同号异参、乱序、丢 ack、session 满、脚本取消、worker 重启、旧 scope 查据、Profile 丢失。按最后派发日志与页面计数判定，至少 100 个可重放调度种子，保留最小失败序列",
+      "verdict": "100 个可重放调度组合并发点击、过期填写、同键重放和异参冲突，其中移动后和按下后各停止 10 次。两连接抢页仅一个成功，独立停止及扩展停止阻断后续按下。核对未决回执、复核限制和 Profile 访问变化",
       "observe": "回执、最终派发日志与页面计数",
       "cases": [
         "isolated-race-replay",
         "isolated-intent-ownership",
-        "isolated-stop-fence"
+        "isolated-stop-fence",
+        "attached-stop-in-flight",
+        "attached-cross-connection-and-review",
+        "attached-two-profiles-and-revoke"
       ]
     },
     {
@@ -644,12 +656,15 @@
     {
       "id": "R7",
       "promise": "Privacy and policy",
-      "verdict": "认证 URL、输入、嵌套框架、日志、对话框、失败栈、截图遮蔽、跨任务访问、网页伪指令。明确授权后自动填入与人工流程都要跑。拒绝换字段、错源、过期、重放、已停后的填入，默认输出和中间缓存无合成秘密。分别查模型可见数据、宿主存档及服务端受控范围。不得上传真实浏览数据",
+      "verdict": "合成策略通过独立管道注入，验证人工编辑保护、保密页拒绝追踪及录像、默认追踪不含截图和快照，核对单个 Profile 暂停和全部撤销",
       "observe": "合成哨兵、工作目录差分、客户端与服务端记录",
       "cases": [
         "isolated-policy-and-files",
         "journey-ssh",
-        "attached-edit-guards"
+        "attached-edit-guards",
+        "optional-trace",
+        "optional-video",
+        "attached-two-profiles-and-revoke"
       ]
     },
     {
@@ -672,7 +687,8 @@
       "cases": [
         "attached-dynamic-occlusion",
         "attached-complete-discovery",
-        "isolated-race-replay"
+        "isolated-race-replay",
+        "attached-stop-in-flight"
       ]
     },
     {
@@ -701,11 +717,13 @@
     {
       "id": "G4",
       "promise": "Stop and review",
-      "verdict": "挂起导航独立停止，保留兄弟任务和人工接管限制",
+      "verdict": "挂起导航与日用点击期间独立停止，保留兄弟任务和原页。人工归还并重新观察后方可复核，已停止和未决操作不得解锁",
       "observe": "stdio 回包及合成夹具",
       "cases": [
         "isolated-stop-fence",
-        "attached-edit-guards"
+        "attached-edit-guards",
+        "attached-stop-in-flight",
+        "attached-cross-connection-and-review"
       ]
     },
     {
@@ -729,7 +747,10 @@
         "attached-native-delivery",
         "attached-popup-origin",
         "attached-beforeunload-late-close",
-        "attached-same-document-close"
+        "attached-same-document-close",
+        "attached-stop-in-flight",
+        "attached-cross-connection-and-review",
+        "attached-two-profiles-and-revoke"
       ]
     },
     {
@@ -806,7 +827,7 @@
     {
       "id": "C2",
       "promise": "Network",
-      "verdict": "页面和上下文规则、次数、撤销与离线恢复",
+      "verdict": "页面和上下文规则、次数、转发仅到达一次、撤销等待在途响应及离线恢复",
       "observe": "stdio 回包及合成夹具",
       "cases": [
         "optional-network-scopes"
@@ -823,8 +844,8 @@
     },
     {
       "id": "V1",
-      "promise": "Video",
-      "verdict": "验证 ZIP 追踪、WebM 或明确报告 UNSUPPORTED，停止清理",
+      "promise": "Trace and video",
+      "verdict": "保密页拒绝追踪与录像。默认 ZIP 不含截图和快照，WebM 须有视频轨、簇和可解码帧，独立确认编码不可用时只接受无效果的 UNSUPPORTED。录制中停止清理",
       "observe": "stdio 回包及合成夹具",
       "cases": [
         "optional-trace",

@@ -8,8 +8,39 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { aliveWindows, compileObserver, recordTree, registration, requireDisposable, windows, within } from "./windows.mjs";
-import { verifyResponseChecks } from "./contract.mjs";
+import { checkResponse, verifyResponseChecks } from "./contract.mjs";
+import { startFixtureServer, diagnosticText } from "./verify.mjs";
 import { observeDragCommands, observeDragEvents, parcelPhase } from "./parity.mjs";
+
+test("diagnostics mask local profile directories with either separator", () => {
+  for (const [drive, slash] of [["", "/"], ["C:", "/"], ["d:", "\\"], ["C:", "\\\\"]]) {
+    const home = [drive, "Users", "Test Account"].join(slash);
+    assert.equal(diagnosticText(Error(home + slash + "file")), "<home>" + slash + "file");
+  }
+});
+
+test("the fixture releases every held response and counts duplicate requests", async t => {
+  const fixture = await startFixtureServer();
+  t.diagnostic("fixture pid=" + process.pid + " port=" + fixture.port);
+  const gate = fixture.holdResponse("/parity-gate");
+  try {
+    const replies = Promise.all([1, 2].map(async () => {
+      const response = await fetch(fixture.baseUrl + "/parity-gate", { signal: AbortSignal.timeout(5000) });
+      return response.text();
+    }));
+    const deadline = Date.now() + 3000;
+    while (fixture.gateHits() < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(gate.pending());
+    assert.equal(fixture.gateHits(), 2);
+    gate.resume();
+    gate.resume();
+    assert.deepEqual(await replies, ["Released", "Released"]);
+    assert.ok(!gate.pending());
+  } finally {
+    gate.resume();
+    await fixture.close();
+  }
+});
 
 test("P21 requires one trusted pickup and one correctly addressed, trusted parcel drop", () => {
   const start = { type: "dragstart", target: { id: "from" }, isTrusted: true };
@@ -237,16 +268,77 @@ test("a sent click can neither become none nor dispatch a second press", () => {
     assert.equal(state.effect, "unknown");
   }
 });
+test("only successful modern file publications may return a single matching resource link", () => {
+  const artifact = { artifact: "A", mime: "text/plain", bytes: 7, uri: "file:///sample.txt" };
+  const link = { type: "resource_link", uri: artifact.uri, name: "sample.txt" };
+  const data = { ok: true, key: "op", receipt: "R", effect: "done", artifact };
+  const wire = (body, blocks, version) => ({
+    content: [{ type: "text", text: JSON.stringify(body) }, ...blocks],
+    isError: !body.ok, structuredContent: version === "2024-11-05" ? undefined : body,
+  });
+  for (const [name, args] of [["download", { key: "op", task: "T", download: "D" }],
+    ["export_file", { key: "op", artifact: "A" }]]) {
+    for (const version of ["2025-06-18", "2025-11-25", "2024-11-05"]) {
+      const check = (blocks, body = data) => checkResponse(name, args, wire(body, blocks, version), version);
+      check([]);
+      if (version === "2024-11-05") assert.throws(() => check([link]));
+      else check([link]);
+      for (const bad of [[link, link], [{ ...link, type: "text" }], [{ ...link, uri: link.uri + "x" }],
+        [{ ...link, name: "" }], [{ ...link, name: 7 }]]) assert.throws(() => check(bad));
+      const { uri, ...cached } = artifact;
+      assert.throws(() => check([link], { ...data, artifact: cached }));
+      const failure = { ok: false, code: "DENIED", stage: "authorize", effect: "none", next: "allow", artifact };
+      check([], failure);
+      assert.throws(() => check([link], failure));
+    }
+  }
+  const pdf = { ...data, page: "next" };
+  const check = blocks => checkResponse("pdf", { key: "op", page: "P" }, wire(pdf, blocks), "2025-11-25");
+  check([]);
+  assert.throws(() => check([link]));
+});
+
 test("a file signature alone cannot establish a playable recording or trace", () => {
   assert.throws(() => checkRecording("trace", Buffer.from("504b0506", "hex")));
   assert.throws(() => checkRecording("video", Buffer.from("1a45dfa37765626d", "hex")));
 });
 
+test("a video block must carry frame data for the declared video track", () => {
+  const element = (id, ...parts) => {
+    const body = Buffer.concat(parts);
+    assert.ok(body.length < 127);
+    return Buffer.concat([Buffer.from(id, "hex"), Buffer.from([128 + body.length]), body]);
+  };
+  const header = element("1a45dfa3", element("4282", Buffer.from("webm")));
+  const one = Buffer.from([1]);
+  const track = element("ae", element("83", one), element("d7", one), element("86", Buffer.from("V_VP8")));
+  const tracks = element("1654ae6b", track);
+  const cluster = (...data) => element("1f43b675", element("a3", Buffer.from(data)));
+  const frame = cluster(129, 0, 0, 128, 42);
+  const check = (...parts) => checkRecording("video", Buffer.concat([header, element("18538067", ...parts)]));
+  check(tracks, frame);
+  assert.throws(() => check(tracks, cluster(130, 0, 0, 128, 42)));
+  assert.throws(() => check(tracks, cluster(129, 0, 0, 128)));
+  assert.throws(() => check(tracks, element("ec", frame)));
+  assert.throws(() => check(element("ec", tracks), frame));
+});
+
 import { attachedCases } from "./attached.mjs";
-import { reliabilityCases } from "./reliability.mjs";
+import { reliabilityCases, schedule } from "./reliability.mjs";
 import { optionalCases } from "./optional.mjs";
 import { parityModes } from "./parity.mjs";
 import { matrix } from "./ci/matrix.mjs";
+
+test("race seeds select distinct contenders, commit boundaries and stop phases", () => {
+  const plans = Array.from({ length: 100 }, (_, i) => schedule(i + 1));
+  assert.equal(new Set(plans.map(p => JSON.stringify([p.order, p.split]))).size, 100);
+  for (const plan of plans) {
+    assert.deepEqual([...plan.order].sort(), ["conflict", "fill", "replay", "rival"]);
+    assert.ok(plan.split >= 0 && plan.split <= 4);
+  }
+  for (const phase of ["/pointermove", "/pointerdown"])
+    assert.equal(plans.filter(p => p.phase === phase).length, 10);
+});
 
 test("the executable case registries agree with the reviewed CI matrix", () => {
   const cases = mode => matrix.suites.find(s => s.mode === mode).cases;
