@@ -131,6 +131,7 @@ function proofMatches(proof, x, t, doc, witness, now) {
     proof.documentId === doc?.documentId &&
     proof.url === t.url &&
     proof.revision === x.task.revision &&
+    proof.layoutRevision === getLayoutRevision() &&
     proof.navVersion === (versions.get(x.id) || 0) &&
     proof.editEpoch === x.editEpoch &&
     proof.witnessEdits === witness.edits &&

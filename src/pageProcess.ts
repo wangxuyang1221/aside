@@ -215,7 +215,9 @@ export class PageProcess {
   private closing?: Promise<void>
   private runningLocal = 0
   private exited: Promise<void>
-  private dailyTab?: string
+  private dailyPage?: string
+  private dailyItem?: string
+  private isolatedTabs = new Set<string>()
   private bridge?: Bridge
   private lost?: () => void
   private eventHandler?: (tab: string, event: EventInfo) => void
@@ -290,7 +292,9 @@ export class PageProcess {
       }
       if (this.closing) return
       if (m.kind === 'cdp') {
-        if (this.bridge && m.tab === this.dailyTab) this.bridge.forward(m.tab, m.body)
+        if (this.bridge && this.dailyPage && (m.tab === this.dailyItem || m.tab === this.dailyPage)) {
+          this.bridge.forward(this.dailyPage, m.body)
+        }
         return
       }
       if (m.kind === 'event') {
@@ -335,7 +339,8 @@ export class PageProcess {
 
   bind(bridge: Bridge, tab: string, lost: () => void): this {
     this.bridge = bridge
-    this.dailyTab = tab
+    this.dailyPage = tab
+    this.dailyItem = undefined
     this.lost = lost
     return this
   }
@@ -343,7 +348,9 @@ export class PageProcess {
   async reset(): Promise<boolean> {
     if (this.pending.size || this.closing || !this.reusable || !this.bridge) return false
     this.bridge = undefined
-    this.dailyTab = undefined
+    this.dailyPage = undefined
+    this.dailyItem = undefined
+    this.isolatedTabs.clear()
     this.lost = undefined
     this.eventHandler = undefined
     return this.call({ kind: 'dispose' }).then(
@@ -380,7 +387,12 @@ export class PageProcess {
 
   init(options: Omit<Extract<Request, { kind: 'init' }>, 'kind'>): Promise<InitResult> {
     if (options.confidential) this.reusable = false
-    return this.call<InitResult>({ kind: 'init', ...options })
+    if (options.tabId !== undefined) this.dailyItem = options.tab
+    else this.isolatedTabs.add(options.tab)
+    return this.call<InitResult>({ kind: 'init', ...options }).catch((e) => {
+      if (options.tabId === undefined) this.isolatedTabs.delete(options.tab)
+      throw e
+    })
   }
 
   status(): Promise<PageState[]> {
@@ -393,28 +405,33 @@ export class PageProcess {
 
   // High-priority out-of-band stop fence: interrupts in-flight operations
   // immediately without waiting behind queued commands.
-  async fenceStop(item?: string): Promise<void> {
-    if (this.closing || !this.child.connected) return
+  // Returns true when acknowledged by executor, false on timeout or closed channel.
+  async fenceStop(item?: string): Promise<boolean> {
+    if (this.closing || !this.child.connected) return false
     const id = token('fence')
-    await new Promise<void>((resolve) => {
+    return await new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         this.fenceWaiters.delete(id)
-        resolve()
+        resolve(false)
       }, 800)
       this.fenceWaiters.set(id, () => {
         clearTimeout(timer)
-        resolve()
+        resolve(true)
       })
       this.send({ kind: 'fenceStop', id, ...(item ? { item } : {}) })
     })
   }
 
   async release(tab: string, keepPage = false): Promise<void> {
-    // A synchronous local script can starve sibling messages in this context.
-    const timer = setTimeout(() => void this.close(), 1500)
+    // Only force-close on timeout when no sibling isolated tabs remain in this process.
+    const canKillProcessOnTimeout = this.isolatedTabs.size <= 1
+    const timer = setTimeout(() => {
+      if (canKillProcessOnTimeout) void this.close()
+    }, 1500)
     try {
       await this.call({ kind: 'close', tab, keepPage })
     } finally {
+      this.isolatedTabs.delete(tab)
       clearTimeout(timer)
     }
   }

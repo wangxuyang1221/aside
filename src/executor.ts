@@ -81,6 +81,7 @@ const engines = new Map<string, PageEngine>()
 const engineMeta = new Map<string, EngineMeta>()
 const contextsById = new Map<string, ManagedContext>()
 const contextsByName = new Map<string, ManagedContext>()
+const pendingContexts = new Map<string, Promise<ManagedContext>>()
 const itemToContext = new Map<string, ManagedContext>()
 const knownPages = new WeakSet<Page>()
 const popups = new Map<string, PopupCandidate>()
@@ -399,7 +400,21 @@ async function resolveIsolatedContext(
       }
       return existing
     }
-    return createManagedContext(browser, { name: selector.name, isDefault: false, preset, roots })
+    const pendingKey = `name:${selector.name}`
+    let pending = pendingContexts.get(pendingKey)
+    if (!pending) {
+      pending = createManagedContext(browser, { name: selector.name, isDefault: false, preset, roots }).finally(() => {
+        if (pendingContexts.get(pendingKey) === pending) pendingContexts.delete(pendingKey)
+      })
+      pendingContexts.set(pendingKey, pending)
+    }
+    const resolved = await pending
+    if (wantPresetKey && resolved.presetKey !== wantPresetKey) {
+      fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', {
+        reason: `preset conflicts with existing named context "${selector.name}"`,
+      })
+    }
+    return resolved
   }
 
   if (defaultContext) {
@@ -411,7 +426,21 @@ async function resolveIsolatedContext(
     return defaultContext
   }
 
-  return createManagedContext(browser, { isDefault: true, preset, roots })
+  const defaultKey = '__default__'
+  let pendingDefault = pendingContexts.get(defaultKey)
+  if (!pendingDefault) {
+    pendingDefault = createManagedContext(browser, { isDefault: true, preset, roots }).finally(() => {
+      if (pendingContexts.get(defaultKey) === pendingDefault) pendingContexts.delete(defaultKey)
+    })
+    pendingContexts.set(defaultKey, pendingDefault)
+  }
+  const resolvedDefault = await pendingDefault
+  if (wantPresetKey && resolvedDefault.presetKey !== wantPresetKey) {
+    fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', {
+      reason: 'preset conflicts with existing default task context',
+    })
+  }
+  return resolvedDefault
 }
 
 function attachEnginePopupListener(
@@ -423,13 +452,13 @@ function attachEnginePopupListener(
   page.on('popup', (popup) => {
     knownPages.add(popup)
     const id = token('popup')
-    const originKey = activeKeys.get(tab) ?? engine.lastKey
+    // Never fall back to engine.lastKey: idle popups MUST be marked ORIGIN_UNCONFIRMED.
+    const originKey = activeKeys.get(tab)
     popups.set(id, {
       page: popup,
       contextId: managedCtx.id,
       opener: tab,
-      originOp: engine.lastOp,
-      ...(originKey ? { originKey } : { reason: 'ORIGIN_UNCONFIRMED' }),
+      ...(originKey ? { originKey, originOp: engine.lastOp } : { reason: 'ORIGIN_UNCONFIRMED' }),
       document: token('doc'),
       expires: Date.now() + 120_000,
     })
@@ -447,16 +476,36 @@ function attachEnginePopupListener(
   })
 }
 
-async function handleRestoreState(tab: string, storageState: StorageStateData): Promise<ControlReply> {
+function assertRestoreEligible(tab: string): {
+  oldEngine: PageEngine
+  oldManaged: ManagedContext
+  meta: EngineMeta
+} {
   const oldEngine = engines.get(tab)
   const oldManaged = itemToContext.get(tab)
   const meta = engineMeta.get(tab)
   if (!oldEngine || !oldManaged || !meta || meta.mode !== 'isolated' || !isolatedBrowser) {
     fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop')
   }
-
-  const browser = await isolatedBrowser
+  // State restore requires an exclusive, blank isolated context (never destroy sibling pages!)
+  const contextPeers = [...itemToContext.entries()].filter(([, ctx]) => ctx.id === oldManaged.id)
+  if (contextPeers.length > 1 || oldManaged.context.pages().length > 1) {
+    fail('INVALID_SCOPE', 'authorize', 'none', 'stop', {
+      reason: 'state restore requires an exclusive isolated context with no sibling pages',
+    })
+  }
   const currentUrl = oldEngine.page.url()
+  if (currentUrl !== 'about:blank' && currentUrl !== '') {
+    fail('INVALID_SCOPE', 'authorize', 'none', 'stop', {
+      reason: 'state restore requires a blank initial page (about:blank)',
+    })
+  }
+  return { oldEngine, oldManaged, meta }
+}
+
+async function handleRestoreState(tab: string, storageState: StorageStateData): Promise<ControlReply> {
+  const { oldEngine, oldManaged, meta } = assertRestoreEligible(tab)
+  const browser = await isolatedBrowser!
 
   // Create & verify replacement context BEFORE touching or closing the old context
   const newManaged = await createManagedContext(browser, {
@@ -470,13 +519,10 @@ async function handleRestoreState(tab: string, storageState: StorageStateData): 
   try {
     newPage = await newManaged.context.newPage()
     knownPages.add(newPage)
-    if (currentUrl && /^https?:\/\//i.test(currentUrl)) {
-      await newPage.goto(currentUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {})
-    }
     const newEngine = createEngineForPage(tab, newPage, newManaged, meta)
     await newEngine.initial()
 
-    // Commit swap: rebind context mappings & replace old engine
+    // Commit swap: rebind context mappings & replace old engine (no siblings exist)
     if (oldManaged.isDefault) {
       newManaged.isDefault = true
       defaultContext = newManaged
@@ -488,19 +534,6 @@ async function handleRestoreState(tab: string, storageState: StorageStateData): 
 
     engines.set(tab, newEngine)
     itemToContext.set(tab, newManaged)
-
-    // Dispose and close sibling engines belonging to oldManaged
-    for (const [otherTab, otherCtx] of [...itemToContext.entries()]) {
-      if (otherTab !== tab && otherCtx.id === oldManaged.id) {
-        const otherEng = engines.get(otherTab)
-        if (otherEng) {
-          await otherEng.dispose().catch(() => {})
-          engines.delete(otherTab)
-          engineMeta.delete(otherTab)
-        }
-        itemToContext.delete(otherTab)
-      }
-    }
 
     await oldEngine.dispose().catch(() => {})
     contextsById.delete(oldManaged.id)
@@ -527,6 +560,10 @@ function createEngineForPage(
     tab,
     page,
     async (req: Control): Promise<ControlReply> => {
+      if (req.kind === 'can_restore_state') {
+        assertRestoreEligible(tab)
+        return {}
+      }
       if (req.kind === 'restore_state') {
         return handleRestoreState(tab, req.storageState)
       }

@@ -214,17 +214,30 @@ export function normalizeOrigin(raw: string): string {
   return u.origin
 }
 
+const fdSleepBuf = new Int32Array(new SharedArrayBuffer(4))
+
 function readFdPolicy(): z.output<typeof fdPolicySchema> {
   const number = process.env.ASIDE_POLICY_FD
   if (!number) return fdPolicySchema.parse({})
   delete process.env.ASIDE_POLICY_FD
   const fd = Number(number)
-  if (!Number.isSafeInteger(fd) || fd < 3) fail('INVALID_POLICY')
+  if (number.trim() !== '3' || !Number.isSafeInteger(fd) || fd !== 3) fail('INVALID_POLICY')
   try {
     const data = Buffer.alloc(256 * 1024)
     let len = 0
+    const deadline = Date.now() + 2000
     while (len < data.length) {
-      const n = readSync(fd, data, len, data.length - len, null)
+      let n: number
+      try {
+        n = readSync(fd, data, len, data.length - len, null)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code
+        if ((code === 'EAGAIN' || code === 'EWOULDBLOCK' || code === 'EINTR') && Date.now() < deadline) {
+          Atomics.wait(fdSleepBuf, 0, 0, 5)
+          continue
+        }
+        throw err
+      }
       if (!n) break
       len += n
     }
@@ -236,9 +249,11 @@ function readFdPolicy(): z.output<typeof fdPolicySchema> {
     for (const r of config.replace) r.origin = normalizeOrigin(r.origin)
     return config
   } catch {
-    fail('INVALID_POLICY')
+    return fail('INVALID_POLICY')
   } finally {
-    closeSync(fd)
+    try {
+      closeSync(fd)
+    } catch {}
   }
 }
 

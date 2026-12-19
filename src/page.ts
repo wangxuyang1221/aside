@@ -142,6 +142,7 @@ export type Control =
   | { kind: 'reset' }
   | { kind: 'dispatched'; key?: string; receipt?: string }
   | { kind: 'open_new'; url: string; keep?: 'temporary' | 'result' }
+  | { kind: 'can_restore_state' }
   | { kind: 'restore_state'; storageState: StorageStateData }
   | { kind: 'context_epoch' }
 
@@ -194,6 +195,7 @@ export type OwnedRoute = {
   hits: number
   remaining?: number
   effectiveFrom: number
+  active: boolean
   inFlight: number
   waiters: Set<() => void>
   handler: (route: Route) => Promise<void>
@@ -1173,6 +1175,16 @@ export class PageEngine {
           abortDispatched(code, 'click target witness changed before press')
         }
       }
+      // Synchronous stop/cancel/document re-check AFTER all async IPC checks!
+      if (action.isStopped()) {
+        abortDispatched('STOPPED', 'operation stopped after pre-press verification')
+      }
+      if (action.signal.aborted) {
+        abortDispatched('CANCELLED', 'operation cancelled after pre-press verification')
+      }
+      if (stamp !== this.obs.stamp) {
+        abortDispatched('DOCUMENT_CHANGED', 'document changed after pre-press verification')
+      }
     }
 
     try {
@@ -1199,6 +1211,12 @@ export class PageEngine {
       for (let press = 1; press <= count; press++) {
         if (press > 1) {
           await verifyLiveBeforePress()
+        }
+        if (action.isStopped()) {
+          abortDispatched('STOPPED', 'operation stopped immediately before mouse down')
+        }
+        if (action.signal.aborted) {
+          abortDispatched('CANCELLED', 'operation cancelled immediately before mouse down')
         }
         if (press <= 2) {
           const [downState, emitDown] = stepGesture(gesture, press === 1 ? 'down1' : 'down2')
@@ -1457,41 +1475,61 @@ export class PageEngine {
         }
         guard(action.signal)
 
-        // Fetch secret right before dispatch if grant field
+        // Cross dispatch boundary BEFORE focus() or any visible DOM input for field i!
+        await action.dispatch()
+        action.inFlightIndex = i
+
+        // Fetch secret right before writing if grant field (focus occurs post-dispatch on locked ElementHandle)
         let secretValue: string | undefined
         if (isGrant && rule) {
+          action.checkPostDispatch()
           await handle.focus()
+          action.checkPostDispatch()
           const focusedCheck = await handle.evaluate(fieldInfo, [rule.selector])
           if (!focusedCheck.connected || !focusedCheck.focus || !permitted(rule, resolved.frame, focusedCheck)) {
-            fail('FOCUS_CHANGED', 'locate', i > 0 ? 'partial' : 'none', 'inspect')
+            fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
           }
           const grantRep = await this.control({ kind: 'grant', alias: rule.alias, grantKind: 'field' })
-          if (typeof grantRep.value !== 'string') fail('DENIED', 'authorize', i > 0 ? 'partial' : 'none', 'allow')
+          if (typeof grantRep.value !== 'string') {
+            fail('DENIED', 'authorize', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'allow')
+          }
           secretValue = grantRep.value
           this.trace.confidential()
           this.obs.grantedFields.add(rule.selector)
           this.authorized = { rule, locator: resolved.locator }
+          action.checkPostDispatch()
+          const postGrantCheck = await handle.evaluate(fieldInfo, [rule.selector])
+          if (!postGrantCheck.connected || !postGrantCheck.focus || !permitted(rule, resolved.frame, postGrantCheck)) {
+            fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
+          }
         }
-
-        // Cross dispatch boundary for field i
-        await action.dispatch()
-        action.inFlightIndex = i
 
         await this.obs.markAgentWriteStart(resolved.frame)
         try {
           if (typeof val === 'string') {
-            await resolved.locator.fill(val, { timeout: timeoutMs })
+            await handle.fill(val, { timeout: timeoutMs })
           } else if ('grant' in val) {
             const text = secretValue ?? ''
             try {
               if (val.typing) {
-                if (val.clearFirst) await resolved.locator.fill('', { timeout: timeoutMs })
+                if (val.clearFirst) {
+                  action.checkPostDispatch()
+                  await handle.fill('', { timeout: timeoutMs })
+                }
                 for (const ch of text) {
+                  action.checkPostDispatch()
+                  const stillFocused = await handle
+                    .evaluate((el) => el.isConnected && document.activeElement === el)
+                    .catch(() => false)
+                  if (!stillFocused) {
+                    fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
+                  }
                   action.checkPostDispatch()
                   await this.page.keyboard.type(ch)
                 }
               } else {
-                await resolved.locator.fill(text, { timeout: timeoutMs })
+                action.checkPostDispatch()
+                await handle.fill(text, { timeout: timeoutMs })
               }
             } catch (e) {
               if (e instanceof AsideError) throw e
@@ -1501,9 +1539,9 @@ export class PageEngine {
               })
             }
           } else if ('checked' in val) {
-            await resolved.locator.setChecked(val.checked, { timeout: timeoutMs })
+            await handle.setChecked(val.checked, { timeout: timeoutMs })
           } else if ('slider' in val) {
-            await resolved.locator.fill(String(val.slider), { timeout: timeoutMs })
+            await handle.fill(String(val.slider), { timeout: timeoutMs })
             const readback = await handle.evaluate((el) => Number((el as HTMLInputElement).value))
             const tol = sliderSpec?.step && sliderSpec.step > 0 ? sliderSpec.step / 2 + 1e-9 : 1e-6
             if (!Number.isFinite(readback) || Math.abs(readback - val.slider) > tol) {
@@ -1513,16 +1551,22 @@ export class PageEngine {
             }
           } else if ('select' in val) {
             const opts = (selectIndexes ?? []).map((index) => ({ index }))
-            await resolved.locator.selectOption(opts, { timeout: timeoutMs })
+            await handle.selectOption(opts, { timeout: timeoutMs })
           } else if ('type' in val) {
-            await resolved.locator.focus({ timeout: timeoutMs })
+            await handle.focus()
             if (val.clearFirst) {
-              await resolved.locator.fill('', { timeout: timeoutMs })
+              await handle.fill('', { timeout: timeoutMs })
             }
-            await resolved.locator.pressSequentially(val.type, {
-              delay: val.delayMs ?? 0,
-              timeout: timeoutMs,
-            })
+            for (const ch of val.type) {
+              action.checkPostDispatch()
+              const stillFocused = await handle
+                .evaluate((el) => el.isConnected && document.activeElement === el)
+                .catch(() => false)
+              if (!stillFocused) {
+                fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
+              }
+              await this.page.keyboard.type(ch, { delay: val.delayMs ?? 0 })
+            }
           }
 
           if (field.submit) {
@@ -1651,19 +1695,23 @@ export class PageEngine {
       }
 
       if (ans.cancel === true) {
-        // Check live prior file count on the input element; NEVER call setFiles([]) if non-empty!
-        const liveCount = await active.chooser
+        // Intercepted Playwright filechooser never alters input.files unless setFiles() is called.
+        // Dismiss cleanly without calling setFiles(), then verify prior files remain intact.
+        const beforeCount = await active.chooser
           .element()
           .evaluate((el) => (el as HTMLInputElement).files?.length ?? 0)
           .catch(() => active.priorFilesCount ?? 0)
-        const priorCount = Math.max(liveCount, active.priorFilesCount ?? 0)
-        if (priorCount > 0) {
-          fail('UNSUPPORTED', 'dispatch', 'none', 'stop', {
-            reason: 'canceling file chooser cannot preserve prior selected files; use clear or files instead',
-          })
-        }
         await action.dispatch()
         this.prompt = undefined
+        const afterCount = await active.chooser
+          .element()
+          .evaluate((el) => (el as HTMLInputElement).files?.length ?? 0)
+          .catch(() => beforeCount)
+        if (afterCount !== beforeCount) {
+          fail('OUTCOME_UNKNOWN', 'dispatch', 'unknown', 'reconcile', {
+            reason: 'file chooser cancel altered prior selected files',
+          })
+        }
         return
       }
 
@@ -2445,6 +2493,11 @@ export class PageEngine {
     }
     const area = args.area as 'local' | 'session'
     const change = args.change as { set?: string; value?: string; remove?: string; clear?: true }
+    if (this.mode === 'daily' && area === 'local' && change.clear === true) {
+      fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop', {
+        reason: 'clearing localStorage in daily mode can affect other tabs on the same origin',
+      })
+    }
 
     await action.dispatch()
     await this.page.evaluate(
@@ -2538,15 +2591,59 @@ export class PageEngine {
       await action.dispatch()
       await ctx.addCookies([c as unknown as Parameters<typeof ctx.addCookies>[0][number]])
     } else if ('remove' in change && typeof change.remove === 'string') {
+      if (change.path !== undefined && (typeof change.path !== 'string' || !change.path.startsWith('/'))) {
+        fail('INVALID_PATH', 'validate', 'none', 'fix')
+      }
+      const domain = typeof change.domain === 'string' ? change.domain : undefined
+      const path = typeof change.path === 'string' ? change.path : undefined
+      if (domain) {
+        const host = domain.replace(/^\./, '')
+        const allowed =
+          originAllowed(effective, `https://${host}${path ?? '/'}`) ||
+          originAllowed(effective, `http://${host}${path ?? '/'}`)
+        if (!allowed) {
+          fail('DENIED', 'authorize', 'none', 'allow', { reason: 'cookie remove target domain is not allowed' })
+        }
+      } else if (effective.allowOrigins.length > 0 || effective.denyOrigins.length > 0) {
+        if (!originAllowed(effective, this.page.url())) {
+          fail('DENIED', 'authorize', 'none', 'allow', { reason: 'page origin is not allowed for cookie mutation' })
+        }
+      }
       await action.dispatch()
-      await ctx.clearCookies({
-        name: change.remove,
-        ...(typeof change.domain === 'string' ? { domain: change.domain } : {}),
-        ...(typeof change.path === 'string' ? { path: change.path } : {}),
-      })
+      if (!domain && (effective.allowOrigins.length > 0 || effective.denyOrigins.length > 0)) {
+        const current = await ctx.cookies()
+        for (const existing of current) {
+          if (existing.name !== change.remove) continue
+          if (path && existing.path !== path) continue
+          const scheme = existing.secure ? 'https://' : 'http://'
+          const probe = `${scheme}${existing.domain.replace(/^\./, '')}${existing.path || '/'}`
+          if (originAllowed(effective, probe)) {
+            await ctx.clearCookies({ name: existing.name, domain: existing.domain, path: existing.path })
+          }
+        }
+      } else {
+        await ctx.clearCookies({
+          name: change.remove,
+          ...(domain ? { domain } : {}),
+          ...(path ? { path } : {}),
+        })
+      }
     } else if (change.clear === true) {
-      await action.dispatch()
-      await ctx.clearCookies()
+      if (effective.allowOrigins.length > 0 || effective.denyOrigins.length > 0) {
+        const current = await ctx.cookies()
+        const allowedEntries = current.filter((existing) => {
+          const scheme = existing.secure ? 'https://' : 'http://'
+          const probe = `${scheme}${existing.domain.replace(/^\./, '')}${existing.path || '/'}`
+          return originAllowed(effective, probe)
+        })
+        await action.dispatch()
+        for (const existing of allowedEntries) {
+          await ctx.clearCookies({ name: existing.name, domain: existing.domain, path: existing.path })
+        }
+      } else {
+        await action.dispatch()
+        await ctx.clearCookies()
+      }
     } else {
       fail('INVALID_ARGUMENT', 'validate', 'none', 'fix')
     }
@@ -2587,6 +2684,8 @@ export class PageEngine {
         fail('STATE_INVALID', 'validate', 'none', 'fix', { reason: 'storage state file is not valid JSON' })
       }
       const validated = validateStorageState(parsed)
+      // Pre-check exclusive, blank isolated context BEFORE dispatch so refusal has effect='none'
+      await this.control({ kind: 'can_restore_state' })
 
       await action.dispatch()
       const rep = await this.control({ kind: 'restore_state', storageState: validated })
@@ -2620,6 +2719,7 @@ export class PageEngine {
     const expectedMethod = rule.method?.toUpperCase()
     const expectedType = rule.type?.toLowerCase()
 
+    const effective = _s.settings ?? defaultSettings
     const owned: OwnedRoute = {
       id,
       scope,
@@ -2629,9 +2729,14 @@ export class PageEngine {
       hits: 0,
       remaining: rule.times,
       effectiveFrom,
+      active: true,
       inFlight: 0,
       waiters: new Set(),
       handler: async (route: Route) => {
+        if (!owned.active) {
+          await route.fallback()
+          return
+        }
         const req = route.request()
         if (expectedMethod && req.method().toUpperCase() !== expectedMethod) {
           await route.fallback()
@@ -2666,7 +2771,39 @@ export class PageEngine {
                 : {}),
             })
           } else if ('forward' in resp) {
-            const fetched = await route.fetch()
+            // Restrict forward strictly to same-origin authorized URLs and block cross-origin redirect escape!
+            const reqUrl = req.url()
+            const pageUrl = req.frame().page().url()
+            let sameOrigin = false
+            try {
+              const reqOrigin = new URL(reqUrl).origin
+              const pageOrigin = new URL(pageUrl).origin
+              sameOrigin = reqOrigin === pageOrigin && originAllowed(effective, reqUrl)
+            } catch {
+              sameOrigin = false
+            }
+            if (!sameOrigin) {
+              await route.abort('accessdenied')
+              return
+            }
+            const fetched = await route.fetch({ maxRedirects: 0 })
+            if (fetched.status() >= 300 && fetched.status() < 400) {
+              const loc = fetched.headers()['location']
+              if (loc) {
+                let redirectAllowed = false
+                try {
+                  const targetUrl = new URL(loc, reqUrl).href
+                  redirectAllowed =
+                    new URL(targetUrl).origin === new URL(reqUrl).origin && originAllowed(effective, targetUrl)
+                } catch {
+                  redirectAllowed = false
+                }
+                if (!redirectAllowed) {
+                  await route.abort('accessdenied')
+                  return
+                }
+              }
+            }
             await route.fulfill({
               response: fetched,
               ...(resp.status !== undefined ? { status: resp.status } : {}),
@@ -2737,12 +2874,13 @@ export class PageEngine {
     }
 
     await action.dispatch()
+    // Stop matching new requests immediately, but keep Playwright Fetch interception active
+    // until all in-flight handlers finish draining (avoids duplicate browser re-requests).
+    owned.active = false
     if (owned.scope === 'context') {
       this.contextState.routes.delete(ruleId)
-      await this.page.context().unroute(owned.glob, owned.handler)
     } else {
       this.pageRoutes.delete(ruleId)
-      await this.page.unroute(owned.glob, owned.handler)
     }
 
     const drained = owned.inFlight
@@ -2759,10 +2897,21 @@ export class PageEngine {
         owned.waiters.add(onDone)
       })
       if (!drainedOk) {
+        if (owned.scope === 'context') {
+          await this.page.context().unroute(owned.glob, owned.handler).catch(() => {})
+        } else {
+          await this.page.unroute(owned.glob, owned.handler).catch(() => {})
+        }
         fail('DRAIN_TIMEOUT', 'cleanup', 'unknown', 'reconcile', {
           reason: 'timed out waiting for in-flight route handlers to drain',
         })
       }
+    }
+
+    if (owned.scope === 'context') {
+      await this.page.context().unroute(owned.glob, owned.handler)
+    } else {
+      await this.page.unroute(owned.glob, owned.handler)
     }
 
     return { data: { drained } }
@@ -2938,6 +3087,9 @@ export class PageEngine {
 
   private async runTrace(args: Record<string, unknown>, _s: PageSettings, action: ActionGuard): Promise<ActionReply> {
     this.ensureIsolated('trace')
+    if (this.trace.isConfidential) {
+      fail('CONFIDENTIAL', 'authorize', 'none', 'allow', { reason: 'cannot trace a confidential page' })
+    }
     const act = args.action as { start?: true; screenshots?: boolean; sources?: boolean; snapshots?: boolean; stop?: string }
 
     if (act.start === true) {
@@ -2946,9 +3098,9 @@ export class PageEngine {
       }
       await action.dispatch()
       await this.page.context().tracing.start({
-        screenshots: act.screenshots ?? true,
-        sources: act.sources ?? false,
-        snapshots: act.snapshots ?? true,
+        screenshots: act.screenshots === true,
+        sources: act.sources === true,
+        snapshots: act.snapshots === true,
       })
       const recording = token('trace')
       this.contextState.activeTrace = { id: recording }
@@ -2989,6 +3141,9 @@ export class PageEngine {
 
   private async runVideo(args: Record<string, unknown>, _s: PageSettings, action: ActionGuard): Promise<ActionReply> {
     this.ensureIsolated('video')
+    if (this.trace.isConfidential) {
+      fail('CONFIDENTIAL', 'authorize', 'none', 'allow', { reason: 'cannot record video of a confidential page' })
+    }
     const act = args.action as
       | { start: true; size?: { width: number; height: number }; format?: 'webm' | 'mp4' }
       | { stop: string }
@@ -3005,15 +3160,32 @@ export class PageEngine {
         fail('BUSY', 'reserve', 'none', 'wait', { reason: 'video recording is already active on this page' })
       }
       if (!this.page.screencast || typeof this.page.screencast.start !== 'function') {
-        fail('UNSUPPORTED', 'authorize', 'none', 'stop', { reason: 'screencast video recording is unavailable' })
+        fail('UNSUPPORTED', 'dispatch', 'none', 'fix', { reason: 'screencast video recording is unavailable' })
       }
-      await action.dispatch()
       mkdirSync(this.stagedBaseDir, { recursive: true, mode: 0o700 })
       const tmpVideo = join(this.stagedBaseDir, token('video') + '.webm')
-      await this.page.screencast.start({
-        path: tmpVideo,
-        ...(act.size ? { size: act.size } : {}),
-      })
+      try {
+        await this.page.screencast.start({
+          path: tmpVideo,
+          ...(act.size ? { size: act.size } : {}),
+        })
+      } catch (e) {
+        rmSync(tmpVideo, { force: true })
+        const msg = e instanceof Error ? e.message : String(e)
+        if (/ffmpeg|executable doesn'?t exist|enoent|encoder|screencast.*(unavail|unsupport)/i.test(msg)) {
+          fail('UNSUPPORTED', 'dispatch', 'none', 'fix', {
+            reason: 'video recording encoder (ffmpeg) is unavailable',
+          })
+        }
+        throw e
+      }
+      try {
+        await action.dispatch()
+      } catch (e) {
+        await this.page.screencast.stop().catch(() => {})
+        rmSync(tmpVideo, { force: true })
+        throw e
+      }
       const recording = token('vid')
       this.activeVideo = { id: recording, path: tmpVideo }
       return { data: { action: 'start', recording } }
@@ -3027,6 +3199,10 @@ export class PageEngine {
       await action.dispatch()
       let buf: Buffer
       try {
+        // Flush at least two compositor frames before stopping so headless screencast emits valid clusters
+        await this.page
+          .evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))))
+          .catch(() => {})
         await this.page.screencast.stop()
         buf = readFileSync(tmpVideo)
       } finally {

@@ -3123,7 +3123,12 @@ export class Session {
       let auth: { key: string; generation: string; document?: string } | undefined
       const bridge = m.mode === 'daily' ? t.bridge : undefined
       const answeredPending = name === 'answer' ? m.pendingPrompt : undefined
-      const oldContext = m.context
+      const answeredPendingEntry = answeredPending ? this.ledger.getByReceipt(answeredPending.receipt) : undefined
+      const shouldTransitionPendingOp = Boolean(
+        answeredPending &&
+          answeredPendingEntry?.state === 'pending' &&
+          answeredPendingEntry.pending?.id === answeredPending.prompt.id,
+      )
       let restoredNewContext: string | undefined
 
       try {
@@ -3186,7 +3191,7 @@ export class Session {
             if (!dispatched) {
               dispatched = true
               this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
-              if (answeredPending) {
+              if (shouldTransitionPendingOp && answeredPending) {
                 this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
               }
             }
@@ -3270,7 +3275,7 @@ export class Session {
         if (actionReply.dispatched && !dispatched) {
           dispatched = true
           this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
-          if (answeredPending) {
+          if (shouldTransitionPendingOp && answeredPending) {
             this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
           }
         }
@@ -3278,7 +3283,7 @@ export class Session {
         if (!dispatched) {
           dispatched = true
           this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
-          if (answeredPending) {
+          if (shouldTransitionPendingOp && answeredPending) {
             this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
           }
         }
@@ -3306,19 +3311,21 @@ export class Session {
         if (answeredPending) {
           m.pendingPrompt = undefined
           m.uncertain = false
-          this.ledger.settle(answeredPending.receipt, {
-            data: {
-              ok: false,
-              code: 'OUTCOME_UNKNOWN',
-              stage: 'dispatch',
-              effect: 'unknown',
-              next: 'reconcile',
-              key: this.ledger.getByReceipt(answeredPending.receipt)?.key,
-              receipt: answeredPending.receipt,
-              task: t.id,
-              item: m.item,
-            },
-          })
+          if (shouldTransitionPendingOp) {
+            this.ledger.settle(answeredPending.receipt, {
+              data: {
+                ok: false,
+                code: 'OUTCOME_UNKNOWN',
+                stage: 'dispatch',
+                effect: 'unknown',
+                next: 'reconcile',
+                key: answeredPendingEntry?.key,
+                receipt: answeredPending.receipt,
+                task: t.id,
+                item: m.item,
+              },
+            })
+          }
         }
 
         // If the settled op itself left a NEW prompt active
@@ -3331,7 +3338,6 @@ export class Session {
         if (name === 'state' && actionReply.data.action === 'restore' && typeof actionReply.data.context === 'string') {
           restoredNewContext = actionReply.data.context
           m.context = restoredNewContext
-          this.detachSiblingContextMembers(t, oldContext, m.item)
         } else if (CONTEXT_MUTATING_TOOLS.has(name)) {
           this.rotateSiblingContextPages(t, m.context, m.item)
         }

@@ -861,14 +861,13 @@ export class Catalog {
 
     const scan = token('scan')
     const maxTabsPerPage = args.limit ?? 100
-    const pageBudget = Math.max(4096, this.outputBytes - 128)
+    const pageBudget = Math.max(4096, this.outputBytes - 256)
 
     const makePage = (): TabsOutput => ({
       ok: true,
       scan,
       counts,
       coverage,
-      ...(current ? { current } : {}),
       windows: [],
       groups: [],
       tabs: [],
@@ -900,6 +899,12 @@ export class Catalog {
     for (const g of groups) pushRow(g, () => page.groups.push(g))
     for (const row of selected) pushRow(row, () => page.tabs.push(row), true)
     pages.push(page)
+
+    // Emit `current` at most once across all pages — solely on the page containing that tab.
+    if (current) {
+      const ownerPage = pages.find((p) => p.tabs.some((t) => t.tab === current))
+      if (ownerPage) ownerPage.current = current
+    }
 
     return this.storeTabsPages(scan, pages)
   }

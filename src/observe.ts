@@ -384,11 +384,28 @@ const EDIT_OBSERVER_SCRIPT = `(() => {
     if (tag === 'input') {
       const t = (el.type || 'text').toLowerCase();
       if (t === 'checkbox' || t === 'radio') return el.checked !== el.defaultChecked;
+      if (t === 'range') {
+        const attrVal = el.getAttribute('value');
+        if (attrVal !== null) return el.value !== attrVal;
+        const min = el.min !== '' ? Number(el.min) : 0;
+        const max = el.max !== '' ? Number(el.max) : 100;
+        const mid = max < min ? min : min + (max - min) / 2;
+        return Number(el.value) !== mid;
+      }
+      if (t === 'color') {
+        const attrVal = el.getAttribute('value');
+        return el.value.toLowerCase() !== (attrVal !== null ? attrVal.toLowerCase() : '#000000');
+      }
       return val.length > 0;
     }
     if (tag === 'select') {
       const opts = el.options ? Array.from(el.options) : [];
-      return opts.some((o) => o.selected !== o.defaultSelected);
+      if (opts.some((o) => o.defaultSelected)) {
+        return opts.some((o) => o.selected !== o.defaultSelected);
+      }
+      if (el.multiple) return opts.some((o) => o.selected);
+      const firstEnabled = opts.findIndex((o) => !o.disabled);
+      return opts.some((o, idx) => o.selected !== (idx === firstEnabled));
     }
     if (tag === 'textarea') return val.length > 0;
     if (el.isContentEditable) return val.trim().length > 0;

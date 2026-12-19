@@ -85,8 +85,8 @@ function witnessScript() {
   }
 }
 
-export async function installWitness(x) {
-  if (!x || x.done) return null
+export async function installWitness(x, { allowClosing = false } = {}) {
+  if (!x || (x.done && !allowClosing)) return null
   const frames = await chrome.scripting
     .executeScript({
       target: { tabId: x.id, allFrames: true },
@@ -120,7 +120,7 @@ export function recordWitnessEvent(tabId, msg) {
   }
 }
 
-export async function syncWitness(x, tab, { afterAgentAction = false } = {}) {
+export async function syncWitness(x, tab, { afterAgentAction = false, allowClosing = false } = {}) {
   const t = tab ?? (await lookup(x.id))
   if (!t) return { ok: false, allFrames: false, edits: x.witnessEdits, beforeunload: false, humanActive: false }
   const w = await chrome.windows.get(t.windowId).catch(() => null)
@@ -143,7 +143,7 @@ export async function syncWitness(x, tab, { afterAgentAction = false } = {}) {
     }
   }
   const [frames, navFrames] = await Promise.all([
-    installWitness(x),
+    installWitness(x, { allowClosing }),
     chrome.webNavigation.getAllFrames({ tabId: x.id }).catch(() => null),
   ])
   if (!frames?.length) {
@@ -185,7 +185,7 @@ export async function assertCurrentTab(x, tab) {
   if (!last || !live.active || live.windowId !== last.id) fail('TARGET_CHANGED')
 }
 
-export async function safeRemoveTab(x, a) {
+export async function safeRemoveTab(x, a, { finishing = false } = {}) {
   if (x.dialog || x.beforeunloadPending || x.beforeunloadDismissed) {
     return { closed: false, uncertain: false, reason: x.beforeunloadDismissed ? 'PROTECTED' : 'DIALOG_PENDING' }
   }
@@ -222,7 +222,8 @@ export async function safeRemoveTab(x, a) {
       attempt.interrupted ||
       attempt.competingClose ||
       a?.cancelled?.() ||
-      x.task.stopping ||
+      (!finishing && x.task.stopping) ||
+      x.task.stopReason === 'USER_STOPPED' ||
       x.lost === 'USER_STOPPED'
     ) {
       x.uncertain = true
@@ -1036,7 +1037,7 @@ export function release(x, preserve, options = {}) {
               leases.get(x.id) !== x
             )
               return 'handed-back'
-            const witness = await syncWitness(x, t)
+            const witness = await syncWitness(x, t, { allowClosing: true })
             if (
               !witness.ok ||
               !witness.allFrames ||
@@ -1050,7 +1051,7 @@ export function release(x, preserve, options = {}) {
               witness.edits !== x.agentWitnessEdits
             )
               return 'handed-back'
-            const removed = await safeRemoveTab(x)
+            const removed = await safeRemoveTab(x, undefined, { finishing: true })
             return removed.closed ? 'closed' : 'partial'
           }
           const outcome = await restore(x)
