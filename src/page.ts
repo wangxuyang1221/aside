@@ -3,9 +3,10 @@
 // prompt queue, download capture, owned route registry, and stop fence.
 
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { inspect } from 'node:util'
 import { runInNewContext } from 'node:vm'
@@ -206,11 +207,12 @@ export type SharedContextState = {
   epoch: number
   offline: boolean
   routes: Map<string, OwnedRoute>
+  confidentialPages: Set<string>
   activeTrace?: { id: string }
 }
 
 export function createContextState(id = token('ctx')): SharedContextState {
-  return { id, epoch: 0, offline: false, routes: new Map() }
+  return { id, epoch: 0, offline: false, routes: new Map(), confidentialPages: new Set() }
 }
 
 export type PageEngineOptions = {
@@ -688,10 +690,61 @@ export class PageEngine {
       policy: { settings: policySettings },
       pageId: item,
     })
-    if (options.confidential) this.trace.confidential()
+    if (options.confidential) this.markConfidential()
     this.visual = new Visual(this.obs)
 
     this.attachPageListeners()
+  }
+
+  private markConfidential(): void {
+    this.trace.confidential()
+    this.contextState.confidentialPages.add(this.item)
+  }
+
+  private hasPlaywrightFfmpeg(): boolean {
+    const req = createRequire(import.meta.url)
+    let browsersDir = process.env.PLAYWRIGHT_BROWSERS_PATH
+    if (browsersDir === '0') {
+      try {
+        browsersDir = join(dirname(req.resolve('playwright-core/package.json')), '.local-browsers')
+      } catch {
+        return false
+      }
+    } else if (!browsersDir) {
+      if (process.platform === 'darwin') {
+        browsersDir = join(homedir(), 'Library', 'Caches', 'ms-playwright')
+      } else if (process.platform === 'win32') {
+        browsersDir = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'ms-playwright')
+      } else {
+        browsersDir = join(process.env.XDG_CACHE_HOME || join(homedir(), '.cache'), 'ms-playwright')
+      }
+    }
+    if (!browsersDir || !existsSync(browsersDir)) return false
+    const binNames =
+      process.platform === 'win32'
+        ? ['ffmpeg-win64.exe', 'ffmpeg-win32.exe']
+        : process.platform === 'darwin'
+          ? ['ffmpeg-mac', 'ffmpeg-mac-arm64']
+          : ['ffmpeg-linux', 'ffmpeg-linux-arm64']
+    let expectedRev: string | undefined
+    try {
+      const manifest = req('playwright-core/browsers.json') as {
+        browsers?: Array<{ name?: string; revision?: string }>
+      }
+      expectedRev = manifest.browsers?.find((b) => b.name === 'ffmpeg')?.revision
+    } catch {}
+    if (expectedRev) {
+      const dir = join(browsersDir, `ffmpeg-${expectedRev}`)
+      return binNames.some((bin) => existsSync(join(dir, bin)))
+    }
+    try {
+      for (const entry of readdirSync(browsersDir)) {
+        if (!entry.startsWith('ffmpeg-')) continue
+        const dir = join(browsersDir, entry)
+        if (binNames.some((bin) => existsSync(join(dir, bin)))) return true
+      }
+    } catch {}
+    return false
   }
 
   private allocatePromptId(): string {
@@ -937,19 +990,27 @@ export class PageEngine {
 
   private async hitTestMatchesLocator(locator: Locator, frame: Frame, viewportX: number, viewportY: number): Promise<boolean> {
     try {
-      // Translate main-frame viewport coordinates into target frame local coordinates
+      // Playwright's frameElement().boundingBox() is already in main-frame viewport coordinates
+      // (even for deeply nested iframes). Subtract only this target frame's own box + border/padding once.
       let localX = viewportX
       let localY = viewportY
-      let cur: Frame | null = frame
-      while (cur && cur.parentFrame()) {
-        const frameEl = await cur.frameElement().catch(() => null)
+      if (frame.parentFrame()) {
+        const frameEl = await frame.frameElement().catch(() => null)
         if (!frameEl) return false
         const box = await frameEl.boundingBox().catch(() => null)
+        const inset = await frameEl
+          .evaluate((el) => {
+            const s = getComputedStyle(el as Element)
+            return {
+              x: (parseFloat(s.borderLeftWidth) || 0) + (parseFloat(s.paddingLeft) || 0),
+              y: (parseFloat(s.borderTopWidth) || 0) + (parseFloat(s.paddingTop) || 0),
+            }
+          })
+          .catch(() => ({ x: 0, y: 0 }))
         await frameEl.dispose().catch(() => {})
         if (!box) return false
-        localX -= box.x
-        localY -= box.y
-        cur = cur.parentFrame()
+        localX -= box.x + inset.x
+        localY -= box.y + inset.y
       }
       return await locator.evaluate(
         (el, pt) => {
@@ -1212,16 +1273,20 @@ export class PageEngine {
         if (press > 1) {
           await verifyLiveBeforePress()
         }
+        if (press <= 2) {
+          const [downState, emitDown] = stepGesture(gesture, press === 1 ? 'down1' : 'down2')
+          gesture = downState
+          if (!emitDown) abortDispatched('OUTCOME_UNKNOWN', `gesture refused down${press}`)
+        }
+        // Final synchronous stop/cancel/stamp check immediately before mouse.down (zero awaits in between)
         if (action.isStopped()) {
           abortDispatched('STOPPED', 'operation stopped immediately before mouse down')
         }
         if (action.signal.aborted) {
           abortDispatched('CANCELLED', 'operation cancelled immediately before mouse down')
         }
-        if (press <= 2) {
-          const [downState, emitDown] = stepGesture(gesture, press === 1 ? 'down1' : 'down2')
-          gesture = downState
-          if (!emitDown) abortDispatched('OUTCOME_UNKNOWN', `gesture refused down${press}`)
+        if (stamp !== this.obs.stamp) {
+          abortDispatched('DOCUMENT_CHANGED', 'document changed immediately before mouse down')
         }
         await this.page.mouse.down({ button, clickCount: press })
 
@@ -1494,14 +1559,9 @@ export class PageEngine {
             fail('DENIED', 'authorize', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'allow')
           }
           secretValue = grantRep.value
-          this.trace.confidential()
+          this.markConfidential()
           this.obs.grantedFields.add(rule.selector)
           this.authorized = { rule, locator: resolved.locator }
-          action.checkPostDispatch()
-          const postGrantCheck = await handle.evaluate(fieldInfo, [rule.selector])
-          if (!postGrantCheck.connected || !postGrantCheck.focus || !permitted(rule, resolved.frame, postGrantCheck)) {
-            fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
-          }
         }
 
         await this.obs.markAgentWriteStart(resolved.frame)
@@ -1510,25 +1570,27 @@ export class PageEngine {
             await handle.fill(val, { timeout: timeoutMs })
           } else if ('grant' in val) {
             const text = secretValue ?? ''
+            // Re-verify authorized field focus, identity, and stop state AFTER markAgentWriteStart()
+            const assertGrantReady = async () => {
+              action.checkPostDispatch()
+              const liveInfo = await handle.evaluate(fieldInfo, [rule!.selector]).catch(() => null)
+              if (!liveInfo || !liveInfo.connected || !liveInfo.focus || !permitted(rule!, resolved.frame, liveInfo)) {
+                fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
+              }
+              action.checkPostDispatch()
+            }
             try {
               if (val.typing) {
                 if (val.clearFirst) {
-                  action.checkPostDispatch()
+                  await assertGrantReady()
                   await handle.fill('', { timeout: timeoutMs })
                 }
                 for (const ch of text) {
-                  action.checkPostDispatch()
-                  const stillFocused = await handle
-                    .evaluate((el) => el.isConnected && document.activeElement === el)
-                    .catch(() => false)
-                  if (!stillFocused) {
-                    fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
-                  }
-                  action.checkPostDispatch()
+                  await assertGrantReady()
                   await this.page.keyboard.type(ch)
                 }
               } else {
-                action.checkPostDispatch()
+                await assertGrantReady()
                 await handle.fill(text, { timeout: timeoutMs })
               }
             } catch (e) {
@@ -1570,6 +1632,20 @@ export class PageEngine {
           }
 
           if (field.submit) {
+            action.checkPostDispatch()
+            if (isGrant && rule) {
+              const submitInfo = await handle.evaluate(fieldInfo, [rule.selector]).catch(() => null)
+              if (!submitInfo || !submitInfo.connected || !submitInfo.focus || !permitted(rule, resolved.frame, submitInfo)) {
+                fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
+              }
+            } else {
+              const stillFocused = await handle
+                .evaluate((el) => el.isConnected && document.activeElement === el)
+                .catch(() => false)
+              if (!stillFocused) {
+                fail('FOCUS_CHANGED', 'dispatch', i > 0 ? 'partial' : 'unknown', i > 0 ? 'reconcile' : 'outcome')
+              }
+            }
             action.checkPostDispatch()
             await this.page.keyboard.press('Enter')
           }
@@ -1974,7 +2050,7 @@ export class PageEngine {
       const rep = await this.control({ kind: 'grant', alias, grantKind: 'url' })
       if (!rep.value) fail('DENIED', 'authorize', 'none', 'allow')
       url = destination(rep.value)
-      this.trace.confidential()
+      this.markConfidential()
     } else if (typeof to === 'object' && to !== null && 'link' in to) {
       const linkObj = to as { link: NodeTarget; where?: 'current' | 'new'; keep?: 'temporary' | 'result' }
       if (typeof linkObj.link === 'string' && linkObj.link.startsWith('lnk_')) {
@@ -2066,9 +2142,13 @@ export class PageEngine {
         to = await this.resolvePointerAim(gesture.to as AnyTarget, { timeoutMs, signal: action.signal })
         const steps = (gesture.steps as number | undefined) ?? 8
         await action.dispatch()
-        // Keep Win32 background drag support via Playwright dragTo when both ends are locators and no explicit steps
-        if (from.locator && to.locator && gesture.steps === undefined) {
-          await from.locator.dragTo(to.locator, { timeout: timeoutMs })
+        // Use Playwright native dragTo whenever both ends are DOM locators (supports steps & Win32 background drag)
+        if (from.locator && to.locator) {
+          await from.locator.dragTo(to.locator, {
+            ...(gesture.steps !== undefined ? { steps: gesture.steps as number } : {}),
+            timeout: timeoutMs,
+            signal: action.signal,
+          })
         } else {
           await this.page.mouse.move(from.x, from.y)
           action.checkPostDispatch()
@@ -2596,32 +2676,56 @@ export class PageEngine {
       }
       const domain = typeof change.domain === 'string' ? change.domain : undefined
       const path = typeof change.path === 'string' ? change.path : undefined
-      if (domain) {
-        const host = domain.replace(/^\./, '')
-        const allowed =
-          originAllowed(effective, `https://${host}${path ?? '/'}`) ||
-          originAllowed(effective, `http://${host}${path ?? '/'}`)
-        if (!allowed) {
-          fail('DENIED', 'authorize', 'none', 'allow', { reason: 'cookie remove target domain is not allowed' })
-        }
-      } else if (effective.allowOrigins.length > 0 || effective.denyOrigins.length > 0) {
-        if (!originAllowed(effective, this.page.url())) {
-          fail('DENIED', 'authorize', 'none', 'allow', { reason: 'page origin is not allowed for cookie mutation' })
-        }
-      }
-      await action.dispatch()
-      if (!domain && (effective.allowOrigins.length > 0 || effective.denyOrigins.length > 0)) {
+      const hasOriginPolicy = effective.allowOrigins.length > 0 || effective.denyOrigins.length > 0
+
+      if (hasOriginPolicy) {
         const current = await ctx.cookies()
-        for (const existing of current) {
-          if (existing.name !== change.remove) continue
-          if (path && existing.path !== path) continue
+        const normDomain = domain ? domain.replace(/^\./, '').toLowerCase() : undefined
+        const matched = current.filter((existing) => {
+          if (existing.name !== change.remove) return false
+          if (path && existing.path !== path) return false
+          if (normDomain) {
+            const cookieHost = existing.domain.replace(/^\./, '').toLowerCase()
+            if (cookieHost !== normDomain && !cookieHost.endsWith('.' + normDomain)) return false
+          }
+          return true
+        })
+
+        // Validate every matched cookie using its ACTUAL protocol (secure ? https : http) and domain!
+        const allowedMatched = []
+        let sawDisallowed = false
+        for (const existing of matched) {
           const scheme = existing.secure ? 'https://' : 'http://'
           const probe = `${scheme}${existing.domain.replace(/^\./, '')}${existing.path || '/'}`
-          if (originAllowed(effective, probe)) {
-            await ctx.clearCookies({ name: existing.name, domain: existing.domain, path: existing.path })
+          if (originAllowed(effective, probe)) allowedMatched.push(existing)
+          else sawDisallowed = true
+        }
+
+        if (domain) {
+          if (sawDisallowed) {
+            fail('DENIED', 'authorize', 'none', 'allow', {
+              reason: 'matching cookie belongs to a disallowed origin',
+            })
           }
+          if (matched.length === 0) {
+            const host = domain.replace(/^\./, '')
+            const allowedAny =
+              originAllowed(effective, `https://${host}${path ?? '/'}`) ||
+              originAllowed(effective, `http://${host}${path ?? '/'}`)
+            if (!allowedAny) {
+              fail('DENIED', 'authorize', 'none', 'allow', { reason: 'cookie remove target domain is not allowed' })
+            }
+          }
+        } else if (!originAllowed(effective, this.page.url())) {
+          fail('DENIED', 'authorize', 'none', 'allow', { reason: 'page origin is not allowed for cookie mutation' })
+        }
+
+        await action.dispatch()
+        for (const existing of allowedMatched) {
+          await ctx.clearCookies({ name: existing.name, domain: existing.domain, path: existing.path })
         }
       } else {
+        await action.dispatch()
         await ctx.clearCookies({
           name: change.remove,
           ...(domain ? { domain } : {}),
@@ -2897,11 +3001,15 @@ export class PageEngine {
         owned.waiters.add(onDone)
       })
       if (!drainedOk) {
-        if (owned.scope === 'context') {
-          await this.page.context().unroute(owned.glob, owned.handler).catch(() => {})
-        } else {
-          await this.page.unroute(owned.glob, owned.handler).catch(() => {})
-        }
+        // NEVER call page.unroute / context.unroute while inFlight > 0 (keeps Fetch interception
+        // intact so Chromium will not duplicate the in-flight request); defer unroute until drained.
+        owned.waiters.add(() => {
+          if (owned.scope === 'context') {
+            void this.page.context().unroute(owned.glob, owned.handler).catch(() => {})
+          } else {
+            void this.page.unroute(owned.glob, owned.handler).catch(() => {})
+          }
+        })
         fail('DRAIN_TIMEOUT', 'cleanup', 'unknown', 'reconcile', {
           reason: 'timed out waiting for in-flight route handlers to drain',
         })
@@ -3087,8 +3195,10 @@ export class PageEngine {
 
   private async runTrace(args: Record<string, unknown>, _s: PageSettings, action: ActionGuard): Promise<ActionReply> {
     this.ensureIsolated('trace')
-    if (this.trace.isConfidential) {
-      fail('CONFIDENTIAL', 'authorize', 'none', 'allow', { reason: 'cannot trace a confidential page' })
+    if (this.trace.isConfidential || this.contextState.confidentialPages.size > 0) {
+      fail('CONFIDENTIAL', 'authorize', 'none', 'allow', {
+        reason: 'cannot trace a context containing a confidential page',
+      })
     }
     const act = args.action as { start?: true; screenshots?: boolean; sources?: boolean; snapshots?: boolean; stop?: string }
 
@@ -3162,6 +3272,18 @@ export class PageEngine {
       if (!this.page.screencast || typeof this.page.screencast.start !== 'function') {
         fail('UNSUPPORTED', 'dispatch', 'none', 'fix', { reason: 'screencast video recording is unavailable' })
       }
+      if (action.isStopped()) {
+        fail('STOPPED', 'reserve', 'none', 'stop')
+      }
+      guard(action.signal)
+      // Probe ffmpeg encoder availability BEFORE dispatch & BEFORE screencast.start so missing
+      // encoder returns UNSUPPORTED + effect='none' with zero screencast side effects!
+      if (!this.hasPlaywrightFfmpeg()) {
+        fail('UNSUPPORTED', 'dispatch', 'none', 'fix', {
+          reason: 'video recording encoder (ffmpeg) is unavailable',
+        })
+      }
+      await action.dispatch()
       mkdirSync(this.stagedBaseDir, { recursive: true, mode: 0o700 })
       const tmpVideo = join(this.stagedBaseDir, token('video') + '.webm')
       try {
@@ -3177,13 +3299,6 @@ export class PageEngine {
             reason: 'video recording encoder (ffmpeg) is unavailable',
           })
         }
-        throw e
-      }
-      try {
-        await action.dispatch()
-      } catch (e) {
-        await this.page.screencast.stop().catch(() => {})
-        rmSync(tmpVideo, { force: true })
         throw e
       }
       const recording = token('vid')

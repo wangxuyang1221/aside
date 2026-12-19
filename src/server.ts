@@ -14,7 +14,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import { checkInvariants, checkPostconditions, reviewResponse } from './contract.js'
 import { fail, inlineLimit, project, type Reply } from './errors.js'
-import { loadPolicy } from './policy.js'
+import { loadPolicyAsync } from './policy.js'
 import { Session } from './session.js'
 import {
   brief,
@@ -85,7 +85,7 @@ function listEntry(tool: ToolDefinition, modern: boolean) {
 }
 
 export async function serve(): Promise<void> {
-  const policy = loadPolicy()
+  const policy = await loadPolicyAsync()
   const activeTools = discover(policy.settings, { dedicatedHost: policy.dedicatedHost })
   const registered = new Set<string>(activeTools.map((t) => t.name))
   const modernList = activeTools.map((t) => listEntry(t, true))

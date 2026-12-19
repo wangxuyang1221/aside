@@ -169,6 +169,7 @@ type Member = {
     prompt: PromptInfo
     receipt: string
     limitedPage: string
+    pendingReceipts: string[]
   }
   proof?: {
     key: string
@@ -3123,13 +3124,45 @@ export class Session {
       let auth: { key: string; generation: string; document?: string } | undefined
       const bridge = m.mode === 'daily' ? t.bridge : undefined
       const answeredPending = name === 'answer' ? m.pendingPrompt : undefined
-      const answeredPendingEntry = answeredPending ? this.ledger.getByReceipt(answeredPending.receipt) : undefined
-      const shouldTransitionPendingOp = Boolean(
-        answeredPending &&
-          answeredPendingEntry?.state === 'pending' &&
-          answeredPendingEntry.pending?.id === answeredPending.prompt.id,
-      )
+      // Collect every chained receipt currently in `pending` state matching this prompt ID
+      const pendingReceiptsToAnswer: string[] = answeredPending
+        ? answeredPending.pendingReceipts.filter((r) => {
+            const ent = this.ledger.getByReceipt(r)
+            return ent?.state === 'pending' && ent.pending?.id === answeredPending.prompt.id
+          })
+        : []
+      let answeredChained = false
       let restoredNewContext: string | undefined
+
+      const markChainedAnswered = () => {
+        if (answeredChained || !answeredPending) return
+        answeredChained = true
+        for (const r of pendingReceiptsToAnswer) {
+          this.ledger.markAnswered(r, answeredPending.prompt.id)
+        }
+      }
+
+      const settleChainedAsUnknown = () => {
+        if (!answeredChained) return
+        for (const r of pendingReceiptsToAnswer) {
+          const ent = this.ledger.getByReceipt(r)
+          if (ent && (ent.state === 'sent' || ent.state === 'pending')) {
+            this.ledger.settle(r, {
+              data: {
+                ok: false,
+                code: 'OUTCOME_UNKNOWN',
+                stage: 'dispatch',
+                effect: 'unknown',
+                next: 'reconcile',
+                key: ent.key,
+                receipt: r,
+                task: t.id,
+                item: m.item,
+              },
+            })
+          }
+        }
+      }
 
       try {
         guard(signal)
@@ -3191,9 +3224,7 @@ export class Session {
             if (!dispatched) {
               dispatched = true
               this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
-              if (shouldTransitionPendingOp && answeredPending) {
-                this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
-              }
+              markChainedAnswered()
             }
             return {}
           }
@@ -3275,17 +3306,13 @@ export class Session {
         if (actionReply.dispatched && !dispatched) {
           dispatched = true
           this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
-          if (shouldTransitionPendingOp && answeredPending) {
-            this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
-          }
+          markChainedAnswered()
         }
         // Even if a tool returned without firing onDispatch (e.g. no-op or immediate action), transition queued->sent before settling done!
         if (!dispatched) {
           dispatched = true
           this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
-          if (shouldTransitionPendingOp && answeredPending) {
-            this.ledger.markAnswered(answeredPending.receipt, answeredPending.prompt.id)
-          }
+          markChainedAnswered()
         }
 
         if (bridge && auth) {
@@ -3307,31 +3334,34 @@ export class Session {
         if (typeof actionReply.data.document === 'string') m.document = actionReply.data.document
         if (typeof actionReply.data.after === 'string') m.after = actionReply.data.after
 
-        // Handle answered prompt settlement
-        if (answeredPending) {
-          m.pendingPrompt = undefined
-          m.uncertain = false
-          if (shouldTransitionPendingOp) {
-            this.ledger.settle(answeredPending.receipt, {
-              data: {
-                ok: false,
-                code: 'OUTCOME_UNKNOWN',
-                stage: 'dispatch',
-                effect: 'unknown',
-                next: 'reconcile',
-                key: answeredPendingEntry?.key,
-                receipt: answeredPending.receipt,
-                task: t.id,
-                item: m.item,
-              },
-            })
-          }
-        }
-
-        // If the settled op itself left a NEW prompt active
+        // Handle answered prompt settlement vs chained new prompt
         const newPrompt = actionReply.data.pending as PromptInfo | undefined
         if (newPrompt?.id) {
-          m.pendingPrompt = { prompt: newPrompt, receipt, limitedPage: nextPage }
+          // Carry forward any prior interrupted ops (currently in `sent`) into `pending(newPrompt)`
+          // so no predecessor receipt is ever stranded in `sent`!
+          const carried: string[] = []
+          if (answeredChained) {
+            for (const r of pendingReceiptsToAnswer) {
+              const ent = this.ledger.getByReceipt(r)
+              if (ent?.state === 'sent') {
+                this.ledger.markPending(r, newPrompt, nextPage, {
+                  task: t.id,
+                  item: m.item,
+                  title: typeof actionReply.data.title === 'string' ? actionReply.data.title : undefined,
+                  url: typeof actionReply.data.url === 'string' ? actionReply.data.url : undefined,
+                  document: typeof actionReply.data.document === 'string' ? actionReply.data.document : undefined,
+                  events: Array.isArray(actionReply.data.events) ? (actionReply.data.events as EventInfo[]) : undefined,
+                  after: typeof actionReply.data.after === 'string' ? actionReply.data.after : undefined,
+                })
+                carried.push(r)
+              }
+            }
+          }
+          m.pendingPrompt = { prompt: newPrompt, receipt, limitedPage: nextPage, pendingReceipts: carried }
+        } else if (answeredPending) {
+          m.pendingPrompt = undefined
+          m.uncertain = false
+          settleChainedAsUnknown()
         }
 
         // Handle context mutations
@@ -3387,14 +3417,10 @@ export class Session {
           if (!dispatched) {
             dispatched = true
             this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
+            markChainedAnswered()
           }
           const limitedPage = this.mintPage(m)
-          m.pendingPrompt = {
-            prompt: rawErr.fault.pending,
-            receipt,
-            limitedPage,
-          }
-          this.ledger.markPending(receipt, rawErr.fault.pending, limitedPage, {
+          const pendingPatch = {
             task: t.id,
             item: m.item,
             title: rawErr.fault.title,
@@ -3402,7 +3428,26 @@ export class Session {
             document: rawErr.fault.document,
             events: rawErr.fault.events,
             after: rawErr.fault.after,
-          })
+          }
+          const nextPendingReceipts: string[] = []
+          // Re-park any previously interrupted receipts into pending(newPrompt) instead of leaving them in `sent`
+          if (answeredChained) {
+            for (const r of pendingReceiptsToAnswer) {
+              const ent = this.ledger.getByReceipt(r)
+              if (ent?.state === 'sent') {
+                this.ledger.markPending(r, rawErr.fault.pending, limitedPage, pendingPatch)
+                nextPendingReceipts.push(r)
+              }
+            }
+          }
+          this.ledger.markPending(receipt, rawErr.fault.pending, limitedPage, pendingPatch)
+          nextPendingReceipts.push(receipt)
+          m.pendingPrompt = {
+            prompt: rawErr.fault.pending,
+            receipt,
+            limitedPage,
+            pendingReceipts: nextPendingReceipts,
+          }
           if (bridge && auth) {
             await bridge
               .request('complete', {
@@ -3490,6 +3535,7 @@ export class Session {
             this.ledger.markSent(receipt, { task: t.id, item: m.item, profile: t.profile })
           }
           this.ledger.settle(receipt, { data: fault })
+          settleChainedAsUnknown()
         }
 
         throw new AsideError(fault)

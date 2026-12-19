@@ -3,6 +3,7 @@
 import {
   closeSync,
   constants,
+  createReadStream,
   fstatSync,
   linkSync,
   lstatSync,
@@ -14,6 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -216,6 +218,80 @@ export function normalizeOrigin(raw: string): string {
 
 const fdSleepBuf = new Int32Array(new SharedArrayBuffer(4))
 
+function parseFdPolicyBytes(buf: Buffer): z.output<typeof fdPolicySchema> {
+  if (!buf.byteLength || buf.byteLength >= 256 * 1024) fail('INVALID_POLICY')
+  const decoded = new TextDecoder('utf8', { fatal: true }).decode(buf)
+  buf.fill(0)
+  const config = fdPolicySchema.parse(JSON.parse(decoded))
+  if (new Set(config.grants.map((g) => g.alias)).size !== config.grants.length) fail('INVALID_POLICY')
+  for (const r of config.replace) r.origin = normalizeOrigin(r.origin)
+  return config
+}
+
+async function readFdPolicyAsync(): Promise<z.output<typeof fdPolicySchema>> {
+  const number = process.env.ASIDE_POLICY_FD
+  if (!number) return fdPolicySchema.parse({})
+  delete process.env.ASIDE_POLICY_FD
+  const fd = Number(number)
+  if (number.trim() !== '3' || !Number.isSafeInteger(fd) || fd !== 3) fail('INVALID_POLICY')
+  let st
+  try {
+    st = fstatSync(fd)
+  } catch {
+    try {
+      closeSync(fd)
+    } catch {}
+    return fail('INVALID_POLICY')
+  }
+  // Use event-driven Socket on UNIX socketpairs (macOS/Linux spawn pipes) so large
+  // chunked writes (up to 262,143 bytes) never stall in blocking uv_fs_read, while
+  // still waiting cleanly for EOF when leaveOpen=true and remaining responsive to signals.
+  const stream = st.isSocket()
+    ? new Socket({ fd, readable: true, writable: false })
+    : createReadStream('', { fd, autoClose: true, highWaterMark: 65536 })
+  const maxBytes = 256 * 1024
+  const chunks: Buffer[] = []
+  let total = 0
+  let overflow = false
+  try {
+    await new Promise<void>((resolveRead, rejectRead) => {
+      stream.on('data', (chunk: Buffer | string) => {
+        const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        total += b.byteLength
+        if (total >= maxBytes) {
+          overflow = true
+          b.fill(0)
+          stream.destroy()
+          return
+        }
+        chunks.push(b)
+      })
+      stream.once('end', () => {
+        stream.destroy()
+        resolveRead()
+      })
+      stream.once('close', () => {
+        if (overflow) rejectRead(new Error('INVALID_POLICY'))
+        else resolveRead()
+      })
+      stream.once('error', (err: Error) => {
+        stream.destroy()
+        rejectRead(err)
+      })
+    })
+    if (overflow || total === 0 || total >= maxBytes) {
+      for (const c of chunks) c.fill(0)
+      return fail('INVALID_POLICY')
+    }
+    const merged = Buffer.concat(chunks, total)
+    for (const c of chunks) c.fill(0)
+    return parseFdPolicyBytes(merged)
+  } catch {
+    for (const c of chunks) c.fill(0)
+    return fail('INVALID_POLICY')
+  }
+}
+
 function readFdPolicy(): z.output<typeof fdPolicySchema> {
   const number = process.env.ASIDE_POLICY_FD
   if (!number) return fdPolicySchema.parse({})
@@ -242,12 +318,7 @@ function readFdPolicy(): z.output<typeof fdPolicySchema> {
       len += n
     }
     if (!len || len === data.length) fail('INVALID_POLICY')
-    const decoded = new TextDecoder('utf8', { fatal: true }).decode(data.subarray(0, len))
-    data.fill(0)
-    const config = fdPolicySchema.parse(JSON.parse(decoded))
-    if (new Set(config.grants.map((g) => g.alias)).size !== config.grants.length) fail('INVALID_POLICY')
-    for (const r of config.replace) r.origin = normalizeOrigin(r.origin)
-    return config
+    return parseFdPolicyBytes(data.subarray(0, len))
   } catch {
     return fail('INVALID_POLICY')
   } finally {
@@ -326,6 +397,23 @@ function resolveSettings(): EffectiveSettings {
 }
 
 // Read once before forking. Never pass inherited descriptors or the grant table to an executor.
+export async function loadPolicyAsync(): Promise<Policy> {
+  const fdConfig = await readFdPolicyAsync()
+  const settings = resolveSettings()
+  const trustedEnv = process.env.ASIDE_TRUSTED_HOST === '1'
+  delete process.env.ASIDE_TRUSTED_HOST
+  const dedicatedHost = Boolean(trustedEnv && fdConfig.runLocal === true)
+  return {
+    runLocal: fdConfig.runLocal,
+    dedicatedHost,
+    roots: fdConfig.roots,
+    grants: fdConfig.grants,
+    replace: fdConfig.replace,
+    home: homeDir(),
+    settings,
+  }
+}
+
 export function loadPolicy(): Policy {
   const fdConfig = readFdPolicy()
   const settings = resolveSettings()

@@ -82,6 +82,7 @@ const engineMeta = new Map<string, EngineMeta>()
 const contextsById = new Map<string, ManagedContext>()
 const contextsByName = new Map<string, ManagedContext>()
 const pendingContexts = new Map<string, Promise<ManagedContext>>()
+const restoringContexts = new Set<string>()
 const itemToContext = new Map<string, ManagedContext>()
 const knownPages = new WeakSet<Page>()
 const popups = new Map<string, PopupCandidate>()
@@ -382,6 +383,11 @@ async function resolveIsolatedContext(
         reason: `item ${selector.same} not found in isolated task`,
       })
     }
+    if (restoringContexts.has(existing.id)) {
+      fail('BUSY', 'reserve', 'none', 'wait', {
+        reason: 'target context is currently restoring state',
+      })
+    }
     if (wantPresetKey && existing.presetKey !== wantPresetKey) {
       fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', {
         reason: 'preset conflicts with existing target context',
@@ -393,6 +399,11 @@ async function resolveIsolatedContext(
   if (selector && 'name' in selector) {
     const existing = contextsByName.get(selector.name)
     if (existing) {
+      if (restoringContexts.has(existing.id)) {
+        fail('BUSY', 'reserve', 'none', 'wait', {
+          reason: `named context "${selector.name}" is currently restoring state`,
+        })
+      }
       if (wantPresetKey && existing.presetKey !== wantPresetKey) {
         fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', {
           reason: `preset conflicts with existing named context "${selector.name}"`,
@@ -418,6 +429,11 @@ async function resolveIsolatedContext(
   }
 
   if (defaultContext) {
+    if (restoringContexts.has(defaultContext.id)) {
+      fail('BUSY', 'reserve', 'none', 'wait', {
+        reason: 'default task context is currently restoring state',
+      })
+    }
     if (wantPresetKey && defaultContext.presetKey !== wantPresetKey) {
       fail('INVALID_ARGUMENT', 'validate', 'none', 'fix', {
         reason: 'preset conflicts with existing default task context',
@@ -487,6 +503,11 @@ function assertRestoreEligible(tab: string): {
   if (!oldEngine || !oldManaged || !meta || meta.mode !== 'isolated' || !isolatedBrowser) {
     fail('SCOPE_UNAVAILABLE', 'authorize', 'none', 'stop')
   }
+  if (restoringContexts.has(oldManaged.id)) {
+    fail('BUSY', 'reserve', 'none', 'wait', {
+      reason: 'context is already restoring state',
+    })
+  }
   // State restore requires an exclusive, blank isolated context (never destroy sibling pages!)
   const contextPeers = [...itemToContext.entries()].filter(([, ctx]) => ctx.id === oldManaged.id)
   if (contextPeers.length > 1 || oldManaged.context.pages().length > 1) {
@@ -507,20 +528,30 @@ async function handleRestoreState(tab: string, storageState: StorageStateData): 
   const { oldEngine, oldManaged, meta } = assertRestoreEligible(tab)
   const browser = await isolatedBrowser!
 
-  // Create & verify replacement context BEFORE touching or closing the old context
-  const newManaged = await createManagedContext(browser, {
-    isDefault: false,
-    preset: oldManaged.preset,
-    roots: oldManaged.roots,
-    storageStateOverride: storageState,
-  })
-
-  let newPage: Page | undefined
+  // Lock target context so no concurrent open() can attach a sibling while restore runs
+  restoringContexts.add(oldManaged.id)
+  let newManaged: ManagedContext | undefined
   try {
-    newPage = await newManaged.context.newPage()
+    // Create & verify replacement context BEFORE touching or closing the old context
+    newManaged = await createManagedContext(browser, {
+      isDefault: false,
+      preset: oldManaged.preset,
+      roots: oldManaged.roots,
+      storageStateOverride: storageState,
+    })
+
+    const newPage = await newManaged.context.newPage()
     knownPages.add(newPage)
     const newEngine = createEngineForPage(tab, newPage, newManaged, meta)
     await newEngine.initial()
+
+    // Final synchronous exclusivity re-check immediately before committing swap
+    const livePeers = [...itemToContext.entries()].filter(([, ctx]) => ctx.id === oldManaged.id)
+    if (livePeers.length > 1 || oldManaged.context.pages().length > 1) {
+      fail('INVALID_SCOPE', 'authorize', 'none', 'stop', {
+        reason: 'sibling page joined context during state restore',
+      })
+    }
 
     // Commit swap: rebind context mappings & replace old engine (no siblings exist)
     if (oldManaged.isDefault) {
@@ -542,9 +573,13 @@ async function handleRestoreState(tab: string, storageState: StorageStateData): 
     return { context: newManaged.id, document: newEngine.obs.document() }
   } catch (e) {
     // Roll back new context on any error without mutating old context
-    contextsById.delete(newManaged.id)
-    await newManaged.context.close().catch(() => {})
+    if (newManaged) {
+      contextsById.delete(newManaged.id)
+      await newManaged.context.close().catch(() => {})
+    }
     throw e
+  } finally {
+    restoringContexts.delete(oldManaged.id)
   }
 }
 
