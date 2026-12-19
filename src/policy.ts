@@ -258,10 +258,14 @@ async function readFdPolicyAsync(): Promise<z.output<typeof fdPolicySchema>> {
       stream.on('data', (chunk: Buffer | string) => {
         const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
         total += b.byteLength
-        if (total >= maxBytes) {
-          overflow = true
+        if (overflow || total >= maxBytes) {
+          if (!overflow) {
+            overflow = true
+            for (const prev of chunks) prev.fill(0)
+            chunks.length = 0
+          }
+          // Drain silently until EOF so writers sending 256 KiB–4 MiB never receive EPIPE
           b.fill(0)
-          stream.destroy()
           return
         }
         chunks.push(b)
@@ -271,8 +275,7 @@ async function readFdPolicyAsync(): Promise<z.output<typeof fdPolicySchema>> {
         resolveRead()
       })
       stream.once('close', () => {
-        if (overflow) rejectRead(new Error('INVALID_POLICY'))
-        else resolveRead()
+        resolveRead()
       })
       stream.once('error', (err: Error) => {
         stream.destroy()

@@ -3,7 +3,7 @@
 // prompt queue, download capture, owned route registry, and stop fence.
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -703,13 +703,37 @@ export class PageEngine {
 
   private hasPlaywrightFfmpeg(): boolean {
     const req = createRequire(import.meta.url)
+    let pkgRoot: string | undefined
+    try {
+      let cur = dirname(req.resolve('playwright-core'))
+      for (let depth = 0; depth < 8; depth++) {
+        if (existsSync(join(cur, 'package.json')) && existsSync(join(cur, 'browsers.json'))) {
+          pkgRoot = cur
+          break
+        }
+        const parent = dirname(cur)
+        if (parent === cur) break
+        cur = parent
+      }
+    } catch {
+      return false
+    }
+    if (!pkgRoot) return false
+
+    let expectedRev: string | undefined
+    try {
+      const manifest = JSON.parse(readFileSync(join(pkgRoot, 'browsers.json'), 'utf8')) as {
+        browsers?: Array<{ name?: string; revision?: string }>
+      }
+      expectedRev = manifest.browsers?.find((b) => b.name === 'ffmpeg')?.revision
+    } catch {
+      return false
+    }
+    if (!expectedRev) return false
+
     let browsersDir = process.env.PLAYWRIGHT_BROWSERS_PATH
     if (browsersDir === '0') {
-      try {
-        browsersDir = join(dirname(req.resolve('playwright-core/package.json')), '.local-browsers')
-      } catch {
-        return false
-      }
+      browsersDir = join(pkgRoot, '.local-browsers')
     } else if (!browsersDir) {
       if (process.platform === 'darwin') {
         browsersDir = join(homedir(), 'Library', 'Caches', 'ms-playwright')
@@ -720,31 +744,15 @@ export class PageEngine {
       }
     }
     if (!browsersDir || !existsSync(browsersDir)) return false
+
     const binNames =
       process.platform === 'win32'
         ? ['ffmpeg-win64.exe', 'ffmpeg-win32.exe']
         : process.platform === 'darwin'
           ? ['ffmpeg-mac', 'ffmpeg-mac-arm64']
           : ['ffmpeg-linux', 'ffmpeg-linux-arm64']
-    let expectedRev: string | undefined
-    try {
-      const manifest = req('playwright-core/browsers.json') as {
-        browsers?: Array<{ name?: string; revision?: string }>
-      }
-      expectedRev = manifest.browsers?.find((b) => b.name === 'ffmpeg')?.revision
-    } catch {}
-    if (expectedRev) {
-      const dir = join(browsersDir, `ffmpeg-${expectedRev}`)
-      return binNames.some((bin) => existsSync(join(dir, bin)))
-    }
-    try {
-      for (const entry of readdirSync(browsersDir)) {
-        if (!entry.startsWith('ffmpeg-')) continue
-        const dir = join(browsersDir, entry)
-        if (binNames.some((bin) => existsSync(join(dir, bin)))) return true
-      }
-    } catch {}
-    return false
+    const exactDir = join(browsersDir, `ffmpeg-${expectedRev}`)
+    return binNames.some((bin) => existsSync(join(exactDir, bin)))
   }
 
   private allocatePromptId(): string {
@@ -2142,9 +2150,14 @@ export class PageEngine {
         to = await this.resolvePointerAim(gesture.to as AnyTarget, { timeoutMs, signal: action.signal })
         const steps = (gesture.steps as number | undefined) ?? 8
         await action.dispatch()
-        // Use Playwright native dragTo whenever both ends are DOM locators (supports steps & Win32 background drag)
-        if (from.locator && to.locator) {
+        // Use Playwright native dragTo when both ends are DOM locators in the SAME frame
+        // (supports steps & Win32 background drag). Both aims were already resolved & checked
+        // for visibility/boundingBox pre-dispatch, so force: true skips post-mousedown rAF
+        // stability checks that throttle in Win32 background tabs. Cross-iframe drags use
+        // viewport coordinates so the target is not mis-resolved inside the source frame.
+        if (from.locator && to.locator && from.resolved?.frame === to.resolved?.frame) {
           await from.locator.dragTo(to.locator, {
+            force: true,
             ...(gesture.steps !== undefined ? { steps: gesture.steps as number } : {}),
             timeout: timeoutMs,
             signal: action.signal,
@@ -2680,13 +2693,12 @@ export class PageEngine {
 
       if (hasOriginPolicy) {
         const current = await ctx.cookies()
-        const normDomain = domain ? domain.replace(/^\./, '').toLowerCase() : undefined
+        const targetDomain = domain?.toLowerCase()
         const matched = current.filter((existing) => {
           if (existing.name !== change.remove) return false
           if (path && existing.path !== path) return false
-          if (normDomain) {
-            const cookieHost = existing.domain.replace(/^\./, '').toLowerCase()
-            if (cookieHost !== normDomain && !cookieHost.endsWith('.' + normDomain)) return false
+          if (targetDomain !== undefined && existing.domain.toLowerCase() !== targetDomain) {
+            return false
           }
           return true
         })
